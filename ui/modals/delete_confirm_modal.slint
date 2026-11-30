@@ -1,0 +1,121 @@
+import { Theme } from "../theme.slint";
+
+/// 删除确认弹窗（自然内容高度居中，支持 Esc 取消并阻断滚轮穿透）
+export component DeleteConfirmModal inherits Rectangle {
+    in property <string> email: "";
+
+    callback cancel-clicked();
+    callback confirm-clicked();
+
+    public function activate-focus() {
+        modal-focus.focus();
+    }
+
+    width: 100%;
+    height: 100%;
+    background: Theme.overlay-backdrop;
+
+    modal-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(ev) => {
+            if ev.text == Key.Escape {
+                root.cancel-clicked();
+                return accept;
+            }
+            return reject;
+        }
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            scroll-event(_) => { accept }
+        }
+
+        Rectangle {
+            width: 380px;
+            height: card-body.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            background: Theme.card;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000055;
+            drop-shadow-offset-y: 8px;
+
+            card-body := VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                Text {
+                    text: "确认删除账号";
+                    font-size: 14px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+
+                Text {
+                    text: "确定要移除账号 " + email + " 吗？";
+                    font-size: 12px;
+                    color: Theme.text-sec;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+
+                    Rectangle {
+                        height: 30px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: cancel-ta.has-hover ? Theme.hover : Theme.subtle;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            Text {
+                                text: "取消";
+                                font-size: 12px;
+                                font-weight: 500;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        cancel-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.cancel-clicked(); }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 30px;
+                        border-radius: 6px;
+                        background: confirm-ta.has-hover ? Theme.red-btn-hover : Theme.red-btn;
+
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            Text {
+                                text: "确认删除";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: #FFFFFF;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        confirm-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.confirm-clicked(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

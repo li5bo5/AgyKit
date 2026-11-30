@@ -1,0 +1,346 @@
+import { ScrollView, TextEdit } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { AddTab } from "../types.slint";
+
+/// 添加 / 重新登录账号弹窗（重写三入口：官方客户端原生登录捕获 / Refresh Token 与备份导入 / 本机导入）
+export component AddAccountModal inherits Rectangle {
+    in property <string> relogin-hint: "";
+    in-out property <AddTab> active-tab: AddTab.native-login;
+    in property <bool> native-login-pending: false;
+    in-out property <string> token-input: "";
+    in property <bool> adding-account: false;
+
+    callback close-clicked();
+    callback start-native-login-clicked();
+    callback cancel-native-login-clicked();
+    callback import-token-clicked(string);
+    callback import-local-clicked();
+
+    public function activate-focus() {
+        modal-focus.focus();
+    }
+
+    width: 100%;
+    height: 100%;
+    background: Theme.overlay-backdrop;
+
+    modal-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(ev) => {
+            if ev.text == Key.Escape {
+                root.close-clicked();
+                return accept;
+            }
+            return reject;
+        }
+
+        // 遮罩层拦截点击与滚轮穿透
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            scroll-event(_) => { accept }
+        }
+
+        Rectangle {
+            width: 516px;
+            height: Math.min(header-row.preferred-height + body-col.preferred-height + 54px, root.height - 40px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            background: Theme.card;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000055;
+            drop-shadow-offset-y: 8px;
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                header-row := HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: relogin-hint != ""
+                            ? "重新登录账号 (" + relogin-hint + ")"
+                            : "添加 Antigravity 账号";
+                        font-size: 14px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Rectangle {
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 5px;
+                        background: close-ta.has-hover ? Theme.hover : transparent;
+                        Text {
+                            text: "×";
+                            font-size: 16px;
+                            color: close-ta.has-hover ? Theme.text : Theme.text-muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        close-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.close-clicked(); }
+                        }
+                    }
+                }
+
+                ScrollView {
+                    vertical-stretch: 1;
+                    content-width: Math.max(1px, self.width - 14px);
+                    content-height: body-col.preferred-height;
+
+                    body-col := VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: Math.max(1px, parent.width - 14px);
+                        spacing: 14px;
+
+                // 三个选项卡
+                Rectangle {
+                    height: 36px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    background: Theme.subtle;
+
+                    HorizontalLayout {
+                        padding: 4px;
+                        spacing: 4px;
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: 6px;
+                            background: active-tab == AddTab.native-login ? Theme.primary-bg : transparent;
+                            Text {
+                                text: "官方客户端登录";
+                                font-size: 12px;
+                                font-weight: 500;
+                                color: active-tab == AddTab.native-login
+                                    ? Theme.primary-text
+                                    : t0-ta.has-hover ? Theme.text : Theme.text-sec;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            t0-ta := TouchArea {
+                                enabled: !native-login-pending;
+                                mouse-cursor: native-login-pending ? not-allowed : pointer;
+                                clicked => { root.active-tab = AddTab.native-login; }
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: 6px;
+                            background: active-tab == AddTab.token ? Theme.primary-bg : transparent;
+                            Text {
+                                text: "Token / 备份导入";
+                                font-size: 12px;
+                                font-weight: 500;
+                                color: active-tab == AddTab.token
+                                    ? Theme.primary-text
+                                    : t1-ta.has-hover ? Theme.text : Theme.text-sec;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            t1-ta := TouchArea {
+                                enabled: !native-login-pending;
+                                mouse-cursor: native-login-pending ? not-allowed : pointer;
+                                clicked => { root.active-tab = AddTab.token; }
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            border-radius: 6px;
+                            background: active-tab == AddTab.local ? Theme.primary-bg : transparent;
+                            Text {
+                                text: "本机导入";
+                                font-size: 12px;
+                                font-weight: 500;
+                                color: active-tab == AddTab.local
+                                    ? Theme.primary-text
+                                    : t2-ta.has-hover ? Theme.text : Theme.text-sec;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            t2-ta := TouchArea {
+                                enabled: !native-login-pending;
+                                mouse-cursor: native-login-pending ? not-allowed : pointer;
+                                clicked => { root.active-tab = AddTab.local; }
+                            }
+                        }
+                    }
+                }
+
+                // Tab 0: 官方桌面客户端原生登录捕获
+                if active-tab == AddTab.native-login : VerticalLayout {
+                    spacing: 12px;
+
+                    if relogin-hint != "" : Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        background: Theme.subtle;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            Text {
+                                text: "目标账号：" + relogin-hint;
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    if !native-login-pending : Rectangle {
+                        height: 36px;
+                        border-radius: 8px;
+                        background: native-btn-ta.has-hover && !adding-account
+                            ? Theme.primary-hover
+                            : Theme.primary-bg;
+                        opacity: adding-account ? 0.65 : 1.0;
+
+                        Text {
+                            text: "启动官方客户端原生登录";
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.primary-text;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        native-btn-ta := TouchArea {
+                            enabled: !adding-account;
+                            mouse-cursor: pointer;
+                            clicked => { root.start-native-login-clicked(); }
+                        }
+                    }
+
+                    if native-login-pending : VerticalLayout {
+                        spacing: 10px;
+
+                        Rectangle {
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.selected-border;
+                            background: Theme.selected-bg;
+
+                            VerticalLayout {
+                                padding: 10px;
+                                Text {
+                                    text: "正在等待官方 Antigravity 客户端完成登录与面板捕获…";
+                                    font-size: 11px;
+                                    font-weight: 500;
+                                    color: Theme.accent;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 34px;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Theme.danger-border;
+                            background: cancel-nl-ta.has-hover ? Theme.danger-bg-strong : Theme.danger-bg;
+
+                            Text {
+                                text: "取消并恢复原活跃账号";
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: Theme.danger-5h;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+
+                            cancel-nl-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.cancel-native-login-clicked(); }
+                            }
+                        }
+                    }
+                }
+
+                // Tab 1: Refresh Token / JSON 备份 / ---- 分隔行
+                if active-tab == AddTab.token : VerticalLayout {
+                    spacing: 10px;
+
+                    TextEdit {
+                        height: 118px;
+                        font-size: 12px;
+                        placeholder-text: "1//0g... 或 email----1//0g... 或 JSON 备份";
+                        text <=> root.token-input;
+                    }
+
+                    Rectangle {
+                        height: 36px;
+                        border-radius: 8px;
+                        background: tok-ta.has-hover && !adding-account && token-input != ""
+                            ? Theme.primary-hover
+                            : Theme.primary-bg;
+                        opacity: adding-account || token-input == "" ? 0.55 : 1.0;
+
+                        Text {
+                            text: adding-account ? "正在导入..." : "确认导入";
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.primary-text;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        tok-ta := TouchArea {
+                            enabled: !adding-account && token-input != "";
+                            mouse-cursor: pointer;
+                            clicked => { root.import-token-clicked(root.token-input); }
+                        }
+                    }
+                }
+
+                // Tab 2: 本机客户端导入
+                if active-tab == AddTab.local : VerticalLayout {
+                    spacing: 12px;
+
+                    Rectangle {
+                        height: 36px;
+                        border-radius: 8px;
+                        background: loc-ta.has-hover && !adding-account
+                            ? Theme.green-btn-hover
+                            : Theme.green-btn;
+                        opacity: adding-account ? 0.6 : 1.0;
+
+                        Text {
+                            text: adding-account ? "正在读取本机凭据..." : "从本机客户端导入当前账号";
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: #FFFFFF;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        loc-ta := TouchArea {
+                            enabled: !adding-account;
+                            mouse-cursor: pointer;
+                            clicked => { root.import-local-clicked(); }
+                        }
+                    }
+                }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,605 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+
+component SegmentOption inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected: false;
+    in property <bool> disabled: false;
+    callback clicked();
+
+    height: 26px;
+    border-radius: 5px;
+    background: selected
+        ? Theme.primary-bg
+        : ta.has-hover && !disabled ? Theme.hover : transparent;
+    opacity: disabled ? 0.55 : 1.0;
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        Text {
+            text: root.text;
+            font-size: 11px;
+            font-weight: selected ? 600 : 500;
+            color: selected ? Theme.primary-text : Theme.text;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: !disabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SegmentedGroup inherits Rectangle {
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.subtle;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        @children
+    }
+}
+
+component GhostButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    in property <bool> primary: false;
+    callback clicked();
+
+    height: 28px;
+    border-radius: 6px;
+    border-width: primary ? 0px : 1px;
+    border-color: danger && ta.has-hover && enabled ? Theme.danger-border : Theme.border;
+    background: !enabled
+        ? Theme.subtle
+        : primary
+            ? (ta.has-hover ? Theme.primary-hover : Theme.primary-bg)
+            : danger && ta.has-hover
+                ? Theme.danger-bg-strong
+                : ta.has-hover ? Theme.hover : Theme.subtle;
+    opacity: enabled ? 1.0 : 0.5;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.text;
+            font-size: 12px;
+            font-weight: primary ? 600 : 500;
+            color: primary
+                ? Theme.primary-text
+                : danger && ta.has-hover && enabled
+                    ? Theme.danger-5h
+                    : danger ? Theme.text-sec : Theme.text;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: enabled ? pointer : not-allowed;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SettingRow inherits Rectangle {
+    in property <string> label;
+    in property <bool> show-divider: true;
+
+    VerticalLayout {
+        HorizontalLayout {
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 12px;
+
+            Text {
+                width: 82px;
+                text: root.label;
+                font-size: 12px;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: 8px;
+                alignment: start;
+                @children
+            }
+        }
+
+        if show-divider : Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+    }
+}
+
+/// 设置弹窗（自然高度自适应居中、支持 Esc 关闭、含自动切号/纯 Hook/空闲更新、可折叠 Telegram 控制面及优化后的账号备份提示）
+export component SettingsModal inherits Rectangle {
+    in property <string> theme-mode: "system";
+    in property <string> auto-switch-mode: "off";
+    in property <bool> capsule-enabled: true;
+    in property <bool> auto-resume-after-switch: true;
+    in property <bool> hook-account-enabled: true;
+    in property <bool> auto-update-on-idle: true;
+    in property <bool> telegram-enabled: false;
+    in-out property <string> telegram-bot-token: "";
+    in-out property <string> telegram-chat-id: "";
+    in property <bool> testing-telegram: false;
+    in property <bool> hide-tray: false;
+    in property <bool> launch-with-antigravity: false;
+    in property <bool> saving: false;
+    in property <bool> relaunching: false;
+    in property <bool> file-dialog-open: false;
+    in property <int> account-count: 0;
+    in property <string> last-export-summary: "";
+    in property <string> last-export-path: "";
+
+    in-out property <bool> telegram-expanded: false;
+
+    callback close-clicked();
+    callback change-theme(string);
+    callback change-auto-switch-mode(string);
+    callback toggle-capsule(bool);
+    callback relaunch-with-capsule-clicked();
+    callback toggle-auto-resume(bool);
+    callback toggle-hook-account(bool);
+    callback toggle-auto-update-on-idle(bool);
+    callback save-telegram-clicked(bool, string, string);
+    callback test-telegram-clicked(string, string);
+    callback toggle-hide-tray(bool);
+    callback quit-app-clicked();
+    callback toggle-launch-with-antigravity(bool);
+    callback import-json-file-clicked();
+    callback export-accounts-clicked();
+    callback open-export-folder-clicked(string);
+    callback open-author-url-clicked();
+
+    public function activate-focus() {
+        modal-focus.focus();
+    }
+
+    width: 100%;
+    height: 100%;
+    background: Theme.overlay-backdrop;
+
+    modal-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(ev) => {
+            if ev.text == Key.Escape {
+                root.close-clicked();
+                return accept;
+            }
+            return reject;
+        }
+
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            scroll-event(_) => { accept }
+        }
+
+        Rectangle {
+            width: 588px;
+            height: Math.min(rows-col.preferred-height + 88px, root.height - 48px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            background: Theme.card;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000055;
+            drop-shadow-offset-y: 8px;
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    height: 26px;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "设置";
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                        if saving : Text {
+                            text: "保存中...";
+                            font-size: 11px;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 5px;
+                        background: close-ta.has-hover ? Theme.hover : transparent;
+                        Text {
+                            text: "×";
+                            font-size: 16px;
+                            color: close-ta.has-hover ? Theme.text : Theme.text-muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        close-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.close-clicked(); }
+                        }
+                    }
+                }
+
+                ScrollView {
+                    vertical-stretch: 1;
+                    content-width: Math.max(1px, self.width - 14px);
+                    content-height: rows-col.preferred-height;
+
+                    rows-col := VerticalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: Math.max(1px, parent.width - 14px);
+                        height: self.preferred-height;
+                        padding-right: 4px;
+
+                        SettingRow {
+                            label: "显示模式";
+                            SegmentedGroup {
+                                SegmentOption { text: "日间"; selected: theme-mode == "light"; disabled: saving; clicked => { root.change-theme("light"); } }
+                                SegmentOption { text: "夜间"; selected: theme-mode == "dark"; disabled: saving; clicked => { root.change-theme("dark"); } }
+                                SegmentOption { text: "跟随系统"; selected: theme-mode == "system"; disabled: saving; clicked => { root.change-theme("system"); } }
+                            }
+                        }
+
+                        SettingRow {
+                            label: "自动切号";
+                            SegmentedGroup {
+                                SegmentOption { text: "关闭"; selected: auto-switch-mode == "off"; disabled: saving; clicked => { root.change-auto-switch-mode("off"); } }
+                                SegmentOption { text: "Gemini"; selected: auto-switch-mode == "gemini"; disabled: saving; clicked => { root.change-auto-switch-mode("gemini"); } }
+                                SegmentOption { text: "Claude"; selected: auto-switch-mode == "claude"; disabled: saving; clicked => { root.change-auto-switch-mode("claude"); } }
+                                SegmentOption { text: "双组监控"; selected: auto-switch-mode == "both"; disabled: saving; clicked => { root.change-auto-switch-mode("both"); } }
+                            }
+                        }
+
+                        SettingRow {
+                            label: "底栏胶囊";
+                            SegmentedGroup {
+                                SegmentOption { text: "开启"; selected: capsule-enabled; disabled: saving; clicked => { root.toggle-capsule(true); } }
+                                SegmentOption { text: "关闭"; selected: !capsule-enabled; disabled: saving; clicked => { root.toggle-capsule(false); } }
+                            }
+                            GhostButton {
+                                text: relaunching ? "重启中..." : "重开生效";
+                                enabled: !relaunching;
+                                clicked => { root.relaunch-with-capsule-clicked(); }
+                            }
+                        }
+
+                        SettingRow {
+                            label: "切号续跑";
+                            SegmentedGroup {
+                                SegmentOption { text: "开启"; selected: auto-resume-after-switch; disabled: saving; clicked => { root.toggle-auto-resume(true); } }
+                                SegmentOption { text: "关闭"; selected: !auto-resume-after-switch; disabled: saving; clicked => { root.toggle-auto-resume(false); } }
+                            }
+                        }
+
+                        SettingRow {
+                            label: "切号命令";
+                            SegmentedGroup {
+                                SegmentOption { text: "开启"; selected: hook-account-enabled; disabled: saving; clicked => { root.toggle-hook-account(true); } }
+                                SegmentOption { text: "关闭"; selected: !hook-account-enabled; disabled: saving; clicked => { root.toggle-hook-account(false); } }
+                            }
+                        }
+
+                        SettingRow {
+                            label: "空闲更新";
+                            SegmentedGroup {
+                                SegmentOption { text: "开启"; selected: auto-update-on-idle; disabled: saving; clicked => { root.toggle-auto-update-on-idle(true); } }
+                                SegmentOption { text: "关闭"; selected: !auto-update-on-idle; disabled: saving; clicked => { root.toggle-auto-update-on-idle(false); } }
+                            }
+                        }
+
+                        // Telegram 主行放置服务开关，折叠区域仅放置 Bot Token 与 Chat ID
+                        Rectangle {
+                            VerticalLayout {
+                                HorizontalLayout {
+                                    padding-top: 8px;
+                                    padding-bottom: 8px;
+                                    spacing: 12px;
+
+                                    Text {
+                                        width: 82px;
+                                        text: "Telegram";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                    }
+
+                                    HorizontalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 8px;
+                                        alignment: space-between;
+
+                                        SegmentedGroup {
+                                            SegmentOption {
+                                                text: "开启";
+                                                selected: telegram-enabled;
+                                                disabled: saving;
+                                                clicked => {
+                                                    if root.telegram-bot-token == "" || root.telegram-chat-id == "" {
+                                                        root.telegram-expanded = true;
+                                                    }
+                                                    root.save-telegram-clicked(true, root.telegram-bot-token, root.telegram-chat-id);
+                                                }
+                                            }
+                                            SegmentOption {
+                                                text: "关闭";
+                                                selected: !telegram-enabled;
+                                                disabled: saving;
+                                                clicked => {
+                                                    root.save-telegram-clicked(false, root.telegram-bot-token, root.telegram-chat-id);
+                                                }
+                                            }
+                                        }
+
+                                        GhostButton {
+                                            text: telegram-expanded ? "收起 ▴" : "配置 ▾";
+                                            clicked => { root.telegram-expanded = !root.telegram-expanded; }
+                                        }
+                                    }
+                                }
+
+                                if telegram-expanded : Rectangle {
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.subtle;
+
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 10px;
+
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                width: 72px;
+                                                text: "Bot Token";
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: Theme.text;
+                                                vertical-alignment: center;
+                                            }
+                                            LineEdit {
+                                                horizontal-stretch: 1;
+                                                height: 30px;
+                                                font-size: 12px;
+                                                input-type: password;
+                                                placeholder-text: "输入 Bot Token";
+                                                text <=> root.telegram-bot-token;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Text {
+                                                width: 72px;
+                                                text: "Chat ID";
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: Theme.text;
+                                                vertical-alignment: center;
+                                            }
+                                            LineEdit {
+                                                horizontal-stretch: 1;
+                                                height: 30px;
+                                                font-size: 12px;
+                                                placeholder-text: "输入数字 Chat ID（多个用逗号分隔）";
+                                                text <=> root.telegram-chat-id;
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: end;
+
+                                            GhostButton {
+                                                text: testing-telegram ? "测试中..." : "测试推送";
+                                                enabled: !testing-telegram && !saving && telegram-bot-token != "" && telegram-chat-id != "";
+                                                clicked => {
+                                                    root.test-telegram-clicked(root.telegram-bot-token, root.telegram-chat-id);
+                                                }
+                                            }
+
+                                            GhostButton {
+                                                text: saving ? "保存中..." : "保存配置";
+                                                primary: true;
+                                                enabled: !saving;
+                                                clicked => {
+                                                    root.save-telegram-clicked(root.telegram-enabled, root.telegram-bot-token, root.telegram-chat-id);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 8px;
+                                    background: transparent;
+                                }
+
+                                Rectangle {
+                                    height: 1px;
+                                    background: Theme.border;
+                                }
+                            }
+                        }
+
+                        SettingRow {
+                            label: "隐藏托盘";
+                            SegmentedGroup {
+                                SegmentOption { text: "关闭"; selected: !hide-tray; disabled: saving; clicked => { root.toggle-hide-tray(false); } }
+                                SegmentOption { text: "开启"; selected: hide-tray; disabled: saving; clicked => { root.toggle-hide-tray(true); } }
+                            }
+                            GhostButton {
+                                text: "退出程序";
+                                danger: true;
+                                clicked => { root.quit-app-clicked(); }
+                            }
+                        }
+
+                        SettingRow {
+                            label: "跟随启动";
+                            SegmentedGroup {
+                                SegmentOption { text: "关闭"; selected: !launch-with-antigravity; disabled: saving; clicked => { root.toggle-launch-with-antigravity(false); } }
+                                SegmentOption { text: "开启"; selected: launch-with-antigravity; disabled: saving; clicked => { root.toggle-launch-with-antigravity(true); } }
+                            }
+                        }
+
+                        // 优化后的账号导入/导出备份区块（明文凭据风险说明 + 处理中禁用态 + 导出后结果反馈条与一键定位目录）
+                        Rectangle {
+                            VerticalLayout {
+                                padding-top: 8px;
+                                padding-bottom: 4px;
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+
+                                    Text {
+                                        width: 82px;
+                                        text: "账号备份";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        vertical-alignment: center;
+                                    }
+
+                                    HorizontalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 8px;
+                                        alignment: start;
+
+                                        GhostButton {
+                                            text: file-dialog-open ? "处理中..." : "导入账号备份";
+                                            enabled: !file-dialog-open;
+                                            clicked => { root.import-json-file-clicked(); }
+                                        }
+
+                                        GhostButton {
+                                            text: file-dialog-open ? "处理中..." : "导出全部账号 (" + account-count + ")";
+                                            enabled: account-count > 0 && !file-dialog-open;
+                                            clicked => { root.export-accounts-clicked(); }
+                                        }
+                                    }
+                                }
+
+                                if last-export-summary != "" : HorizontalLayout {
+                                    padding-left: 94px;
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        border-radius: 6px;
+                                        border-width: 1px;
+                                        border-color: Theme.ok-border;
+                                        background: Theme.ok-bg;
+
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 8px;
+                                            padding-top: 6px;
+                                            padding-bottom: 6px;
+                                            spacing: 8px;
+                                            alignment: space-between;
+
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                text: "✓ " + last-export-summary;
+                                                font-size: 11px;
+                                                font-weight: 500;
+                                                color: Theme.ok-5h;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+
+                                            if last-export-path != "" : Rectangle {
+                                                height: 22px;
+                                                border-radius: 4px;
+                                                border-width: 1px;
+                                                border-color: Theme.ok-border;
+                                                background: open-dir-ta.has-hover ? Theme.card : transparent;
+                                                HorizontalLayout {
+                                                    padding-left: 7px;
+                                                    padding-right: 7px;
+                                                    Text {
+                                                        text: "打开目录 ↗";
+                                                        font-size: 10px;
+                                                        font-weight: 600;
+                                                        color: Theme.ok-5h;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                                open-dir-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.open-export-folder-clicked(root.last-export-path); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 0px;
+
+                    Text {
+                        text: "Power by ";
+                        font-size: 10px;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        height: 16px;
+                        background: transparent;
+
+                        HorizontalLayout {
+                            Text {
+                                text: "li5bo5";
+                                font-size: 10px;
+                                font-weight: 600;
+                                color: author-ta.has-hover ? Theme.accent : Theme.text-sec;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        author-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-author-url-clicked(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

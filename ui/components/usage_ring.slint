@@ -1,0 +1,126 @@
+import { Theme } from "../theme.slint";
+import { QuotaSlotData } from "../types.slint";
+
+/// 还原 Antigravity View Usage 16px 圆环进度条
+export component UsageRing inherits Rectangle {
+    in property <bool> has-value: false;
+    in property <int> percentage: 0;
+    in property <bool> is-weekly: true;
+
+    width: 16px;
+    height: 16px;
+    background: transparent;
+
+    property <int> clamped: has-value ? Math.max(0, Math.min(100, percentage)) : 0;
+    property <bool> depleted: has-value && clamped == 0;
+    property <color> ring-color: clamped > 50
+        ? (is-weekly ? Theme.ok-wk : Theme.ok-5h)
+        : clamped >= 21
+            ? (is-weekly ? Theme.warn-wk : Theme.warn-5h)
+            : (is-weekly ? Theme.danger-wk : Theme.danger-5h);
+
+    property <angle> end-angle: -90deg + clamped * 3.6deg;
+    property <float> end-x: 8.0 + 6.2 * Math.cos(end-angle);
+    property <float> end-y: 8.0 + 6.2 * Math.sin(end-angle);
+
+    // 底层轨道圆环
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        fill: transparent;
+        stroke: depleted ? Theme.track-empty : Theme.track;
+        stroke-width: 2.2px;
+
+        MoveTo { x: 8; y: 1.8; }
+        ArcTo { radius-x: 6.2; radius-y: 6.2; x: 8; y: 14.2; sweep: true; }
+        ArcTo { radius-x: 6.2; radius-y: 6.2; x: 8; y: 1.8; sweep: true; }
+    }
+
+    // 100% 满圆
+    if clamped >= 100 : Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        fill: transparent;
+        stroke: ring-color;
+        stroke-width: 2.2px;
+
+        MoveTo { x: 8; y: 1.8; }
+        ArcTo { radius-x: 6.2; radius-y: 6.2; x: 8; y: 14.2; sweep: true; }
+        ArcTo { radius-x: 6.2; radius-y: 6.2; x: 8; y: 1.8; sweep: true; }
+    }
+
+    // 1% ~ 99% 动态弧长
+    if clamped > 0 && clamped < 100 : Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        fill: transparent;
+        stroke: ring-color;
+        stroke-width: 2.2px;
+        stroke-line-cap: round;
+
+        MoveTo { x: 8; y: 1.8; }
+        ArcTo {
+            radius-x: 6.2;
+            radius-y: 6.2;
+            x: end-x;
+            y: end-y;
+            large-arc: clamped > 50;
+            sweep: true;
+        }
+    }
+}
+
+/// 单行额度展示：左侧名称 + 重置时间，右侧剩余百分比 + 圆环
+export component UsageRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <QuotaSlotData> slot;
+    in property <bool> is-weekly: true;
+
+    height: 19px;
+    spacing: 4px;
+    alignment: space-between;
+
+    Text {
+        horizontal-stretch: 1;
+        min-width: 0px;
+        text: slot.reset-text != "" ? (label + slot.reset-text) : label;
+        font-size: 11px;
+        color: Theme.text-sec;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    HorizontalLayout {
+        spacing: 5px;
+        alignment: end;
+
+        Text {
+            text: slot.text;
+            font-size: 11px;
+            font-weight: slot.depleted ? 600 : 500;
+            color: slot.depleted ? Theme.danger-5h : Theme.text-sec;
+            vertical-alignment: center;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            UsageRing {
+                has-value: slot.present;
+                percentage: slot.percentage;
+                is-weekly: is-weekly;
+            }
+        }
+    }
+}

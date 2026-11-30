@@ -1,0 +1,75 @@
+[package]
+name = "agy-kit"
+version = "1.0.0"
+description = "AgyKit - 纯 Rust + Slint 无 WebView 的 Antigravity 账号管理与底栏状态助手"
+authors = ["AgyKit"]
+license = "AGPL-3.0-only"
+edition = "2021"
+build = "build.rs"
+
+[[bin]]
+name = "AgyKit"
+path = "src/main.rs"
+
+[build-dependencies]
+slint-build = "1"
+winresource = "0.1"
+
+[dependencies]
+# Slint 纯软件渲染（零 WebView、零 GPU 驱动常驻开销）
+slint = { version = "1", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-software", "raw-window-handle-06"] }
+raw-window-handle = "0.6"
+
+# 桌面平台能力（替代 Tauri 壳与插件）
+tray-icon = "0.19"
+png = "0.17"
+rfd = "0.15"
+open = "5"
+arboard = "3"
+
+# 核心业务依赖
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+dirs = "5.0"
+reqwest = { version = "0.12", features = ["json", "gzip", "deflate", "socks", "rustls-tls-native-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "time"] }
+tracing-appender = "0.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+base64 = "0.22"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+aes-gcm = "0.10"
+thiserror = "2"
+sha2 = "0.10"
+url = "2.5"
+regex = "1"
+rand = "0.8"
+sysinfo = "0.33"
+uuid = { version = "1.10", features = ["v4"] }
+fs2 = "0.4"
+md5 = "0.7"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+junction = "1"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = "s"

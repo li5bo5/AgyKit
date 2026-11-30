@@ -1,0 +1,700 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { AccountCardData } from "../types.slint";
+import { UsageRow } from "usage_ring.slint";
+
+/// 单张账号卡片（支持左上角 6 圆点拖拽手柄、跟手悬浮预览卡、沿途卡片平滑让位动画、3 态徽章与跨操作互斥）
+export component AccountCard inherits Rectangle {
+    in property <AccountCardData> account;
+    in property <int> slot-index: -1;
+    in property <int> dragging-index: -1;
+    in property <int> drag-over-index: -1;
+    in property <length> grid-stride-x: 0px;
+    in property <length> grid-stride-y: 0px;
+    in property <bool> is-ghost: false;
+    in property <bool> is-dragging: false;
+    in property <bool> is-drag-over: false;
+    in property <bool> any-switching: false;
+    in property <bool> any-refreshing: false;
+
+    callback switch-clicked(string);
+    callback refresh-clicked(string);
+    callback delete-clicked(string, string);
+    callback country-clicked(string);
+    callback toggle-enabled-clicked(string, bool);
+    callback label-picker-clicked(string, string, string, string, bool);
+    callback dismiss-error-clicked(string);
+    callback copy-error-clicked(string);
+    callback verify-url-clicked(string);
+    callback relogin-clicked(string);
+    callback drag-started(string, int, length, length, length, length);
+    callback drag-pointer-moved(string, length, length);
+    callback drag-released();
+
+    // 按当前拖拽源与悬停目标计算每张静止槽位在让位期间应偏移的目标网格索引
+    pure function compute-shifted-index() -> int {
+        if is-ghost || slot-index < 0 || dragging-index < 0 || drag-over-index < 0 || dragging-index == drag-over-index || slot-index == dragging-index {
+            return slot-index;
+        }
+        if dragging-index < drag-over-index {
+            if slot-index > dragging-index && slot-index <= drag-over-index {
+                return slot-index - 1;
+            }
+        } else {
+            if slot-index >= drag-over-index && slot-index < dragging-index {
+                return slot-index + 1;
+            }
+        }
+        return slot-index;
+    }
+
+    property <int> shifted-index: compute-shifted-index();
+    property <length> target-shift-x: slot-index >= 0 && shifted-index != slot-index
+        ? (Math.mod(shifted-index, 4) - Math.mod(slot-index, 4)) * grid-stride-x
+        : 0px;
+    property <length> target-shift-y: slot-index >= 0 && shifted-index != slot-index
+        ? (Math.floor(shifted-index / 4) - Math.floor(slot-index / 4)) * grid-stride-y
+        : 0px;
+
+    preferred-width: 0px;
+    min-width: 0px;
+    horizontal-stretch: 1;
+    min-height: body.preferred-height;
+    preferred-height: body.preferred-height;
+    background: transparent;
+
+    // 底层 TouchArea 槽位在拖拽期间保持原地静止（防指针坐标正反馈抽搐），视觉层 `card-surface` 独立平滑位移动画
+    card-surface := Rectangle {
+        x: root.target-shift-x;
+        y: root.target-shift-y;
+        width: root.width;
+        height: root.height;
+        border-radius: 12px;
+        border-width: is-ghost ? 1.5px : is-drag-over ? 2px : 1px;
+        border-color: is-ghost || is-dragging || is-drag-over
+            ? Theme.accent
+            : account.is-current
+                ? Theme.selected-border
+                : Theme.border;
+        background: is-ghost || account.is-current
+            ? Theme.selected-bg
+            : Theme.card;
+        opacity: (!is-ghost && is-dragging) ? 0.22 : 1.0;
+        drop-shadow-blur: is-ghost ? 22px : 0px;
+        drop-shadow-offset-y: is-ghost ? 10px : 0px;
+        drop-shadow-color: is-ghost ? #00000038 : transparent;
+
+        animate x, y, opacity, border-color, background {
+            duration: 180ms;
+            easing: cubic-bezier(0.2, 0.8, 0.2, 1.0);
+        }
+
+        body := VerticalLayout {
+            padding: 11px;
+            spacing: 9px;
+
+            // ===== 头部：第一行 2×3 六圆点拖拽手柄 + 邮箱 + 归属地；第二行 标签核验 + 3 态徽章（活跃中/休眠中/异常）+ 备注 =====
+            VerticalLayout {
+                spacing: 5px;
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    height: 20px;
+
+                    drag-handle := Rectangle {
+                        width: 14px;
+                        height: 20px;
+                        background: transparent;
+
+                        property <color> dot-color: is-ghost || is-dragging || drag-ta.has-hover
+                            ? Theme.text-sec
+                            : Theme.text-muted;
+
+                        // 自绘 2 列 × 3 行 6 圆点拖拽移动标志（避免字体差异导致字符模糊）
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2.5px;
+
+                            for _row in [0, 1, 2] : HorizontalLayout {
+                                alignment: center;
+                                spacing: 2.5px;
+                                Rectangle {
+                                    width: 2.5px;
+                                    height: 2.5px;
+                                    border-radius: 1.25px;
+                                    background: drag-handle.dot-color;
+                                }
+                                Rectangle {
+                                    width: 2.5px;
+                                    height: 2.5px;
+                                    border-radius: 1.25px;
+                                    background: drag-handle.dot-color;
+                                }
+                            }
+                        }
+
+                        drag-ta := TouchArea {
+                            enabled: !root.is-ghost;
+                            mouse-cursor: is-dragging ? grabbing : move;
+                            pointer-event(ev) => {
+                                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                                    root.drag-started(
+                                        account.id,
+                                        root.slot-index,
+                                        root.width,
+                                        root.height,
+                                        root.absolute-position.x,
+                                        root.absolute-position.y
+                                    );
+                                } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left)
+                                    || ev.kind == PointerEventKind.cancel
+                                {
+                                    root.drag-released();
+                                }
+                            }
+                            moved => {
+                                if self.pressed {
+                                    root.drag-pointer-moved(
+                                        account.id,
+                                        self.mouse-x - self.pressed-x,
+                                        self.mouse-y - self.pressed-y
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    spacing: 0px;
+
+                    Text {
+                        min-width: 0px;
+                        text: account.email-prefix;
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if account.email-domain != "" : Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: account.email-domain;
+                        font-size: 12px;
+                        font-weight: 400;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                Rectangle {
+                    height: 20px;
+                    border-radius: 4px;
+                    border-width: account.region-blocked ? 1px : 0px;
+                    border-color: Theme.danger-border;
+                    background: account.region-blocked
+                        ? Theme.danger-bg-strong
+                        : country-ta.has-hover ? Theme.hover : transparent;
+
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+
+                        Text {
+                            text: account.region-blocked ? "地区受限 ↗" : "归属地 ↗";
+                            font-size: 10px;
+                            font-weight: account.region-blocked ? 600 : 500;
+                            color: account.region-blocked
+                                ? Theme.danger-5h
+                                : country-ta.has-hover ? Theme.text : Theme.text-sec;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    country-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.country-clicked(account.email); }
+                    }
+                }
+            }
+
+            // 第二行：7px 启用开关圆点 + 身份标签核验 + 统一 3 态枚举徽章（活跃中 / 休眠中 / 异常）+ 备注
+            HorizontalLayout {
+                spacing: 4px;
+                height: 20px;
+                alignment: start;
+
+                enable-btn := Rectangle {
+                    width: 14px;
+                    height: 20px;
+                    background: transparent;
+
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 3.5px;
+                        border-width: account.enabled ? 0px : 1.5px;
+                        border-color: enable-ta.has-hover ? Theme.text-sec : Theme.text-muted;
+                        background: account.enabled
+                            ? (enable-ta.has-hover ? Theme.text : Theme.text-sec)
+                            : transparent;
+                    }
+
+                    enable-ta := TouchArea {
+                        enabled: !root.is-ghost;
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-enabled-clicked(account.id, !account.enabled); }
+                    }
+                }
+
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    spacing: 6px;
+                    alignment: start;
+
+                Rectangle {
+                    height: 19px;
+                    border-radius: 4px;
+                    border-width: 1px;
+                    border-color: account.label-verified ? Theme.ok-border : Theme.danger-border;
+                    background: account.label-verified ? Theme.ok-bg : Theme.danger-bg-strong;
+
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 5px;
+
+                        Text {
+                            text: account.display-label + " ▾";
+                            font-size: 10px;
+                            font-weight: 600;
+                            color: account.label-verified ? Theme.ok-5h : Theme.danger-5h;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.label-picker-clicked(
+                                account.id,
+                                account.email,
+                                account.display-label,
+                                account.label-hint,
+                                account.label-verified
+                            );
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 19px;
+                    border-radius: 4px;
+                    border-width: 1px;
+                    border-color: account.health-code == "active"
+                        ? Theme.selected-border
+                        : account.health-code == "abnormal"
+                            ? Theme.danger-border
+                            : Theme.border;
+                    background: account.health-code == "active"
+                        ? Theme.selected-cap-bg
+                        : account.health-code == "abnormal"
+                            ? Theme.danger-bg-strong
+                            : Theme.subtle;
+
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+
+                        Text {
+                            text: account.health-label;
+                            font-size: 10px;
+                            font-weight: 600;
+                            color: account.health-code == "active"
+                                ? Theme.accent
+                                : account.health-code == "abnormal"
+                                    ? Theme.danger-5h
+                                    : Theme.text-sec;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                if account.notes != "" : Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: account.notes;
+                    font-size: 10px;
+                    color: Theme.warn-5h;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                }
+            }
+        }
+
+        // ===== 禁用状态提示条 =====
+        if account.disabled : Rectangle {
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Theme.danger-border;
+            background: Theme.danger-bg;
+            height: 26px;
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 6px;
+                spacing: 6px;
+
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: "状态异常: " + account.disabled-reason;
+                    font-size: 11px;
+                    color: Theme.danger-5h;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    height: 18px;
+                    border-radius: 4px;
+                    background: relogin-sm-ta.has-hover ? Theme.red-btn-hover : Theme.red-btn;
+
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        Text {
+                            text: "重新登录";
+                            font-size: 10px;
+                            font-weight: 600;
+                            color: #FFFFFF;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    relogin-sm-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.relogin-clicked(account.email); }
+                    }
+                }
+            }
+        }
+
+        // ===== 额度面板（含修复后可滚动、可复制错误覆盖遮罩）=====
+        Rectangle {
+            min-height: 114px;
+            vertical-stretch: 1;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: account.any-depleted
+                ? Theme.danger-border
+                : account.is-current
+                    ? Theme.selected-border
+                    : Theme.border;
+            background: account.any-depleted
+                ? Theme.danger-bg
+                : account.is-current
+                    ? Theme.selected-cap-bg
+                    : Theme.subtle;
+            clip: true;
+
+            VerticalLayout {
+                padding: 9px;
+                spacing: 5px;
+
+                VerticalLayout {
+                    spacing: 1px;
+                    Text {
+                        text: "Gemini Models";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        height: 17px;
+                        vertical-alignment: center;
+                    }
+                    UsageRow {
+                        label: "Week";
+                        slot: account.gemini-weekly;
+                        is-weekly: true;
+                    }
+                    if account.gemini-5h.present : UsageRow {
+                        label: "5h";
+                        slot: account.gemini-5h;
+                        is-weekly: false;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 1px;
+                    Text {
+                        text: "Claude and GPT models";
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.text;
+                        height: 17px;
+                        vertical-alignment: center;
+                    }
+                    UsageRow {
+                        label: "Week";
+                        slot: account.claude-weekly;
+                        is-weekly: true;
+                    }
+                    if account.claude-5h.present : UsageRow {
+                        label: "5h";
+                        slot: account.claude-5h;
+                        is-weekly: false;
+                    }
+                }
+            }
+
+            if account.show-error : Rectangle {
+                width: 100%;
+                height: 100%;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.danger-border;
+                background: Theme.danger-overlay;
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 4px;
+
+                    HorizontalLayout {
+                        spacing: 4px;
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: account.error-title;
+                            font-size: 11px;
+                            font-weight: 700;
+                            color: Theme.danger-5h;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        Rectangle {
+                            width: 18px;
+                            height: 18px;
+                            border-radius: 4px;
+                            background: close-err-ta.has-hover ? Theme.danger-bg-strong : transparent;
+                            Text {
+                                text: "×";
+                                font-size: 13px;
+                                font-weight: 700;
+                                color: Theme.danger-5h;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            close-err-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.dismiss-error-clicked(account.error-key); }
+                            }
+                        }
+                    }
+
+                    // 显式以 VerticalLayout 测量文本换行高度并绑定 content-height，修复长错误无法滚动的缺陷
+                    ScrollView {
+                        vertical-stretch: 1;
+                        content-width: Math.max(1px, self.width - 14px);
+                        content-height: err-body.preferred-height;
+
+                        err-body := VerticalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: Math.max(1px, parent.width - 14px);
+                            height: self.preferred-height;
+                            padding-right: 4px;
+
+                            Text {
+                                text: account.error-message;
+                                font-size: 10px;
+                                color: Theme.danger-5h;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        if account.verify-url != "" : Rectangle {
+                            height: 21px;
+                            border-radius: 5px;
+                            background: verify-ta.has-hover ? Theme.red-btn-hover : Theme.red-btn;
+                            HorizontalLayout {
+                                padding-left: 7px;
+                                padding-right: 7px;
+                                Text {
+                                    text: "去验证 ↗";
+                                    font-size: 10px;
+                                    font-weight: 600;
+                                    color: #FFFFFF;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            verify-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.verify-url-clicked(account.verify-url); }
+                            }
+                        }
+
+                        if account.auth-failed : Rectangle {
+                            height: 21px;
+                            border-radius: 5px;
+                            background: relogin-ta.has-hover ? Theme.primary-hover : Theme.primary-bg;
+                            HorizontalLayout {
+                                padding-left: 7px;
+                                padding-right: 7px;
+                                Text {
+                                    text: "重新登录";
+                                    font-size: 10px;
+                                    font-weight: 600;
+                                    color: Theme.primary-text;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            relogin-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.relogin-clicked(account.email); }
+                            }
+                        }
+
+                        Rectangle {
+                            height: 21px;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: Theme.danger-border;
+                            background: copy-err-ta.has-hover ? Theme.danger-bg-strong : transparent;
+                            HorizontalLayout {
+                                padding-left: 7px;
+                                padding-right: 7px;
+                                Text {
+                                    text: "复制错误";
+                                    font-size: 10px;
+                                    font-weight: 500;
+                                    color: Theme.danger-5h;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            copy-err-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.copy-error-clicked(account.error-message); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ===== 底部三个等宽按钮（统一浅底描边风格 + 跨操作互斥禁灰 + 窄宽省略保护）=====
+        HorizontalLayout {
+            spacing: 6px;
+            height: 28px;
+
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: (account.enabled && !account.is-current && !any-switching && switch-ta.has-hover)
+                    ? Theme.border-strong
+                    : Theme.border;
+                background: (!account.enabled || account.is-current)
+                    ? Theme.subtle
+                    : switch-ta.has-hover && !any-switching
+                        ? Theme.hover
+                        : Theme.subtle;
+                opacity: account.is-current ? 0.75 : (!account.enabled || any-switching) ? 0.55 : 1.0;
+
+                Text {
+                    text: account.is-current
+                        ? "当前账号"
+                        : !account.enabled
+                            ? "未启用"
+                            : account.is-switching ? "切换中..." : "切换账号";
+                    font-size: 11px;
+                    font-weight: 500;
+                    color: (account.is-current || !account.enabled) ? Theme.text-muted : Theme.text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                switch-ta := TouchArea {
+                    enabled: !root.is-ghost && account.enabled && !account.is-current && !any-switching;
+                    mouse-cursor: (!account.enabled || account.is-current || any-switching) ? not-allowed : pointer;
+                    clicked => { root.switch-clicked(account.id); }
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: (!account.is-current && !any-refreshing && refresh-ta.has-hover)
+                    ? Theme.border-strong
+                    : Theme.border;
+                background: account.is-current
+                    ? Theme.subtle
+                    : refresh-ta.has-hover && !any-refreshing
+                        ? Theme.hover
+                        : Theme.subtle;
+                opacity: account.is-current ? 0.75 : any-refreshing ? 0.55 : 1.0;
+
+                Text {
+                    text: account.is-current
+                        ? "实时同步"
+                        : account.is-refreshing ? "刷新中..." : "额度刷新";
+                    font-size: 11px;
+                    font-weight: 500;
+                    color: account.is-current ? Theme.text-muted : Theme.text;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                refresh-ta := TouchArea {
+                    enabled: !root.is-ghost && !account.is-current && !any-refreshing;
+                    mouse-cursor: (account.is-current || any-refreshing) ? not-allowed : pointer;
+                    clicked => { root.refresh-clicked(account.id); }
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: del-ta.has-hover && !any-switching ? Theme.danger-border : Theme.border;
+                background: del-ta.has-hover && !any-switching ? Theme.danger-bg-strong : Theme.subtle;
+                opacity: any-switching ? 0.55 : 1.0;
+
+                Text {
+                    text: "删除账号";
+                    font-size: 11px;
+                    font-weight: 500;
+                    color: del-ta.has-hover && !any-switching ? Theme.danger-5h : Theme.text-sec;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                del-ta := TouchArea {
+                    enabled: !root.is-ghost && !any-switching;
+                    mouse-cursor: any-switching ? not-allowed : pointer;
+                    clicked => { root.delete-clicked(account.id, account.email); }
+                }
+            }
+        }
+    }
+    }
+}

@@ -1,0 +1,5 @@
+/target
+/release-portable
+/.agents
+/一键打包exe.bat
+*.log
