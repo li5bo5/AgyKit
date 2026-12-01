@@ -4,12 +4,6 @@ export enum ToastKind {
     info,
 }
 
-export enum AddTab {
-    native-login,
-    token,
-    local,
-}
-
 export struct QuotaSlotData {
     present: bool,
     percentage: int,
@@ -18,35 +12,31 @@ export struct QuotaSlotData {
     depleted: bool,
 }
 
+export struct ManagedAccountItem {
+    id: string,
+    email: string,
+    display-label: string,
+    label-verified: bool,
+    is-current: bool,
+}
+
 export struct AccountCardData {
     id: string,
     email: string,
     email-prefix: string,
     email-domain: string,
-    notes: string,
     enabled: bool,
     is-current: bool,
     is-switching: bool,
-    is-refreshing: bool,
     health-label: string,
     health-code: string,
     display-label: string,
     label-verified: bool,
     label-hint: string,
-    region-blocked: bool,
-    auth-failed: bool,
-    disabled: bool,
-    disabled-reason: string,
     any-depleted: bool,
 
     gemini-weekly: QuotaSlotData,
     gemini-5h: QuotaSlotData,
     claude-weekly: QuotaSlotData,
     claude-5h: QuotaSlotData,
-
-    show-error: bool,
-    error-key: string,
-    error-title: string,
-    error-message: string,
-    verify-url: string,
 }

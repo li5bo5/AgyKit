@@ -29,7 +29,6 @@ const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x01000000;
 
 pub const HOOK_ACCOUNT_ARG: &str = "--hook-account";
 pub const SWITCH_ACCOUNT_ARG: &str = "--switch-account";
-pub const RESUME_CONV_ARG: &str = "--resume-conv";
 const HOOK_KEY: &str = "agykit-account";
 const HOOK_WRAPPER_FILE: &str = "agykit-hook.cmd";
 
@@ -40,8 +39,6 @@ struct PreInvocationInput {
     invocation_num: u64,
     #[serde(default)]
     last_user_input: String,
-    #[serde(default, alias = "conversation_id")]
-    conversation_id: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -71,26 +68,6 @@ pub fn parse_switch_account_arg(args: &[String]) -> Option<String> {
                 .filter(|s| !s.is_empty());
         }
         if let Some(rest) = arg.strip_prefix("--switch-account=") {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// 从命令行参数中提取 `--resume-conv <uuid>` 或 `--resume-conv=<uuid>`
-pub fn parse_resume_conv_arg(args: &[String]) -> Option<String> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == RESUME_CONV_ARG {
-            return iter
-                .next()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-        }
-        if let Some(rest) = arg.strip_prefix("--resume-conv=") {
             let trimmed = rest.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
@@ -215,11 +192,7 @@ pub fn format_accounts_plain(accounts: &[Account], current_id: Option<&str>) -> 
             name.push_str(&format!(" [{}]", note));
         }
 
-        let status_label = if !acc.enabled && !is_current {
-            format!("{}·未启用", health.label())
-        } else {
-            health.label().to_string()
-        };
+        let status_label = health.label();
 
         items.push(format!(
             "【{}】{}（{} | {} | G: {} | C: {}）",
@@ -341,15 +314,11 @@ fn build_user_message_terminate_json(message: &str) -> String {
 }
 
 /// 脱离 Antigravity 宿主进程树拉起 `AgyKit.exe --switch-account <id>`（强制全 Stdio::null()，杜绝 EPIPE 管道继承）
-fn spawn_detached_switch_process(account_id: &str, conv_id: Option<&str>) -> Result<(), String> {
+fn spawn_detached_switch_process(account_id: &str) -> Result<(), String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("无法获取 AgyKit 可执行文件路径: {}", e))?;
 
-    let mut args = vec![SWITCH_ACCOUNT_ARG.to_string(), account_id.to_string()];
-    if let Some(cid) = conv_id.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push(RESUME_CONV_ARG.to_string());
-        args.push(cid.to_string());
-    }
+    let args = vec![SWITCH_ACCOUNT_ARG.to_string(), account_id.to_string()];
 
     let spawn_with = |flags: u32| {
         let mut cmd = Command::new(&exe);
@@ -390,7 +359,7 @@ fn handle_pre_invocation_payload(
     raw_stdin: &str,
     accounts: &[Account],
     current_id: Option<&str>,
-    dispatch_switch: impl FnOnce(&str, Option<&str>) -> Result<(), String>,
+    dispatch_switch: impl FnOnce(&str) -> Result<(), String>,
 ) -> String {
     let Ok(input) = serde_json::from_str::<PreInvocationInput>(raw_stdin) else {
         return "{}".to_string();
@@ -400,10 +369,6 @@ fn handle_pre_invocation_payload(
     }
     let Some(cmd) = parse_account_command(&input.last_user_input) else {
         return "{}".to_string();
-    };
-    let conv_id = {
-        let c = input.conversation_id.trim();
-        (!c.is_empty()).then_some(c)
     };
 
     if cmd == AccountCommand::List {
@@ -422,28 +387,14 @@ fn handle_pre_invocation_payload(
                 let text = format!("当前已在使用 {}，无需重启切换。", target.email);
                 return build_user_message_terminate_json(&text);
             }
-            if target.pending_oauth {
-                let text = format!(
-                    "账号 {} 尚未完成登录捕获，无法切换。请先在 AgyKit 主窗口完成官方客户端登录或导入凭据。",
-                    target.email
-                );
-                return build_user_message_terminate_json(&text);
-            }
-            if target.disabled {
-                let text = format!(
-                    "账号 {} 当前处于异常/禁用状态，无法切换。请先在 AgyKit 主窗口重新登录恢复。",
-                    target.email
-                );
-                return build_user_message_terminate_json(&text);
-            }
             if !target.enabled {
                 let text = format!(
-                    "账号 {} 当前未启用，请先在 AgyKit 主面板开启启用圆点后再切换。",
+                    "账号 {} 当前已停用，请先在 AgyKit 主面板开启启用圆点后再切换。",
                     target.email
                 );
                 return build_user_message_terminate_json(&text);
             }
-            match dispatch_switch(&target.id, conv_id) {
+            match dispatch_switch(&target.id) {
                 Ok(()) => {
                     let text = format!(
                         "正在重启 Antigravity 并切换至 {}…（若正在使用 Remote Control，重启后请在网页端同步切换为对应 Google 账号即可重连）",
@@ -766,69 +717,51 @@ mod tests {
         use crate::modules::antigravity_capsule::format_four_part_status;
 
         assert_eq!(
-            format_four_part_status(true, true, true, false, Some("demo@gmail.com")),
+            format_four_part_status(true, true, true, Some("demo@gmail.com")),
             "AgyKit状态：运行中\n本地面板：已连接\nAntigravity状态：运行中\n当前账号：demo@gmail.com"
         );
         assert_eq!(
-            format_four_part_status(true, true, true, true, Some("demo@gmail.com")),
-            "AgyKit状态：运行中\n本地面板：已连接\nAntigravity状态：待更新\n当前账号：demo@gmail.com"
+            format_four_part_status(false, true, true, Some("demo@gmail.com")),
+            "AgyKit状态：未运行\n本地面板：已连接\nAntigravity状态：运行中\n当前账号：demo@gmail.com"
         );
         assert_eq!(
-            format_four_part_status(false, true, true, true, Some("demo@gmail.com")),
-            "AgyKit状态：未运行\n本地面板：未连接\nAntigravity状态：运行中\n当前账号：demo@gmail.com"
-        );
-        assert_eq!(
-            format_four_part_status(true, false, false, false, None),
+            format_four_part_status(true, false, false, None),
             "AgyKit状态：运行中\n本地面板：未连接\nAntigravity状态：未运行\n当前账号：未选择"
         );
     }
 
     #[test]
-    fn handle_pre_invocation_blocks_disabled_account_and_displays_three_states() {
-        let mut disabled_acc = make_acc("a2", "bob@gmail.com", None, 90, 90);
-        disabled_acc.disabled = true;
+    fn handle_pre_invocation_blocks_paused_account_and_displays_three_states() {
         let mut paused_acc = make_acc("a3", "carol@gmail.com", None, 100, 100);
         paused_acc.enabled = false;
         let accounts = vec![
             make_acc("a1", "alice@gmail.com", None, 50, 50),
-            disabled_acc,
+            make_acc("a2", "bob@gmail.com", None, 90, 90),
             paused_acc,
         ];
         let called = RefCell::new(false);
-
-        let out = handle_pre_invocation_payload(
-            r#"{"invocationNum":0,"lastUserInput":"/acc 2"}"#,
-            &accounts,
-            Some("a1"),
-            |_, _| {
-                *called.borrow_mut() = true;
-                Ok(())
-            },
-        );
-        assert!(!*called.borrow());
-        assert!(out.contains("异常/禁用状态"));
 
         let paused_out = handle_pre_invocation_payload(
             r#"{"invocationNum":0,"lastUserInput":"/acc 3"}"#,
             &accounts,
             Some("a1"),
-            |_, _| {
+            |_| {
                 *called.borrow_mut() = true;
                 Ok(())
             },
         );
         assert!(!*called.borrow());
-        assert!(paused_out.contains("未启用"));
+        assert!(paused_out.contains("已停用"));
 
         let list_out = handle_pre_invocation_payload(
             r#"{"invocationNum":0,"lastUserInput":"/acc"}"#,
             &accounts,
             Some("a1"),
-            |_, _| Ok(()),
+            |_| Ok(()),
         );
         assert!(list_out.contains("活跃中"));
-        assert!(list_out.contains("异常"));
-        assert!(list_out.contains("休眠中·未启用"));
+        assert!(list_out.contains("休眠中"));
+        assert!(list_out.contains("已停用"));
         assert!(list_out.contains("/acc"));
     }
 

@@ -217,8 +217,49 @@ pub fn restore_desktop_credential_snapshot(
     Ok(())
 }
 
-/// 写入 Windows 系统凭据、桌面回退凭据与已初始化的 CLI 凭据（任一步失败自动回滚快照）
+/// 将账号的本地黑盒桌面凭据快照原样写入系统凭据、桌面回退与 CLI 会话（任一步失败自动回滚）；
+/// 若历史旧账号尚未保存 `auth_snapshot`，平滑回退为根据 `account.token` 构造写入。
 pub fn write_antigravity_desktop_switch_credentials(account: &Account) -> Result<(), String> {
+    if let Some(ref snap) = account.auth_snapshot {
+        if snap.has_desktop_credentials() {
+            let home = dirs::home_dir().ok_or("无法获取 Home 目录")?;
+            let gemini_dir = home.join(".gemini");
+            let fallback_path = gemini_dir.join("jetski-standalone-oauth-token");
+            let cli_session = initialized_cli_session_path(&gemini_dir)?;
+            let previous = capture_desktop_credential_snapshot().ok();
+
+            let target = DesktopCredentialSnapshot {
+                system_secret: snap
+                    .system_credential_raw
+                    .clone()
+                    .or_else(|| snap.fallback_token_raw.clone()),
+                fallback_path: Some(fallback_path),
+                fallback_content: snap
+                    .fallback_token_raw
+                    .clone()
+                    .or_else(|| snap.system_credential_raw.clone()),
+                cli_path: cli_session.clone(),
+                cli_content: snap
+                    .cli_token_raw
+                    .clone()
+                    .or_else(|| snap.system_credential_raw.clone())
+                    .or_else(|| snap.fallback_token_raw.clone()),
+            };
+
+            crate::modules::logger::log_info(&format!(
+                "[Antigravity 2.0] 原样恢复本地黑盒桌面凭据快照: {}",
+                account.email
+            ));
+            if let Err(err) = restore_desktop_credential_snapshot(&target) {
+                if let Some(prev) = previous.as_ref() {
+                    let _ = restore_desktop_credential_snapshot(prev);
+                }
+                return Err(err);
+            }
+            return Ok(());
+        }
+    }
+
     let payload_json = build_antigravity_credential_payload(account)?;
     let home = dirs::home_dir().ok_or("无法获取 Home 目录")?;
     let gemini_dir = home.join(".gemini");
@@ -227,7 +268,7 @@ pub fn write_antigravity_desktop_switch_credentials(account: &Account) -> Result
     let previous = capture_desktop_credential_snapshot().ok();
 
     crate::modules::logger::log_info(&format!(
-        "[Antigravity 2.0] 写入系统凭据: {}",
+        "[Antigravity 2.0] 写入兼容系统凭据: {}",
         account.email
     ));
 

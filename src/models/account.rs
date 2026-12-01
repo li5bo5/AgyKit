@@ -5,38 +5,70 @@ fn default_enabled_true() -> bool {
     true
 }
 
+/// 官方客户端三端完整本地登录态黑盒快照（随单账号密文存储，切号时原样原子恢复，0 Google 云端请求）
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClientAuthSnapshot {
+    /// Windows Credential Manager `gemini:antigravity` 原文 JSON
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_credential_raw: Option<String>,
+    /// `%USERPROFILE%\.gemini\jetski-standalone-oauth-token` 原文
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_token_raw: Option<String>,
+    /// `%USERPROFILE%\.gemini\antigravity-cli\antigravity-oauth-token` 原文
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_token_raw: Option<String>,
+    /// `state.vscdb` 中 `antigravityUnifiedStateSync.oauthToken` 原始字节 Base64
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_db_oauth_token_b64: Option<String>,
+    /// `state.vscdb` 中 `antigravityUnifiedStateSync.userStatus` 原始字节 Base64
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_db_user_status_b64: Option<String>,
+    /// `state.vscdb` 中 `antigravityUnifiedStateSync.enterprisePreferences` 原始字节 Base64
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_db_enterprise_pref_b64: Option<String>,
+    /// `app_storage.json` 中 `agy.onboarding.lastLoginUsername` 原值 JSON
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_storage_last_login_user: Option<serde_json::Value>,
+    /// `app_storage.json` 中 `agy.onboarding.lastLoginIsGcpTos` 原值 JSON
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_storage_last_login_gcp_tos: Option<serde_json::Value>,
+    /// 捕获时间戳（Unix 秒）
+    #[serde(default)]
+    pub captured_at: i64,
+}
+
+impl ClientAuthSnapshot {
+    pub fn has_desktop_credentials(&self) -> bool {
+        self.system_credential_raw
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .fallback_token_raw
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+}
+
 /// 账号数据结构
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
     pub id: String,
     pub email: String,
     pub name: Option<String>,
-    /// 用户手动控制的启用开关（默认 true；false 时跳过自动切号、隐藏胶囊项并拦截切换）
+    /// 用户手动控制的启用开关（默认 true；false 时跳过自动切号并拦截切换）
     #[serde(default = "default_enabled_true")]
     pub enabled: bool,
     /// 用户手动选择的身份标签（Ultra / Pro / Pixel / Edu / Free）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_label: Option<String>,
-    /// 用户备注
+    /// 用户备注（底层保留用于兼容旧备份与 /acc 关键词匹配）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
-    /// 仅保存了邮箱/备注、尚未完成 OAuth 的待授权卡片。
-    #[serde(default)]
-    pub pending_oauth: bool,
     pub token: TokenData,
+    /// 官方客户端三端本地完整登录态快照（切号优先原样还原，旧账号缺失时平滑兼容并在切出时自动补全）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_snapshot: Option<ClientAuthSnapshot>,
     pub quota: Option<QuotaData>,
-    /// 账号因认证失效（如 refresh_token 吊销）而被标记为禁用
-    #[serde(default)]
-    pub disabled: bool,
-    /// 禁用原因说明
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disabled_reason: Option<String>,
-    /// 禁用时间戳（Unix 秒）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disabled_at: Option<i64>,
-    /// 最近一次配额错误信息
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quota_error: Option<QuotaErrorInfo>,
     pub created_at: i64,
     pub last_used: i64,
     /// 最近一次成功切换凭据的时间戳
@@ -55,13 +87,9 @@ impl Account {
             enabled: true,
             custom_label: None,
             notes: None,
-            pending_oauth: false,
             token,
+            auth_snapshot: None,
             quota: None,
-            disabled: false,
-            disabled_reason: None,
-            disabled_at: None,
-            quota_error: None,
             created_at: now,
             last_used: now,
         }
@@ -74,35 +102,6 @@ impl Account {
     pub fn update_quota(&mut self, quota: QuotaData) {
         self.quota = Some(quota);
     }
-
-    /// Token 失效（invalid_grant）导致的禁用，刷新成功后可自动解除
-    pub fn is_invalid_grant_disabled(&self) -> bool {
-        self.disabled
-            && self
-                .disabled_reason
-                .as_deref()
-                .is_some_and(|r| r.starts_with("invalid_grant"))
-    }
-
-    /// 清除禁用状态（三个字段一起重置）
-    pub fn clear_disabled(&mut self) {
-        self.disabled = false;
-        self.disabled_reason = None;
-        self.disabled_at = None;
-    }
-}
-
-/// 配额错误信息
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuotaErrorInfo {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<u16>,
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub validation_url: Option<String>,
-    pub timestamp: i64,
 }
 
 /// 账号索引数据（accounts.json）

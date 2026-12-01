@@ -124,14 +124,12 @@ component SettingRow inherits Rectangle {
     }
 }
 
-/// 设置弹窗（自然高度自适应居中、支持 Esc 关闭、含自动切号/纯 Hook/空闲更新、可折叠 Telegram 控制面及优化后的账号备份提示）
+/// 设置弹窗（自然高度自适应居中、支持 Esc 关闭、含自动切号/顶栏悬浮窗/纯 Hook、可折叠 Telegram 控制面及账号备份恢复）
 export component SettingsModal inherits Rectangle {
     in property <string> theme-mode: "system";
     in property <string> auto-switch-mode: "off";
     in property <bool> capsule-enabled: true;
-    in property <bool> auto-resume-after-switch: true;
     in property <bool> hook-account-enabled: true;
-    in property <bool> auto-update-on-idle: true;
     in property <bool> telegram-enabled: false;
     in-out property <string> telegram-bot-token: "";
     in-out property <string> telegram-chat-id: "";
@@ -139,7 +137,6 @@ export component SettingsModal inherits Rectangle {
     in property <bool> hide-tray: false;
     in property <bool> launch-with-antigravity: false;
     in property <bool> saving: false;
-    in property <bool> relaunching: false;
     in property <bool> file-dialog-open: false;
     in property <int> account-count: 0;
     in property <string> last-export-summary: "";
@@ -151,10 +148,7 @@ export component SettingsModal inherits Rectangle {
     callback change-theme(string);
     callback change-auto-switch-mode(string);
     callback toggle-capsule(bool);
-    callback relaunch-with-capsule-clicked();
-    callback toggle-auto-resume(bool);
     callback toggle-hook-account(bool);
-    callback toggle-auto-update-on-idle(bool);
     callback save-telegram-clicked(bool, string, string);
     callback test-telegram-clicked(string, string);
     callback toggle-hide-tray(bool);
@@ -279,23 +273,10 @@ export component SettingsModal inherits Rectangle {
                         }
 
                         SettingRow {
-                            label: "底栏胶囊";
+                            label: "顶栏悬浮窗";
                             SegmentedGroup {
                                 SegmentOption { text: "开启"; selected: capsule-enabled; disabled: saving; clicked => { root.toggle-capsule(true); } }
                                 SegmentOption { text: "关闭"; selected: !capsule-enabled; disabled: saving; clicked => { root.toggle-capsule(false); } }
-                            }
-                            GhostButton {
-                                text: relaunching ? "重启中..." : "重开生效";
-                                enabled: !relaunching;
-                                clicked => { root.relaunch-with-capsule-clicked(); }
-                            }
-                        }
-
-                        SettingRow {
-                            label: "切号续跑";
-                            SegmentedGroup {
-                                SegmentOption { text: "开启"; selected: auto-resume-after-switch; disabled: saving; clicked => { root.toggle-auto-resume(true); } }
-                                SegmentOption { text: "关闭"; selected: !auto-resume-after-switch; disabled: saving; clicked => { root.toggle-auto-resume(false); } }
                             }
                         }
 
@@ -304,14 +285,6 @@ export component SettingsModal inherits Rectangle {
                             SegmentedGroup {
                                 SegmentOption { text: "开启"; selected: hook-account-enabled; disabled: saving; clicked => { root.toggle-hook-account(true); } }
                                 SegmentOption { text: "关闭"; selected: !hook-account-enabled; disabled: saving; clicked => { root.toggle-hook-account(false); } }
-                            }
-                        }
-
-                        SettingRow {
-                            label: "空闲更新";
-                            SegmentedGroup {
-                                SegmentOption { text: "开启"; selected: auto-update-on-idle; disabled: saving; clicked => { root.toggle-auto-update-on-idle(true); } }
-                                SegmentOption { text: "关闭"; selected: !auto-update-on-idle; disabled: saving; clicked => { root.toggle-auto-update-on-idle(false); } }
                             }
                         }
 
@@ -497,13 +470,13 @@ export component SettingsModal inherits Rectangle {
                                         alignment: start;
 
                                         GhostButton {
-                                            text: file-dialog-open ? "处理中..." : "导入账号备份";
+                                            text: file-dialog-open ? "处理中..." : "恢复备份";
                                             enabled: !file-dialog-open;
                                             clicked => { root.import-json-file-clicked(); }
                                         }
 
                                         GhostButton {
-                                            text: file-dialog-open ? "处理中..." : "导出全部账号 (" + account-count + ")";
+                                            text: file-dialog-open ? "处理中..." : "备份 (" + account-count + ")";
                                             enabled: account-count > 0 && !file-dialog-open;
                                             clicked => { root.export-accounts-clicked(); }
                                         }

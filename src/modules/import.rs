@@ -1,570 +1,265 @@
-//! 账号导入模块（重写版）
+//! 账号导入与备份恢复模块（纯本地零 Google 云端请求版）
 //!
-//! - 本机导入：读取 Windows Credential Manager (`gemini:antigravity`)，优先直接复用官方客户端本地同源面板获取邮箱与初始额度（零额外云端查询）；
-//! - 文本/备份导入：支持完整 `Account` JSON 备份（完整保留原配额快照）、简化 JSON、2~5 段 `----` 分隔行、单/多行纯 `1//...` Refresh Token；
-//! - 新导入且无初始配额的账号：在导入当下克制单点同步一次初始配额（串行、遇 429/401 熔断即停）。
+//! - 本机导入：读取官方客户端三端本地状态快照 + 2B 本地面板 / `state.vscdb` / `app_storage.json` 邮箱（0 Google 云端请求）；
+//! - 备份恢复（设置页「恢复备份」）：解析 AgyKit 导出的完整 JSON 备份（兼容历史旧格式），先检测同邮箱冲突并由用户决定「保留本地跳过」或「覆盖已存在」，保留本机其他账号。
 
-use crate::models;
+use crate::models::{self, Account};
 use crate::modules;
 use serde_json::Value;
+use std::collections::HashSet;
 
-/// 从本机已登录的官方 Antigravity 客户端导入当前账号（优先零云端直读本地面板）
-pub async fn import_from_local_logic() -> Result<models::Account, String> {
-    modules::logger::log_info("开始从本机 Antigravity 客户端导入当前登录账号...");
-    let system_credential = modules::antigravity_credential::read_antigravity_system_credential()?
+/// 备份文件解析与同邮箱冲突预览结果
+#[derive(Debug, Clone)]
+pub struct BackupRestorePreview {
+    pub accounts: Vec<Account>,
+    pub duplicate_emails: Vec<String>,
+}
+
+/// 备份恢复执行结果统计
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupRestoreResult {
+    pub added: usize,
+    pub overwritten: usize,
+    pub skipped: usize,
+}
+
+/// 从本机已登录的官方 Antigravity 客户端纯本地导入当前账号（0 Google 云端请求）
+pub async fn import_from_local_logic() -> Result<Account, String> {
+    modules::logger::log_info("开始从本机官方 Antigravity 客户端纯本地读取登录状态...");
+
+    let (system_cred, full_snapshot, db_email, app_email) = tokio::task::spawn_blocking(|| {
+        let cred = modules::antigravity_credential::read_antigravity_system_credential()?;
+        let snap = modules::db::capture_full_client_auth_snapshot()?;
+        let db_email = modules::antigravity_paths::legacy_state_db_path()
+            .ok()
+            .and_then(|p| modules::db::read_state_db_user_email(&p));
+        let app_email = modules::antigravity_paths::app_storage_json_path()
+            .ok()
+            .and_then(|p| modules::db::read_app_storage_last_login_email(&p));
+        Ok::<_, String>((cred, snap, db_email, app_email))
+    })
+    .await
+    .map_err(|e| format!("读取本机登录状态任务失败: {}", e))??;
+
+    if !full_snapshot.has_desktop_credentials() && system_cred.is_none() {
+        return Err("未找到官方 Antigravity 客户端登录状态，请先在官方客户端完成登录".to_string());
+    }
+
+    // 优先通过 2B 本机直连读取实时邮箱、显示名与初始额度（零云端请求）
+    let live = modules::antigravity_capsule::probe_local_live_account_snapshot().await;
+    let email = live
+        .as_ref()
+        .and_then(|l| l.email.as_deref())
+        .map(str::trim)
+        .filter(|v| v.contains('@'))
+        .map(str::to_owned)
+        .or_else(|| db_email.filter(|v| v.contains('@')))
+        .or_else(|| app_email.filter(|v| v.contains('@')))
         .ok_or_else(|| {
-            "未找到 Antigravity 系统凭据，请先在官方 Antigravity 客户端中完成登录".to_string()
+            "已检测到登录凭据，但未能从本地客户端状态读取到邮箱，请先打开官方 Antigravity 客户端后重试"
+                .to_string()
         })?;
 
-    // 优先通过本地同源 CDP 面板获取当前账号的邮箱、显示名与初始额度（零云端请求）
-    if let Some(live) = modules::antigravity_capsule::probe_local_live_account_snapshot().await {
-        if let Some(email) = live
-            .email
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| v.contains('@'))
-        {
-            let token = models::TokenData::new(
-                String::new(),
-                system_credential.refresh_token.clone(),
-                0,
-                Some(email.to_string()),
-                live.quota.as_ref().and_then(|q| q.project_id.clone()),
-                None,
-            );
-            let account = modules::account::upsert_account_full(
-                email.to_string(),
-                live.display_name,
-                token,
-                live.quota,
-                None,
-                None,
-                true,
-            )?;
-            modules::logger::log_info(&format!(
-                "本机账号零云端直读面板导入成功: {}",
-                account.email
-            ));
-            return Ok(account);
-        }
-    }
-
-    // 兜底：若客户端未运行或本地面板未就绪，则走单次 OAuth 换取邮箱并初始化一次配额
-    let mut account =
-        import_from_refresh_token(system_credential.refresh_token, "Antigravity 系统凭据", true)
-            .await?;
-    sync_initial_quota_if_missing(&mut account).await;
-    Ok(account)
-}
-
-async fn import_from_refresh_token(
-    refresh_token: String,
-    source_label: &str,
-    set_as_current: bool,
-) -> Result<models::Account, String> {
-    let refresh_token = refresh_token.trim().to_string();
-    if refresh_token.is_empty() {
-        return Err(format!("{} refresh_token 为空", source_label));
-    }
-
-    modules::logger::log_info(&format!(
-        "从{}获取到 refresh_token (len={})",
-        source_label,
-        refresh_token.len()
-    ));
-
-    let token_response = modules::oauth::refresh_access_token(&refresh_token).await?;
-    let user_info = modules::oauth::get_user_info(&token_response.access_token).await?;
-    let email = user_info.email.clone();
+    let display_name = live.as_ref().and_then(|l| l.display_name.clone());
+    let initial_quota = live.as_ref().and_then(|l| l.quota.clone());
+    let refresh_token = system_cred
+        .map(|c| c.refresh_token)
+        .unwrap_or_default();
+    let project_id = initial_quota.as_ref().and_then(|q| q.project_id.clone());
 
     let token = models::TokenData::new(
-        token_response.access_token,
-        token_response
-            .refresh_token
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or(refresh_token),
-        token_response.expires_in,
-        Some(email.clone()),
-        None,
-        None,
-    )
-    .with_oauth_metadata(token_response.oauth_client_key, token_response.id_token);
-
-    let account = modules::account::upsert_account_full(
-        email.clone(),
-        user_info.get_display_name(),
-        token,
-        None,
-        None,
-        None,
-        set_as_current,
-    )?;
-    modules::logger::log_info(&format!("账号导入成功: {}", email));
-    Ok(account)
-}
-
-/// 新添加/导入且无配额缓存的账号：克制执行一次单点初始配额同步（受全局串行锁与 429/401 熔断保护）
-async fn sync_initial_quota_if_missing(account: &mut models::Account) {
-    if account.quota.is_some() || account.pending_oauth || account.disabled {
-        return;
-    }
-    if modules::quota::check_global_rate_limit_breaker().is_err() {
-        return;
-    }
-    let Ok(_permit) = modules::quota::acquire_single_cold_refresh_permit().await else {
-        return;
-    };
-    if modules::quota::check_global_rate_limit_breaker().is_err() {
-        return;
-    }
-    match modules::fetch_quota_with_fresh_token(account, true).await {
-        Ok(quota) => {
-            if let Err(err) = modules::update_account_quota(&account.id, quota) {
-                modules::logger::log_warn(&format!(
-                    "[Import] 写入新账号初始配额失败 ({}): {}",
-                    account.email, err
-                ));
-            } else if let Ok(reloaded) = modules::load_account(&account.id) {
-                *account = reloaded;
-            }
-            modules::quota::mark_cold_account_refreshed(&account.id);
-        }
-        Err(err) => {
-            modules::logger::log_warn(&format!(
-                "[Import] 新账号初始配额初始化失败 ({}): {}",
-                account.email, err
-            ));
-        }
-    }
-}
-
-fn nonempty_value(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-fn looks_like_google_refresh_token(value: &str) -> bool {
-    value.trim().starts_with("1//")
-}
-
-fn validate_delimited_email(email: &str) -> Result<(), String> {
-    if email.is_empty() || !email.contains('@') {
-        return Err("邮箱格式无效".to_string());
-    }
-    let (local, domain) = email
-        .split_once('@')
-        .ok_or_else(|| "邮箱格式无效".to_string())?;
-    if local.is_empty() || domain.is_empty() || !domain.contains('.') {
-        return Err("邮箱格式无效".to_string());
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DelimitedAccountLine {
-    email: String,
-    refresh_token: Option<String>,
-}
-
-/// 解析 2~5 段 `----` 分隔行（支持 `email----1//token`、`email----pwd----1//token`、`email----pwd----rec----1//token` 等）
-fn parse_delimited_account_line(line: &str) -> Result<DelimitedAccountLine, String> {
-    let parts: Vec<&str> = line.split("----").map(str::trim).collect();
-    if parts.len() < 2 || parts.len() > 5 {
-        return Err("分隔字段数量无效（需为 2~5 段）".to_string());
-    }
-    validate_delimited_email(parts[0])?;
-    let email = parts[0].to_string();
-    let refresh_token = parts
-        .iter()
-        .skip(1)
-        .rev()
-        .find(|part| looks_like_google_refresh_token(part))
-        .and_then(|part| nonempty_value(part))
-        .or_else(|| {
-            if parts.len() == 5 {
-                nonempty_value(parts[4])
-            } else {
-                None
-            }
-        });
-    Ok(DelimitedAccountLine {
-        email,
+        String::new(),
         refresh_token,
+        0,
+        Some(email.clone()),
+        project_id,
+        None,
+    );
+
+    let saved = tokio::task::spawn_blocking(move || -> Result<Account, String> {
+        let mut account = modules::account::upsert_account_full(
+            email,
+            display_name,
+            token,
+            initial_quota,
+            None,
+            None,
+            true,
+        )?;
+        modules::account::update_account_auth_snapshot(&account.id, full_snapshot.clone())?;
+        account.auth_snapshot = Some(full_snapshot);
+        Ok(account)
+    })
+    .await
+    .map_err(|e| format!("保存本机导入账号失败: {}", e))??;
+
+    modules::logger::log_info(&format!(
+        "本机账号纯本地快照导入成功: {}",
+        saved.email
+    ));
+    Ok(saved)
+}
+
+/// 解析 AgyKit 备份 JSON（支持完整 `Account` 数组或单对象，向下兼容含旧字段的历史备份）
+pub fn parse_backup_accounts_json(raw: &str) -> Result<Vec<Account>, String> {
+    let trimmed = raw.trim().strip_prefix('\u{feff}').unwrap_or(raw.trim());
+    if trimmed.is_empty() {
+        return Err("备份文件内容为空".to_string());
+    }
+    let val: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("备份文件不是有效的 JSON 格式: {}", e))?;
+
+    let items: Vec<Value> = match val {
+        Value::Array(arr) => arr,
+        Value::Object(ref map) => {
+            if let Some(Value::Array(arr)) = map.get("accounts") {
+                arr.clone()
+            } else {
+                vec![val]
+            }
+        }
+        _ => return Err("备份文件 JSON 根节点必须为账号数组或对象".to_string()),
+    };
+
+    let mut accounts = Vec::new();
+    let mut seen_emails = HashSet::new();
+    for item in items {
+        let Ok(acc) = serde_json::from_value::<Account>(item) else {
+            continue;
+        };
+        let email = acc.email.trim().to_string();
+        if !email.contains('@') {
+            continue;
+        }
+        let has_snapshot = acc
+            .auth_snapshot
+            .as_ref()
+            .is_some_and(|s| s.has_desktop_credentials());
+        let has_legacy_token = !acc.token.refresh_token.trim().is_empty();
+        if !has_snapshot && !has_legacy_token {
+            continue;
+        }
+        let key = email.to_ascii_lowercase();
+        if seen_emails.insert(key) {
+            accounts.push(acc);
+        }
+    }
+
+    if accounts.is_empty() {
+        return Err("备份文件中未找到可恢复的有效账号记录（需包含有效邮箱与本地登录快照或历史凭据）".to_string());
+    }
+    Ok(accounts)
+}
+
+/// 第一阶段：解析备份文件并与本机现有账号比对同邮箱冲突
+pub fn preview_backup_json(raw: &str) -> Result<BackupRestorePreview, String> {
+    let parsed = parse_backup_accounts_json(raw)?;
+    let existing = modules::list_accounts().unwrap_or_default();
+    let existing_emails: HashSet<String> = existing
+        .iter()
+        .map(|a| a.email.trim().to_ascii_lowercase())
+        .collect();
+
+    let duplicate_emails: Vec<String> = parsed
+        .iter()
+        .filter(|a| existing_emails.contains(&a.email.trim().to_ascii_lowercase()))
+        .map(|a| a.email.trim().to_string())
+        .collect();
+
+    Ok(BackupRestorePreview {
+        accounts: parsed,
+        duplicate_emails,
     })
 }
 
-async fn import_delimited_account_line(
-    parsed: DelimitedAccountLine,
-) -> Result<models::Account, String> {
-    if let Some(refresh_token) = parsed
-        .refresh_token
-        .as_deref()
-        .filter(|value| looks_like_google_refresh_token(value))
-        .map(str::to_string)
-    {
-        match modules::oauth::refresh_access_token(&refresh_token).await {
-            Ok(token_response) => {
-                let token = models::TokenData::new(
-                    token_response.access_token,
-                    token_response
-                        .refresh_token
-                        .filter(|v| !v.trim().is_empty())
-                        .unwrap_or_else(|| refresh_token.clone()),
-                    token_response.expires_in,
-                    Some(parsed.email.clone()),
-                    None,
-                    None,
-                )
-                .with_oauth_metadata(token_response.oauth_client_key, token_response.id_token);
-                let mut acc = modules::upsert_account(parsed.email, None, token)?;
-                sync_initial_quota_if_missing(&mut acc).await;
-                return Ok(acc);
-            }
-            Err(error) => {
-                modules::logger::log_error(&format!(
-                    "刷新 Token 失败 {}，改为导入待登录账号: {}",
-                    parsed.email, error
-                ));
-            }
-        }
-    }
-    modules::account::create_pending_oauth_account(parsed.email, None)
-}
+/// 第二阶段：执行备份恢复（保留本机已有其他账号；同邮箱按 `overwrite_existing` 决定跳过或覆盖）
+pub fn apply_backup_restore(
+    backup_accounts: Vec<Account>,
+    overwrite_existing: bool,
+) -> Result<BackupRestoreResult, String> {
+    let existing = modules::list_accounts().unwrap_or_default();
+    let existing_emails: HashSet<String> = existing
+        .iter()
+        .map(|a| a.email.trim().to_ascii_lowercase())
+        .collect();
 
-#[derive(Debug, serde::Deserialize)]
-struct SimpleAccount {
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default, alias = "refreshToken")]
-    refresh_token: Option<String>,
-    #[serde(default, alias = "pendingOAuth")]
-    pending_oauth: bool,
-    #[serde(default, alias = "authorizationStatus")]
-    authorization_status: Option<String>,
-    #[serde(default, alias = "customLabel")]
-    custom_label: Option<String>,
-    #[serde(
-        default,
-        alias = "account_note",
-        alias = "accountNote",
-        alias = "note",
-        alias = "remark"
-    )]
-    notes: Option<String>,
-}
+    let mut added = 0usize;
+    let mut overwritten = 0usize;
+    let mut skipped = 0usize;
 
-/// 区分单条 JSON 元素是“完整 `models::Account` 备份”还是“简化账号对象”
-fn is_full_account_json_object(item: &Value) -> bool {
-    item.get("token")
-        .and_then(Value::as_object)
-        .and_then(|tok| tok.get("refresh_token"))
-        .and_then(Value::as_str)
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false)
-}
-
-async fn import_json_items(raw: &str) -> Result<Vec<models::Account>, String> {
-    let root: Value = serde_json::from_str(raw).map_err(|e| format!("JSON 格式错误: {}", e))?;
-    let items: Vec<Value> = match root {
-        Value::Array(arr) => arr,
-        Value::Object(_) => vec![root],
-        _ => return Err("JSON 顶层必须是对象或账号数组".to_string()),
-    };
-
-    let mut imported = Vec::new();
-    let mut first_error: Option<String> = None;
-
-    for item in items {
-        // 1. 优先识别完整 models::Account 备份（完整保留原 token、quota、custom_label、notes，零额外云端查询）
-        if is_full_account_json_object(&item) {
-            match serde_json::from_value::<models::Account>(item.clone()) {
-                Ok(full_account) => {
-                    match modules::account::upsert_account_full(
-                        full_account.email.clone(),
-                        full_account.name.clone(),
-                        full_account.token.clone(),
-                        full_account.quota.clone(),
-                        full_account.custom_label.clone(),
-                        full_account.notes.clone(),
-                        false,
-                    ) {
-                        Ok(mut saved) => {
-                            if !full_account.enabled {
-                                if let Ok(disabled_saved) =
-                                    modules::account::set_account_enabled(&saved.id, false)
-                                {
-                                    saved = disabled_saved;
-                                }
-                            }
-                            if saved.quota.is_none() {
-                                sync_initial_quota_if_missing(&mut saved).await;
-                            }
-                            imported.push(saved);
-                            continue;
-                        }
-                        Err(e) => {
-                            modules::logger::log_error(&format!(
-                                "导入完整账号备份失败 {}: {}",
-                                full_account.email, e
-                            ));
-                            if first_error.is_none() {
-                                first_error = Some(e);
-                            }
-                            continue;
-                        }
-                    }
-                }
-                Err(err) => {
-                    modules::logger::log_warn(&format!(
-                        "[Import] 完整 Account 解析失败，降级尝试简化格式: {}",
-                        err
-                    ));
-                }
-            }
-        }
-
-        // 2. 简化账号对象
-        let simple: SimpleAccount = match serde_json::from_value(item) {
-            Ok(s) => s,
-            Err(err) => {
-                if first_error.is_none() {
-                    first_error = Some(format!("解析账号条目失败: {}", err));
-                }
-                continue;
-            }
-        };
-
-        let has_pending_status = simple
-            .authorization_status
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|value| {
-                value.eq_ignore_ascii_case("pending")
-                    || value.eq_ignore_ascii_case("pending_oauth")
-            });
-        let refresh_token = simple
-            .refresh_token
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-
-        if simple.pending_oauth || has_pending_status || refresh_token.is_empty() {
-            let Some(email) = simple
-                .email
-                .clone()
-                .map(|s| s.trim().to_string())
-                .filter(|v| v.contains('@'))
-            else {
-                continue;
-            };
-            match modules::account::create_pending_oauth_account(email, simple.notes) {
-                Ok(account) => imported.push(account),
-                Err(error) => {
-                    modules::logger::log_error(&format!("保存待登录账号失败: {}", error));
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-            }
+    for acc in backup_accounts {
+        let email_key = acc.email.trim().to_ascii_lowercase();
+        let is_duplicate = existing_emails.contains(&email_key);
+        if is_duplicate && !overwrite_existing {
+            skipped += 1;
             continue;
         }
 
-        match modules::oauth::refresh_access_token(&refresh_token).await {
-            Ok(token_response) => {
-                let email = match simple
-                    .email
-                    .clone()
-                    .map(|s| s.trim().to_string())
-                    .filter(|v| !v.is_empty())
-                {
-                    Some(email) => email,
-                    None => match modules::oauth::get_user_info(&token_response.access_token).await {
-                        Ok(info) => info.email,
-                        Err(error) => {
-                            modules::logger::log_error(&format!(
-                                "自动识别导入账号邮箱失败: {}",
-                                error
-                            ));
-                            if first_error.is_none() {
-                                first_error = Some(error);
-                            }
-                            continue;
-                        }
-                    },
-                };
-                let token = models::TokenData::new(
-                    token_response.access_token,
-                    token_response
-                        .refresh_token
-                        .filter(|v| !v.trim().is_empty())
-                        .unwrap_or(refresh_token),
-                    token_response.expires_in,
-                    Some(email.clone()),
-                    None,
-                    None,
-                )
-                .with_oauth_metadata(token_response.oauth_client_key, token_response.id_token);
-
-                match modules::account::upsert_account_full(
-                    email.clone(),
-                    None,
-                    token,
-                    None,
-                    simple.custom_label,
-                    simple.notes,
-                    false,
-                ) {
-                    Ok(mut new_account) => {
-                        sync_initial_quota_if_missing(&mut new_account).await;
-                        imported.push(new_account);
-                    }
-                    Err(e) => {
-                        modules::logger::log_error(&format!("保存账号失败 {}: {}", email, e));
-                        if first_error.is_none() {
-                            first_error = Some(e);
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                modules::logger::log_error(&format!(
-                    "刷新 Token 失败 {}: {}",
-                    simple.email.as_deref().unwrap_or("<auto>"),
-                    e
-                ));
-                if first_error.is_none() {
-                    first_error = Some(e);
-                }
-            }
+        let saved = modules::account::upsert_account_full(
+            acc.email.clone(),
+            acc.name.clone(),
+            acc.token.clone(),
+            acc.quota.clone(),
+            acc.custom_label.clone(),
+            acc.notes.clone(),
+            false,
+        )?;
+        if let Some(snap) = acc.auth_snapshot.clone() {
+            modules::account::update_account_auth_snapshot(&saved.id, snap)?;
         }
-    }
-
-    if imported.is_empty() {
-        if let Some(err) = first_error {
-            return Err(err);
+        if !acc.enabled {
+            let _ = modules::account::set_account_enabled(&saved.id, false);
         }
-    }
-    Ok(imported)
-}
 
-/// 统一文本/备份导入入口：自动识别完整/简化 JSON、2~5 段 `----` 行、单/多行纯 Refresh Token
-pub async fn import_from_json_logic(raw_content: String) -> Result<Vec<models::Account>, String> {
-    let trimmed = raw_content.trim().trim_start_matches('\u{feff}').trim();
-    if trimmed.is_empty() {
-        return Err("请输入 Refresh Token 或 JSON 备份内容".to_string());
-    }
-
-    // 1. JSON 格式（完整 Account 或简化对象/数组）
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        modules::logger::log_info("开始从 JSON 备份导入账号...");
-        let imported = import_json_items(trimmed).await?;
-        modules::logger::log_info(&format!("JSON 导入完成，共导入 {} 个账号", imported.len()));
-        return Ok(imported);
-    }
-
-    // 2. 逐行识别：兼容 `----` 分隔行与纯 `1//...` Refresh Token 混合或批量粘贴
-    let lines: Vec<&str> = trimmed
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let mut imported = Vec::new();
-    let mut first_error: Option<String> = None;
-
-    for (idx, line) in lines.iter().enumerate() {
-        if line.contains("----") {
-            match parse_delimited_account_line(line) {
-                Ok(parsed) => match import_delimited_account_line(parsed).await {
-                    Ok(acc) => imported.push(acc),
-                    Err(err) => {
-                        if first_error.is_none() {
-                            first_error = Some(format!("第 {} 行导入失败: {}", idx + 1, err));
-                        }
-                    }
-                },
-                Err(err) => {
-                    return Err(format!("第 {} 行{}", idx + 1, err));
-                }
-            }
+        if is_duplicate {
+            overwritten += 1;
         } else {
-            match import_from_refresh_token((*line).to_string(), "Refresh Token 文本", false).await {
-                Ok(mut acc) => {
-                    sync_initial_quota_if_missing(&mut acc).await;
-                    imported.push(acc);
-                }
-                Err(err) => {
-                    modules::logger::log_warn(&format!(
-                        "[Import] 第 {} 行 Refresh Token 导入失败: {}",
-                        idx + 1,
-                        err
-                    ));
-                    if first_error.is_none() {
-                        first_error = Some(format!("第 {} 行导入失败: {}", idx + 1, err));
-                    }
-                }
-            }
+            added += 1;
         }
     }
 
-    if imported.is_empty() {
-        return Err(first_error.unwrap_or_else(|| "未能导入任何有效账号".to_string()));
-    }
-    modules::logger::log_info(&format!("文本导入完成，共导入 {} 个账号", imported.len()));
-    Ok(imported)
+    Ok(BackupRestoreResult {
+        added,
+        overwritten,
+        skipped,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{ClientAuthSnapshot, TokenData};
 
     #[test]
-    fn test_parse_delimited_account_line_supports_2_to_5_segments() {
-        let two = parse_delimited_account_line("alice@gmail.com----1//abc_token").unwrap();
-        assert_eq!(two.email, "alice@gmail.com");
-        assert_eq!(two.refresh_token.as_deref(), Some("1//abc_token"));
+    fn parse_backup_supports_new_snapshot_and_legacy_token_accounts() {
+        let mut new_acc = Account::new(
+            "id_1".into(),
+            "new@example.com".into(),
+            TokenData::new(String::new(), String::new(), 0, Some("new@example.com".into()), None, None),
+        );
+        new_acc.auth_snapshot = Some(ClientAuthSnapshot {
+            system_credential_raw: Some("{\"token\":{\"refresh_token\":\"rt1\"}}".into()),
+            ..Default::default()
+        });
 
-        let three_tok =
-            parse_delimited_account_line("bob@gmail.com----pass----1//bob_token").unwrap();
-        assert_eq!(three_tok.refresh_token.as_deref(), Some("1//bob_token"));
+        let legacy_acc = Account::new(
+            "id_2".into(),
+            "legacy@example.com".into(),
+            TokenData::new("at".into(), "1//legacy_rt".into(), 3600, Some("legacy@example.com".into()), None, None),
+        );
 
-        let three_pending =
-            parse_delimited_account_line("carol@gmail.com----pass----recovery@mail.com").unwrap();
-        assert_eq!(three_pending.refresh_token, None);
-
-        let four =
-            parse_delimited_account_line("dave@gmail.com----p----r----1//dave_token").unwrap();
-        assert_eq!(four.refresh_token.as_deref(), Some("1//dave_token"));
-
-        let five =
-            parse_delimited_account_line("eve@gmail.com----p----r----note----1//eve_token").unwrap();
-        assert_eq!(five.refresh_token.as_deref(), Some("1//eve_token"));
-
-        assert!(parse_delimited_account_line("only_one_part").is_err());
+        let raw = serde_json::to_string(&vec![new_acc, legacy_acc]).unwrap();
+        let parsed = parse_backup_accounts_json(&raw).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].email, "new@example.com");
+        assert!(parsed[0].auth_snapshot.as_ref().unwrap().has_desktop_credentials());
+        assert_eq!(parsed[1].email, "legacy@example.com");
+        assert!(parsed[1].auth_snapshot.is_none());
     }
 
     #[test]
-    fn test_full_account_json_detection_prevents_simple_account_downgrade() {
-        let token = models::TokenData::new(
-            "ya29.access".into(),
-            "1//refresh_full".into(),
-            3600,
-            Some("full@gmail.com".into()),
-            None,
-            None,
-        );
-        let full = models::Account::new("acc_1".into(), "full@gmail.com".into(), token);
-        let full_val = serde_json::to_value(&full).unwrap();
-        assert!(is_full_account_json_object(&full_val));
-
-        let simple_val = serde_json::json!({
-            "email": "simple@gmail.com",
-            "refresh_token": "1//refresh_simple"
-        });
-        assert!(!is_full_account_json_object(&simple_val));
+    fn parse_backup_rejects_empty_or_invalid_json() {
+        assert!(parse_backup_accounts_json("").is_err());
+        assert!(parse_backup_accounts_json("1//raw_refresh_token_only").is_err());
     }
 }

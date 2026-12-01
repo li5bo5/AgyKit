@@ -296,11 +296,7 @@ pub use win::{acquire_or_forward, is_daemon_instance_running};
 
 pub fn dispatch_forwarded_args(args: &[String]) {
     if let Some(account_id) = agy_command::parse_switch_account_arg(args) {
-        let resume_conv = agy_command::parse_resume_conv_arg(args);
-        events::emit(AppEvent::SwitchFromCli {
-            account_id,
-            resume_conv,
-        });
+        events::emit(AppEvent::SwitchFromCli { account_id });
     } else if args.iter().any(|arg| arg == LAUNCH_ANTIGRAVITY_ARG) {
         events::emit(AppEvent::LaunchAntigravity);
     } else {
@@ -318,16 +314,10 @@ mod tests {
             "AgyKit.exe".to_string(),
             "--switch-account".to_string(),
             "acc_1".to_string(),
-            "--resume-conv".to_string(),
-            "11111111-2222-3333-4444-555555555555".to_string(),
         ];
         assert_eq!(
             agy_command::parse_switch_account_arg(&args).as_deref(),
             Some("acc_1")
-        );
-        assert_eq!(
-            agy_command::parse_resume_conv_arg(&args).as_deref(),
-            Some("11111111-2222-3333-4444-555555555555")
         );
     }
 }

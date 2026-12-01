@@ -1,19 +1,14 @@
-use aes_gcm::aead::Aead;
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-use base64::{engine::general_purpose, Engine as _};
-use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::models::{Account, AccountIndex, AccountSummary, QuotaData, QuotaErrorInfo, TokenData};
+use crate::models::{Account, AccountIndex, AccountSummary, QuotaData, TokenData};
 use crate::modules;
 
 static ACCOUNT_INDEX_LOCK: std::sync::LazyLock<Mutex<()>> =
     std::sync::LazyLock::new(|| Mutex::new(()));
-// The desktop and IDE entry points share the current-account index and may
-// target the same legacy client database.
+// 主界面、Hook、Telegram 与自动切号共用同一把互斥信号量，防止并发切号竞态
 pub(crate) static ANTIGRAVITY_SWITCH_GATE: std::sync::LazyLock<
     std::sync::Arc<tokio::sync::Semaphore>,
 > = std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
@@ -35,59 +30,6 @@ const LIST_ACCOUNTS_CACHE_TTL_MS: u64 = 2500;
 
 const ACCOUNTS_INDEX: &str = "accounts.json";
 const ACCOUNTS_DIR: &str = "accounts";
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct EncryptedTokenEnvelope {
-    version: u32,
-    algorithm: String,
-    key_id: String,
-    nonce: String,
-    ciphertext: String,
-    encrypted_at: i64,
-}
-
-// 仅用于读取历史“只加密 token”格式；新写入统一使用 secure_account_storage 整文件加密。
-const LEGACY_TOKEN_KEY_FILE: &str = "account-token.key";
-const LEGACY_TOKEN_VERSION: u32 = 1;
-
-fn legacy_token_cipher() -> Result<Aes256Gcm, String> {
-    let path = get_data_dir()?.join(LEGACY_TOKEN_KEY_FILE);
-    let key = if path.exists() {
-        let raw = fs::read_to_string(&path).map_err(|e| format!("读取历史账号密钥失败: {}", e))?;
-        let bytes = general_purpose::STANDARD
-            .decode(raw.trim())
-            .map_err(|e| format!("解析历史账号密钥失败: {}", e))?;
-        if bytes.len() != 32 {
-            return Err("历史账号密钥长度无效".to_string());
-        }
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&bytes);
-        key
-    } else {
-        return Err("历史账号密钥不存在".to_string());
-    };
-    Aes256Gcm::new_from_slice(&key).map_err(|e| format!("初始化历史账号加密失败: {}", e))
-}
-
-fn decrypt_legacy_token_envelope(envelope: &EncryptedTokenEnvelope) -> Result<TokenData, String> {
-    if envelope.version != LEGACY_TOKEN_VERSION {
-        return Err("历史账号 token 加密版本不受支持".to_string());
-    }
-    let cipher = legacy_token_cipher()?;
-    let nonce = general_purpose::STANDARD
-        .decode(envelope.nonce.trim())
-        .map_err(|e| format!("解析历史账号 nonce 失败: {}", e))?;
-    if nonce.len() != 12 {
-        return Err("历史账号 nonce 长度无效".to_string());
-    }
-    let ciphertext = general_purpose::STANDARD
-        .decode(envelope.ciphertext.trim())
-        .map_err(|e| format!("解析历史账号密文失败: {}", e))?;
-    let plaintext = cipher
-        .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
-        .map_err(|e| format!("解密历史账号 token 失败: {:?}", e))?;
-    serde_json::from_slice::<TokenData>(&plaintext)
-        .map_err(|e| format!("解析历史账号 token 明文失败: {}", e))
-}
 
 #[derive(Clone)]
 struct ListAccountsCacheEntry {
@@ -172,42 +114,21 @@ fn deserialize_account_from_storage(
 
 fn decode_account_storage_snapshot(content: &str) -> Result<Account, String> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let mut value = serde_json::from_str::<serde_json::Value>(content)
+    let value = serde_json::from_str::<serde_json::Value>(content)
         .map_err(|e| format!("解析账号数据失败: {}", e))?;
     if value.get("ciphertext").is_some() {
         return modules::secure_account_storage::deserialize_encrypted_snapshot(content);
     }
-    // 兼容历史明文详情与仅 token 加密的详情
-    if value.get("token").is_none() {
-        let encrypted = value
-            .get("token_encrypted")
-            .cloned()
-            .ok_or_else(|| "账号数据缺少 token".to_string())?;
-        let envelope = serde_json::from_value::<EncryptedTokenEnvelope>(encrypted)
-            .map_err(|e| format!("解析账号 token 密文失败: {}", e))?;
-        let token = decrypt_legacy_token_envelope(&envelope)?;
-        if let Some(object) = value.as_object_mut() {
-            object.insert(
-                "token".to_string(),
-                serde_json::to_value(token).map_err(|e| format!("还原账号 token 失败: {}", e))?,
-            );
-        }
-    }
-
-    if let Some(object) = value.as_object_mut() {
-        object.remove("token_encrypted");
-    }
-
     serde_json::from_value::<Account>(value).map_err(|e| format!("解析账号数据失败: {}", e))
 }
 
 /// 获取统一数据目录路径（收口至 `modules::data_paths::get_data_dir`）
-pub fn get_data_dir() -> Result<PathBuf, String> {
+fn get_data_dir() -> Result<PathBuf, String> {
     modules::data_paths::get_data_dir()
 }
 
 /// 获取账号目录路径
-pub fn get_accounts_dir() -> Result<PathBuf, String> {
+fn get_accounts_dir() -> Result<PathBuf, String> {
     let data_dir = get_data_dir()?;
     let accounts_dir = data_dir.join(ACCOUNTS_DIR);
 
@@ -345,7 +266,7 @@ fn load_account_index_unlocked() -> Result<AccountIndex, String> {
 }
 
 /// 加载账号索引（并发安全，内部加锁保护修复与读盘）
-pub fn load_account_index() -> Result<AccountIndex, String> {
+fn load_account_index() -> Result<AccountIndex, String> {
     let _lock = ACCOUNT_INDEX_LOCK
         .lock()
         .map_err(|e| format!("获取账号索引锁失败: {}", e))?;
@@ -353,7 +274,7 @@ pub fn load_account_index() -> Result<AccountIndex, String> {
 }
 
 /// 保存账号索引
-pub fn save_account_index(index: &AccountIndex) -> Result<(), String> {
+fn save_account_index(index: &AccountIndex) -> Result<(), String> {
     let data_dir = get_data_dir()?;
     let index_path = data_dir.join(ACCOUNTS_INDEX);
 
@@ -398,45 +319,11 @@ pub fn load_account(account_id: &str) -> Result<Account, String> {
         }
         modules::quota::reconcile_summary_buckets_with_models(q);
     }
-    // 若账号已有可用模型配额，但残留了由 retrieveUserQuotaSummary 产生的假性 SUBSCRIPTION_REQUIRED 错误，自动修复
-    if let Some(ref q) = account.quota {
-        if !q.models.is_empty() {
-            let is_spurious = account
-                .quota_error
-                .as_ref()
-                .map(|e| {
-                    e.reason.as_deref() == Some("SUBSCRIPTION_REQUIRED")
-                        || e.message.contains("valid license")
-                })
-                .unwrap_or(false);
-            if is_spurious {
-                account.quota_error = None;
-                if account.disabled_reason.as_deref() == Some("subscription_required") {
-                    account.disabled_reason = None;
-                    if account.disabled {
-                        account.disabled = false;
-                        account.disabled_at = None;
-                    }
-                }
-            }
-        }
-    }
-    // 同步：若 quota_error 明确要求网页验证，确保 disabled_reason 同步为 verification_required
-    if account.disabled_reason.is_none() {
-        if let Some(ref err) = account.quota_error {
-            if err.reason.as_deref() == Some("VALIDATION_REQUIRED")
-                || err.validation_url.is_some()
-                || err.message.contains("Verify your account")
-            {
-                account.disabled_reason = Some("verification_required".to_string());
-            }
-        }
-    }
     Ok(account)
 }
 
 /// 保存账号数据
-pub fn save_account(account: &Account) -> Result<(), String> {
+fn save_account(account: &Account) -> Result<(), String> {
     let accounts_dir = get_accounts_dir()?;
     let account_path = accounts_dir.join(format!("{}.json", account.id));
 
@@ -609,9 +496,6 @@ fn find_matching_account_id(
     }
 
     if email_matches.len() > 1 {
-        if let Some(target) = email_matches.iter().find(|acc| acc.pending_oauth) {
-            return Ok(Some(target.id.clone()));
-        }
         let target_pid = non_empty(token.project_id.as_deref());
         if let Some(pid) = target_pid {
             if let Some(target) = email_matches
@@ -622,79 +506,13 @@ fn find_matching_account_id(
             }
         }
         let mut sorted = email_matches;
-        sorted.sort_by_key(|acc| (acc.disabled, std::cmp::Reverse(acc.last_used)));
+        sorted.sort_by_key(|acc| std::cmp::Reverse(acc.last_used));
         if let Some(best) = sorted.first() {
             return Ok(Some(best.id.clone()));
         }
     }
 
     Ok(None)
-}
-
-pub fn create_pending_oauth_account(
-    email: String,
-    note: Option<String>,
-) -> Result<Account, String> {
-    let email = email.trim().to_string();
-    if email.is_empty() || !email.contains('@') {
-        return Err("账号邮箱不能为空或格式无效".to_string());
-    }
-    let _lock = ACCOUNT_INDEX_LOCK
-        .lock()
-        .map_err(|e| format!("获取锁失败: {}", e))?;
-    let mut index = load_account_index_unlocked()?;
-    let target_id = build_account_storage_id(&email);
-    let existing_id = index
-        .accounts
-        .iter()
-        .find(|item| item.email.trim().eq_ignore_ascii_case(&email))
-        .map(|item| item.id.clone());
-
-    let mut account = if let Some(id) = existing_id {
-        let mut account = load_account(&id)?;
-        account.email = email.clone();
-        account
-    } else {
-        let mut account = Account::new(
-            target_id,
-            email.clone(),
-            TokenData::new(String::new(), String::new(), 0, Some(email), None, None),
-        );
-        account.pending_oauth = true;
-        account
-    };
-
-    if let Some(value) = note {
-        account.notes = normalize_optional_note_value(value);
-    }
-    account.update_last_used();
-
-    save_account(&account)?;
-    if let Some(item) = index.accounts.iter_mut().find(|item| item.id == account.id) {
-        item.email = account.email.clone();
-        item.name = account.name.clone();
-        item.last_used = account.last_used;
-    } else {
-        index.accounts.push(AccountSummary {
-            id: account.id.clone(),
-            email: account.email.clone(),
-            name: account.name.clone(),
-            created_at: account.created_at,
-            last_used: account.last_used,
-        });
-    }
-    save_account_index(&index)?;
-
-    Ok(account)
-}
-
-/// 添加或更新账号
-pub fn upsert_account(
-    email: String,
-    name: Option<String>,
-    token: TokenData,
-) -> Result<Account, String> {
-    upsert_account_full(email, name, token, None, None, None, false)
 }
 
 /// 添加或更新账号（支持一并写入初始配额、标签、备注以及设为当前活跃热账号）
@@ -712,20 +530,13 @@ pub fn upsert_account_full(
         .lock()
         .map_err(|e| format!("获取锁失败: {}", e))?;
     let mut index = load_account_index_unlocked()?;
-    let existing_account_id = index
-        .accounts
-        .iter()
-        .filter_map(|summary| load_account(&summary.id).ok())
-        .find(|account| account.pending_oauth && account.email.trim().eq_ignore_ascii_case(&email))
-        .map(|account| account.id)
-        .or(find_matching_account_id(&index, &email, &token)?)
-        .or_else(|| {
-            index
-                .accounts
-                .iter()
-                .find(|s| s.email.trim().eq_ignore_ascii_case(&email))
-                .map(|s| s.id.clone())
-        });
+    let existing_account_id = find_matching_account_id(&index, &email, &token)?.or_else(|| {
+        index
+            .accounts
+            .iter()
+            .find(|s| s.email.trim().eq_ignore_ascii_case(&email))
+            .map(|s| s.id.clone())
+    });
 
     let mut account = if let Some(account_id) = existing_account_id {
         let mut account = load_account(&account_id)?;
@@ -745,18 +556,11 @@ pub fn upsert_account_full(
         }
         account.token = next_token;
         account.email = email.clone();
-        if account.disabled {
-            account.clear_disabled();
-        } else if account.disabled_reason.as_deref() == Some("verification_required") {
-            account.disabled_reason = None;
-        }
-        account.quota_error = None;
         account.update_last_used();
         account
     } else {
         Account::new(build_account_storage_id(&email), email.clone(), token)
     };
-    account.pending_oauth = false;
     if name.is_some() {
         account.name = name;
     }
@@ -875,20 +679,17 @@ pub fn get_current_account() -> Result<Option<Account>, String> {
     }
 }
 
-/// 更新账号配额（加索引写锁防与切号/备注并发丢更新）
-pub fn update_account_quota(account_id: &str, mut quota: QuotaData) -> Result<(), String> {
+/// 更新账号配额（加索引写锁防与切号并发丢更新）
+pub fn update_account_quota(account_id: &str, quota: QuotaData) -> Result<(), String> {
     let _lock = ACCOUNT_INDEX_LOCK
         .lock()
         .map_err(|e| format!("获取锁失败: {}", e))?;
     let mut account = load_account(account_id)?;
-    modules::quota::preserve_failed_quota_summary(&mut quota, account.quota.as_ref());
 
-    // 容错：如果新获取的 models 为空，但之前有数据，保留原来的 models
+    // 容错：如果新获取的 models 为空但之前有同项目数据，保留原有 models 仅更新元信息
     if quota.models.is_empty() {
         if let Some(ref existing_quota) = account.quota {
             if !existing_quota.models.is_empty()
-                && !quota.is_forbidden
-                && !existing_quota.is_forbidden
                 && existing_quota.project_id == quota.project_id
                 && existing_quota.subscription_tier == quota.subscription_tier
             {
@@ -896,19 +697,12 @@ pub fn update_account_quota(account_id: &str, mut quota: QuotaData) -> Result<()
                     "⚠️ 新配额 models 为空，保留原有 {} 个模型数据",
                     existing_quota.models.len()
                 ));
-                // 只更新非 models 字段（subscription_tier, is_forbidden 等）
                 let mut merged_quota = existing_quota.clone();
                 merged_quota.subscription_tier = quota.subscription_tier.clone();
-                merged_quota.is_forbidden = quota.is_forbidden;
                 merged_quota.last_updated = quota.last_updated;
                 if quota.has_paid_pro_lock.is_some() {
                     merged_quota.has_paid_pro_lock = quota.has_paid_pro_lock;
                 }
-                merged_quota.quota_summary_stale = true;
-                merged_quota.quota_summary_updated_at =
-                    existing_quota.quota_summary_updated_at.or_else(|| {
-                        (!existing_quota.quota_summary_stale).then_some(existing_quota.last_updated)
-                    });
                 account.update_quota(merged_quota);
                 save_account(&account)?;
                 return Ok(());
@@ -921,169 +715,17 @@ pub fn update_account_quota(account_id: &str, mut quota: QuotaData) -> Result<()
     Ok(())
 }
 
-fn same_oauth_credentials(left: &TokenData, right: &TokenData) -> bool {
-    left.access_token == right.access_token
-        && left.refresh_token == right.refresh_token
-        && left.expiry_timestamp == right.expiry_timestamp
-        && left.id_token == right.id_token
-        && left.oauth_client_key == right.oauth_client_key
-}
-
-fn merge_quota_refresh_state(
-    account: &mut Account,
-    expected_token: &TokenData,
-) -> crate::error::AppResult<()> {
-    use crate::error::AppError;
-
+/// 更新指定账号的三端本地黑盒登录态快照（切出热号、原生登录与本机导入时落盘，零云端请求）
+pub fn update_account_auth_snapshot(
+    account_id: &str,
+    snapshot: crate::models::ClientAuthSnapshot,
+) -> Result<(), String> {
     let _lock = ACCOUNT_INDEX_LOCK
         .lock()
-        .map_err(|error| AppError::Account(error.to_string()))?;
-    let mut latest = load_account(&account.id).map_err(AppError::Account)?;
-    if !same_oauth_credentials(&latest.token, expected_token) {
-        return Err(AppError::Account(
-            "Antigravity OAuth credentials changed during quota refresh".to_owned(),
-        ));
-    }
-    if latest.token.project_id != expected_token.project_id {
-        account.token.project_id = latest.token.project_id.clone();
-    }
-    if latest.token.is_gcp_tos != expected_token.is_gcp_tos {
-        account.token.is_gcp_tos = latest.token.is_gcp_tos;
-    }
-    latest.token = account.token.clone();
-    latest.quota_error = account.quota_error.clone();
-    latest.disabled = account.disabled;
-    latest.disabled_at = account.disabled_at;
-    latest.disabled_reason = account.disabled_reason.clone();
-    save_account(&latest).map_err(AppError::Account)?;
-    *account = latest;
-    Ok(())
-}
-
-/// 配额查询，并在查询前确保 Token 有效
-/// skip_cache: 是否跳过缓存，单个账号刷新应传 true
-pub async fn fetch_quota_with_fresh_token(
-    account: &mut Account,
-    skip_cache: bool,
-) -> crate::error::AppResult<QuotaData> {
-    use crate::error::AppError;
-    use crate::modules::oauth;
-
-    let mut expected_token = account.token.clone();
-    let token = match oauth::ensure_fresh_token(&expected_token).await {
-        Ok(t) => t,
-        Err(e) => {
-            if e.contains("invalid_grant") {
-                account.disabled = true;
-                account.disabled_at = Some(chrono::Utc::now().timestamp());
-                account.disabled_reason = Some(format!("invalid_grant: {}", e));
-            }
-            account.quota_error = Some(QuotaErrorInfo {
-                code: None,
-                message: format!("OAuth error: {}", e),
-                reason: if e.contains("invalid_grant") {
-                    Some("invalid_grant".to_string())
-                } else {
-                    None
-                },
-                validation_url: None,
-                timestamp: chrono::Utc::now().timestamp(),
-            });
-            merge_quota_refresh_state(account, &expected_token)?;
-            return Err(AppError::OAuth(e));
-        }
-    };
-
-    if !same_oauth_credentials(&token, &expected_token) {
-        account.token = token;
-        merge_quota_refresh_state(account, &expected_token)?;
-        expected_token = account.token.clone();
-    }
-
-    let (metadata, result) =
-        modules::quota::fetch_quota_for_token(&account.token, &account.email, skip_cache).await;
-    // loadCodeAssist and the quota endpoints are separate requests. Persist any
-    // project data it returned even if fetching model quotas subsequently failed.
-    apply_project_metadata(&mut account.token, &metadata);
-    match result {
-        Ok(payload) => {
-            // 配额获取成功，Token 有效
-            // 只解除 invalid_grant 类禁用，其他（verification_required / tos_violation / unknown）不解除
-            if account.is_invalid_grant_disabled() {
-                modules::logger::log_info(&format!(
-                    "账号配额获取成功，自动解除禁用状态: {}",
-                    account.email
-                ));
-                account.clear_disabled();
-            }
-            let is_stale = payload.quota.quota_summary_stale;
-            if let Some(ref err) = payload.error {
-                account.quota_error = Some(QuotaErrorInfo {
-                    code: err.code,
-                    message: err.message.clone(),
-                    reason: err.reason.clone(),
-                    validation_url: err.validation_url.as_deref().map(|u| {
-                        crate::modules::quota::format_google_validation_url(u, &account.email)
-                    }),
-                    timestamp: chrono::Utc::now().timestamp(),
-                });
-
-                if err.reason.as_deref() == Some("VALIDATION_REQUIRED")
-                    || err.message.contains("Verify your account")
-                {
-                    modules::logger::log_warn(&format!(
-                        "账号需要重新授权/验证 (VALIDATION_REQUIRED): {}",
-                        account.email
-                    ));
-                    account.disabled_reason = Some("verification_required".to_string());
-                } else if err.reason.as_deref() == Some("SUBSCRIPTION_REQUIRED") {
-                    modules::logger::log_warn(&format!(
-                        "账号需要有效订阅 (SUBSCRIPTION_REQUIRED): {}",
-                        account.email
-                    ));
-                    account.disabled_reason = Some("subscription_required".to_string());
-                }
-            } else if !is_stale {
-                account.quota_error = None;
-                // 配额获取成功且无部分错误，且非历史缓存兜底，如果之前是 verification_required / subscription_required，自动解除
-                if account.disabled_reason.as_deref() == Some("verification_required")
-                    || account.disabled_reason.as_deref() == Some("subscription_required")
-                {
-                    modules::logger::log_info(&format!(
-                        "账号配额获取成功，自动解除状态: email={}, reason={:?}",
-                        account.email, account.disabled_reason
-                    ));
-                    account.disabled_reason = None;
-                    if account.disabled {
-                        account.disabled = false;
-                        account.disabled_at = None;
-                    }
-                }
-            }
-
-            merge_quota_refresh_state(account, &expected_token)?;
-            Ok(payload.quota)
-        }
-        Err(err) => {
-            let err_msg = err.to_string();
-            let mut reason: Option<String> = None;
-            if err_msg.contains("Verify your account") {
-                reason = Some("VALIDATION_REQUIRED".to_string());
-                account.disabled_reason = Some("verification_required".to_string());
-            } else if err_msg.contains("invalid_grant") {
-                reason = Some("invalid_grant".to_string());
-            }
-            account.quota_error = Some(QuotaErrorInfo {
-                code: None,
-                message: err_msg,
-                reason,
-                validation_url: None,
-                timestamp: chrono::Utc::now().timestamp(),
-            });
-            merge_quota_refresh_state(account, &expected_token)?;
-            Err(err)
-        }
-    }
+        .map_err(|e| format!("获取锁失败: {}", e))?;
+    let mut account = load_account(account_id)?;
+    account.auth_snapshot = Some(snapshot);
+    save_account(&account)
 }
 
 pub(crate) fn commit_switched_account(account_id: &str) -> Result<Account, String> {
@@ -1111,94 +753,29 @@ pub(crate) fn restore_current_account_id(current_id: Option<String>) -> Result<(
     save_account_index(&index)
 }
 
-/// 准备账号注入：确保已启用且 Token 新鲜并补齐必要元数据后落盘
+/// 准备账号切换：纯本地校验账号启用态与本地快照/凭据完整性（零外部云端请求，Token 续期交由官方客户端自行完成）
 pub async fn prepare_account_for_injection(account_id: &str) -> Result<Account, String> {
     let account_id = account_id.to_owned();
-    let mut account = {
-        let account_id = account_id.clone();
-        tokio::task::spawn_blocking(move || load_account(&account_id))
-            .await
-            .map_err(|error| error.to_string())??
-    };
+    let account = tokio::task::spawn_blocking(move || load_account(&account_id))
+        .await
+        .map_err(|error| error.to_string())??;
     if !account.enabled {
         return Err(format!(
             "账号 {} 当前未启用，请先在 AgyKit 主面板开启启用圆点后再切换",
             account.email
         ));
     }
-    let original_token = account.token.clone();
-    let fresh_token = modules::oauth::ensure_fresh_token(&original_token)
-        .await
-        .map_err(|e| format!("Token 刷新失败: {}", e))?;
-    let refreshed = !same_oauth_credentials(&fresh_token, &original_token);
-    account.token = fresh_token;
-    let mut token_changed = refreshed;
-
-    // 仅对从未获取过配额的新账号或标记为 GCP 却缺失 project_id 的账号执行探测，避免每次切个人号重复阻塞 3~6s
-    let needs_probe = (account.token.is_gcp_tos.is_none() && account.quota.is_none())
-        || (account.token.is_gcp_tos == Some(true) && account.token.project_id.is_none());
-    if needs_probe {
-        modules::logger::log_info(&format!(
-            "[Account] 首次切号补齐 GCP ToS / ProjectId 元数据探测: {}",
+    let has_snapshot = account
+        .auth_snapshot
+        .as_ref()
+        .is_some_and(|s| s.has_desktop_credentials());
+    let has_legacy_token = !account.token.refresh_token.trim().is_empty();
+    if !has_snapshot && !has_legacy_token {
+        return Err(format!(
+            "账号 {} 缺少本地登录状态快照，请通过官方客户端重新登录",
             account.email
         ));
-        let meta =
-            modules::quota::fetch_project_metadata_for_token(&account.token, &account.email).await;
-        token_changed |= apply_project_metadata(&mut account.token, &meta);
-        if account.token.project_id.is_none() && account.token.is_gcp_tos.is_none() {
-            account.token.is_gcp_tos = Some(false);
-            token_changed = true;
-        }
     }
-
-    tokio::task::spawn_blocking(move || {
-        let _lock = ACCOUNT_INDEX_LOCK
-            .lock()
-            .map_err(|error| error.to_string())?;
-        let mut latest = load_account(&account_id)?;
-        if token_changed && same_oauth_credentials(&latest.token, &original_token) {
-            if refreshed {
-                latest.token.access_token = account.token.access_token;
-                latest.token.refresh_token = account.token.refresh_token;
-                latest.token.expires_in = account.token.expires_in;
-                latest.token.expiry_timestamp = account.token.expiry_timestamp;
-                latest.token.oauth_client_key = account.token.oauth_client_key;
-                latest.token.id_token = account.token.id_token;
-            }
-            if latest.token.project_id == original_token.project_id {
-                latest.token.project_id = account.token.project_id;
-            }
-            if latest.token.is_gcp_tos == original_token.is_gcp_tos {
-                latest.token.is_gcp_tos = account.token.is_gcp_tos;
-            }
-            save_account(&latest)?;
-        }
-        Ok(latest)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-fn apply_project_metadata(
-    token: &mut TokenData,
-    metadata: &modules::quota::ProjectMetadataResult,
-) -> bool {
-    let mut changed = false;
-    if let Some(project_id) = metadata.project_id.as_deref().map(str::trim) {
-        if !project_id.is_empty()
-            && project_id != "aicode-consumers"
-            && token.project_id.as_deref() != Some(project_id)
-        {
-            token.project_id = Some(project_id.to_owned());
-            changed = true;
-        }
-    }
-    if let Some(is_gcp_tos) = metadata.is_gcp_tos {
-        if token.is_gcp_tos != Some(is_gcp_tos) {
-            token.is_gcp_tos = Some(is_gcp_tos);
-            changed = true;
-        }
-    }
-    changed
+    Ok(account)
 }
 

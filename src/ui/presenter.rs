@@ -1,11 +1,10 @@
 //! 账号视图投影层（纯函数，可直接单元测试）
 //!
 //! 复用 `modules::quota` 中的单一事实源（`resolve_account_label_states`、`resolve_account_health_state`、
-//! `extract_display_quotas` 与 `project_bucket`），保证主界面、底栏胶囊、`/account` 与 Telegram 口径严格一致。
+//! `extract_display_quotas` 与 `project_bucket`），保证主界面、顶栏悬浮窗、`/acc` 与 Telegram 口径严格一致。
 
 use crate::models::{quota::ModelQuota, Account};
-use crate::modules::quota::{self, AccountHealthState, BucketKind};
-use std::collections::HashSet;
+use crate::modules::quota::{self, BucketKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuotaSlotView {
@@ -34,30 +33,19 @@ pub struct AccountCardView {
     pub email: String,
     pub email_prefix: String,
     pub email_domain: String,
-    pub notes: String,
     pub enabled: bool,
     pub is_current: bool,
     pub is_switching: bool,
-    pub is_refreshing: bool,
     pub health_label: String,
     pub health_code: String,
     pub display_label: String,
     pub label_verified: bool,
     pub label_hint: String,
-    pub region_blocked: bool,
-    pub auth_failed: bool,
-    pub disabled: bool,
-    pub disabled_reason: String,
     pub any_depleted: bool,
     pub gemini_weekly: QuotaSlotView,
     pub gemini_5h: QuotaSlotView,
     pub claude_weekly: QuotaSlotView,
     pub claude_5h: QuotaSlotView,
-    pub show_error: bool,
-    pub error_key: String,
-    pub error_title: String,
-    pub error_message: String,
-    pub verify_url: String,
 }
 
 pub fn country_association_url(email: &str) -> String {
@@ -84,41 +72,6 @@ pub fn split_email(email: &str) -> (String, String) {
         Some(at) if at > 0 => (email[..at].to_string(), email[at..].to_string()),
         _ => (email.to_string(), String::new()),
     }
-}
-
-pub fn is_region_blocked_account(account: &Account) -> bool {
-    let Some(ref err) = account.quota_error else {
-        return false;
-    };
-    if err.reason.as_deref() == Some("UNSUPPORTED_REGION") {
-        return true;
-    }
-    let msg = err.message.to_ascii_lowercase();
-    msg.contains("not available in your country")
-        || msg.contains("location is not supported")
-        || msg.contains("not eligible in your current location")
-        || msg.contains("unsupported region")
-}
-
-pub fn is_auth_failed_account(account: &Account) -> bool {
-    if account
-        .disabled_reason
-        .as_deref()
-        .is_some_and(|r| r.starts_with("invalid_grant"))
-    {
-        return true;
-    }
-    let Some(ref err) = account.quota_error else {
-        return false;
-    };
-    if err.reason.as_deref() == Some("invalid_grant") || err.code == Some(401) {
-        return true;
-    }
-    let msg = err.message.to_ascii_lowercase();
-    msg.contains("invalid_grant")
-        || msg.contains("unauthenticated")
-        || msg.contains("oauth error")
-        || msg.contains("status 401")
 }
 
 /// 将单桶缓存按系统当前时间投影为展示槽位：
@@ -156,27 +109,9 @@ fn build_label_hint(
     display_label: &str,
     actual_tier: &str,
     verified: bool,
-    region_blocked: bool,
-    auth_failed: bool,
 ) -> String {
-    let unusable = account.disabled
-        || account.quota.as_ref().is_some_and(|q| q.is_forbidden)
-        || region_blocked
-        || auth_failed
-        || account
-            .quota_error
-            .as_ref()
-            .and_then(|e| e.reason.as_deref())
-            == Some("VALIDATION_REQUIRED");
-
-    if unusable {
-        "账号当前状态异常（需验证、重登或地区受限）".to_string()
-    } else if account.quota.is_none() {
-        if verified {
-            "等待首次同步核验模型权益".to_string()
-        } else {
-            "额度获取失败，无法核验所选标签".to_string()
-        }
+    if account.quota.is_none() {
+        "等待首次同步核验模型权益".to_string()
     } else if verified {
         format!("权益核验一致（当前标签：{}）", display_label)
     } else {
@@ -191,15 +126,11 @@ pub fn build_account_cards(
     accounts: &[Account],
     current_id: Option<&str>,
     switching_id: Option<&str>,
-    refreshing_id: Option<&str>,
-    dismissed_errors: &HashSet<String>,
 ) -> Vec<AccountCardView> {
     build_account_cards_at(
         accounts,
         current_id,
         switching_id,
-        refreshing_id,
-        dismissed_errors,
         chrono::Utc::now().timestamp(),
     )
 }
@@ -208,8 +139,6 @@ pub fn build_account_cards_at(
     accounts: &[Account],
     current_id: Option<&str>,
     switching_id: Option<&str>,
-    refreshing_id: Option<&str>,
-    dismissed_errors: &HashSet<String>,
     now_ts: i64,
 ) -> Vec<AccountCardView> {
     let label_states = quota::resolve_account_label_states(accounts);
@@ -219,33 +148,15 @@ pub fn build_account_cards_at(
         .map(|acc| {
             let is_current = current_id == Some(acc.id.as_str());
             let is_switching = switching_id == Some(acc.id.as_str());
-            let is_refreshing = refreshing_id == Some(acc.id.as_str());
             let (email_prefix, email_domain) = split_email(&acc.email);
+            let health_state = quota::resolve_account_health_state(acc, is_current);
 
-            let region_blocked = is_region_blocked_account(acc);
-            let auth_failed = is_auth_failed_account(acc);
-
-            // 与错误遮罩、标签核验保持统一异常判定口径
-            let health_state = if region_blocked || auth_failed {
-                AccountHealthState::Abnormal
-            } else {
-                quota::resolve_account_health_state(acc, is_current)
-            };
-
-            let (display_label, actual_tier, base_verified) = label_states
+            let (display_label, actual_tier, label_verified) = label_states
                 .get(&acc.id)
                 .map(|st| (st.display_label.clone(), st.actual_tier, st.verified))
                 .unwrap_or_else(|| ("Free".to_string(), "Free", true));
 
-            let label_verified = base_verified && !region_blocked && !auth_failed;
-            let label_hint = build_label_hint(
-                acc,
-                &display_label,
-                actual_tier,
-                label_verified,
-                region_blocked,
-                auth_failed,
-            );
+            let label_hint = build_label_hint(acc, &display_label, actual_tier, label_verified);
 
             let dq = acc
                 .quota
@@ -263,68 +174,24 @@ pub fn build_account_cards_at(
                 || claude_weekly.depleted
                 || claude_5h.depleted;
 
-            let (error_key, show_error, error_title, error_message, verify_url) =
-                if let Some(ref err) = acc.quota_error {
-                    let key = format!("{}:{}", acc.id, err.timestamp);
-                    let visible = !dismissed_errors.contains(&key);
-                    let vurl = err
-                        .validation_url
-                        .clone()
-                        .filter(|u| is_safe_http_url(u))
-                        .unwrap_or_default();
-                    let title = if !vurl.is_empty() {
-                        "需要完成 Google 资格验证"
-                    } else if auth_failed {
-                        "账号登录凭证已失效"
-                    } else if region_blocked {
-                        "当前地区暂不支持"
-                    } else {
-                        "额度刷新失败"
-                    };
-                    (key, visible, title.to_string(), err.message.clone(), vurl)
-                } else {
-                    (
-                        String::new(),
-                        false,
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                    )
-                };
-
             AccountCardView {
                 id: acc.id.clone(),
                 email: acc.email.clone(),
                 email_prefix,
                 email_domain,
-                notes: acc.notes.clone().unwrap_or_default(),
                 enabled: acc.enabled || is_current,
                 is_current,
                 is_switching,
-                is_refreshing,
                 health_label: health_state.label().to_string(),
                 health_code: health_state.code().to_string(),
                 display_label,
                 label_verified,
                 label_hint,
-                region_blocked,
-                auth_failed,
-                disabled: acc.disabled,
-                disabled_reason: acc
-                    .disabled_reason
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "已禁用".to_string()),
                 any_depleted,
                 gemini_weekly,
                 gemini_5h,
                 claude_weekly,
                 claude_5h,
-                show_error,
-                error_key,
-                error_title,
-                error_message,
-                verify_url,
             }
         })
         .collect()
@@ -333,7 +200,7 @@ pub fn build_account_cards_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{QuotaData, QuotaErrorInfo, TokenData};
+    use crate::models::{QuotaData, TokenData};
 
     fn sample_account(id: &str, email: &str) -> Account {
         let token = TokenData::new(
@@ -392,7 +259,7 @@ mod tests {
         q.add_model("3p-5h".to_string(), None, 0, past);
         acc.quota = Some(q);
 
-        let cards = build_account_cards_at(&[acc], None, None, None, &HashSet::new(), base);
+        let cards = build_account_cards_at(&[acc], None, None, base);
         assert_eq!(cards.len(), 1);
         let c = &cards[0];
         assert_eq!(c.health_label, "休眠中");
@@ -403,7 +270,6 @@ mod tests {
         assert_eq!(c.gemini_5h.reset_text, " (4h23min)");
         assert_eq!(c.claude_weekly.text, "20%");
         assert_eq!(c.claude_weekly.reset_text, " (15h53min)");
-        // 3p-5h 跨过重置时间，自动标记为已重置且不再视为 depleted
         assert_eq!(c.claude_5h.percentage, 100);
         assert_eq!(c.claude_5h.text, "已重置");
         assert_eq!(c.claude_5h.reset_text, " (已重置)");
@@ -412,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn label_hint_includes_actual_detected_tier_on_mismatch() {
+    fn label_hint_and_disabled_state_reflect_local_truth() {
         let mut acc = sample_account("a2", "mismatch@gmail.com");
         acc.custom_label = Some("Ultra".to_string());
         let mut q = QuotaData::new();
@@ -420,44 +286,18 @@ mod tests {
         q.add_model("gemini-weekly".to_string(), None, 100, String::new());
         acc.quota = Some(q);
 
-        let cards = build_account_cards_at(&[acc], Some("a2"), None, None, &HashSet::new(), 1000);
+        let mut paused = sample_account("a3", "paused@gmail.com");
+        paused.enabled = false;
+
+        let cards = build_account_cards_at(&[acc, paused], Some("a2"), None, 1000);
         assert_eq!(cards[0].health_label, "活跃中");
         assert_eq!(cards[0].health_code, "active");
         assert!(!cards[0].label_verified);
         assert!(cards[0].label_hint.contains("Ultra"));
         assert!(cards[0].label_hint.contains("Free"));
-    }
 
-    #[test]
-    fn build_account_cards_marks_401_and_region_errors_unverified_and_filters_unsafe_url() {
-        let mut acc = sample_account("a1", "demo@gmail.com");
-        let mut q = QuotaData::new();
-        q.add_model("gemini-weekly".to_string(), None, 80, String::new());
-        q.add_model("3p-5h".to_string(), None, 0, String::new());
-        acc.quota = Some(q);
-        acc.quota_error = Some(QuotaErrorInfo {
-            code: Some(401),
-            message: "HTTP status 401 unauthenticated".to_string(),
-            reason: None,
-            validation_url: Some("file:///C:/calc.exe".to_string()),
-            timestamp: 12345,
-        });
-
-        let cards = build_account_cards_at(&[acc.clone()], Some("a1"), None, None, &HashSet::new(), 1000);
-        assert_eq!(cards.len(), 1);
-        assert!(cards[0].is_current);
-        assert_eq!(cards[0].health_label, "异常");
-        assert_eq!(cards[0].health_code, "abnormal");
-        assert!(cards[0].any_depleted);
-        assert!(cards[0].auth_failed);
-        assert!(!cards[0].label_verified);
-        assert!(cards[0].label_hint.contains("异常"));
-        assert!(cards[0].verify_url.is_empty());
-        assert_eq!(cards[0].error_title, "账号登录凭证已失效");
-
-        let mut dismissed = HashSet::new();
-        dismissed.insert("a1:12345".to_string());
-        let cards2 = build_account_cards_at(&[acc], Some("a1"), None, None, &dismissed, 1000);
-        assert!(!cards2[0].show_error);
+        assert_eq!(cards[1].health_label, "已停用");
+        assert_eq!(cards[1].health_code, "disabled");
+        assert!(!cards[1].enabled);
     }
 }

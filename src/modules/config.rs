@@ -30,21 +30,15 @@ pub struct UserConfig {
     /// 显示模式："light" | "dark" | "system"
     #[serde(default = "default_theme")]
     pub theme: String,
-    /// 是否向 Antigravity 输入框底栏注入状态与换号胶囊 UI（与后台只读 CDP 桥接解耦）
+    /// 是否显示 Antigravity 顶栏原生跟随悬浮窗（字段名沿用 capsuleEnabled 保持历史配置兼容）
     #[serde(default = "default_true")]
     pub capsule_enabled: bool,
-    /// 切号重启后自动返回原对话，并在检测到任务中断时自动续跑
-    #[serde(default = "default_true")]
-    pub auto_resume_after_switch: bool,
     /// 余额归零自动切号模式："off" | "gemini" | "claude" | "both"
     #[serde(default = "default_auto_switch_mode")]
     pub auto_switch_mode: String,
-    /// 是否启用本地对话框 `/account` 纯 PreInvocation Hook
+    /// 是否启用本地对话框 `/acc` 纯 PreInvocation Hook
     #[serde(default = "default_true")]
     pub hook_account_enabled: bool,
-    /// 检测到官方 `Restart to Update →` 且客户端空闲时自动触发更新重启
-    #[serde(default = "default_true")]
-    pub auto_update_on_idle: bool,
     /// 是否启用内置 Telegram 控制面与切号通知（关闭时不启动轮询协程、不占运行内存）
     #[serde(default)]
     pub telegram_enabled: bool,
@@ -67,10 +61,8 @@ impl Default for UserConfig {
         Self {
             theme: default_theme(),
             capsule_enabled: true,
-            auto_resume_after_switch: true,
             auto_switch_mode: default_auto_switch_mode(),
             hook_account_enabled: true,
-            auto_update_on_idle: true,
             telegram_enabled: false,
             telegram_chat_id: String::new(),
             hide_tray: false,
@@ -78,14 +70,6 @@ impl Default for UserConfig {
             antigravity_app_path: String::new(),
         }
     }
-}
-
-/// 判断是否需要维持与官方 Antigravity 客户端的本地回环只读 CDP 桥接。
-///
-/// 在极低风控冷热额度体系下，热账号额度同步、自动切号、断点续跑、更新检测与底栏胶囊均复用该本地同源通道，
-/// 因此与 `capsule_enabled`（仅控制是否注入底栏 DOM UI）彻底解耦。
-pub fn should_maintain_cdp_bridge(_cfg: &UserConfig) -> bool {
-    true
 }
 
 fn sanitize_config(mut cfg: UserConfig) -> UserConfig {
@@ -276,16 +260,14 @@ mod tests {
 
     #[test]
     fn legacy_auto_refresh_minutes_is_ignored_and_new_defaults_apply() {
-        let legacy_json = r#"{"theme":"dark","autoRefreshMinutes":5,"capsuleEnabled":false}"#;
+        let legacy_json = r#"{"theme":"dark","autoRefreshMinutes":5,"capsuleEnabled":false,"autoResumeAfterSwitch":true,"autoUpdateOnIdle":true}"#;
         let parsed: UserConfig = serde_json::from_str(legacy_json).unwrap();
         let cfg = sanitize_config(parsed);
         assert_eq!(cfg.theme, "dark");
         assert!(!cfg.capsule_enabled);
         assert_eq!(cfg.auto_switch_mode, "off");
         assert!(cfg.hook_account_enabled);
-        assert!(cfg.auto_update_on_idle);
         assert!(!cfg.telegram_enabled);
-        assert!(should_maintain_cdp_bridge(&cfg));
     }
 
     #[test]

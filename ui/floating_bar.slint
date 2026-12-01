@@ -1,0 +1,247 @@
+import { Theme } from "theme.slint";
+
+/// 顶栏 5 项原生风格跟随悬浮窗（精准贴靠 Antigravity 顶栏第 2 行右侧空白区）
+///
+/// 视觉原则：
+/// - 高度严格 28px，与官方右侧 3 图标圆心同线对齐，底色实时吸取 Antigravity 顶栏真实 RGB（日间 #FAFAFA）消除色差；
+/// - 5 项常态全部透明无灰底，仅鼠标移入某一项时浮现柔和浅灰背景并弹出下方中文提示；
+/// - 账号合并为纯文字一体展示（如 `li**22 Pixel`），面板图标采用与官方同族的 14px 细线框风格；
+/// - 仅第 5 项面板图标响应点击唤醒主窗口，前 4 项纯展示 + hover 提示防误触。
+export component FloatingBarWindow inherits Window {
+    in property <bool> dark-mode: false;
+    in property <color> bar-bg: dark-mode ? #181818 : #FAFAFA;
+    in property <string> compact-count-text: "0";
+    in property <string> context-pct-text: "--%";
+    in property <string> tps-text: "-- tok/s";
+    in property <string> account-display-text: "--";
+    out property <float> content-width-px: bar-row.preferred-width / 1px;
+
+    /// 悬停项变化回调：(提示文本, 锚点中心相对窗口左缘逻辑像素)；离开时传入空串
+    callback hover-changed(string, float);
+    callback open-main-clicked();
+
+    no-frame: true;
+    always-on-top: true;
+    default-font-family: Theme.font-family;
+    background: root.bar-bg;
+    width: bar-row.preferred-width;
+    height: 28px;
+
+    property <color> circle-hover-bg: dark-mode ? #2B2D31 : #ECECEC;
+    property <color> pill-hover-bg: dark-mode ? #2B2D31 : #F0F0F0;
+    property <color> text-primary: dark-mode ? #E4E4E7 : #27272A;
+    property <color> text-secondary: dark-mode ? #A1A1AA : #52525B;
+    property <color> icon-stroke: dark-mode ? #D4D4D8 : #3F3F46;
+
+    bar-row := HorizontalLayout {
+        padding-left: 2px;
+        padding-right: 2px;
+        padding-top: 0px;
+        padding-bottom: 0px;
+        spacing: 4px;
+        alignment: end;
+
+        // 1. 压缩次数（圆形动态 Hover，去图标，纯数字，点击无动作）
+        compact-chip := Rectangle {
+            min-width: 28px;
+            height: 28px;
+            border-radius: 14px;
+            background: compact-ta.has-hover ? root.circle-hover-bg : transparent;
+
+            HorizontalLayout {
+                padding-left: 7px;
+                padding-right: 7px;
+                Text {
+                    text: root.compact-count-text;
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: compact-ta.has-hover ? root.text-primary : root.text-secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            compact-ta := TouchArea {
+                changed has-hover => {
+                    if self.has-hover {
+                        root.hover-changed("上下文压缩", (compact-chip.x + compact-chip.width / 2) / 1px);
+                    } else {
+                        root.hover-changed("", 0);
+                    }
+                }
+            }
+        }
+
+        // 2. 上下文%（圆形/紧凑圆角动态 Hover，点击无动作）
+        ctx-chip := Rectangle {
+            min-width: 34px;
+            height: 28px;
+            border-radius: 14px;
+            background: ctx-ta.has-hover ? root.circle-hover-bg : transparent;
+
+            HorizontalLayout {
+                padding-left: 7px;
+                padding-right: 7px;
+                Text {
+                    text: root.context-pct-text;
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: ctx-ta.has-hover ? root.text-primary : root.text-secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            ctx-ta := TouchArea {
+                changed has-hover => {
+                    if self.has-hover {
+                        root.hover-changed("上下文", (ctx-chip.x + ctx-chip.width / 2) / 1px);
+                    } else {
+                        root.hover-changed("", 0);
+                    }
+                }
+            }
+        }
+
+        // 3. Token 速率（仿对话标题动态圆角浅灰条，常态无底色，点击无动作）
+        tps-chip := Rectangle {
+            height: 28px;
+            border-radius: 7px;
+            background: tps-ta.has-hover ? root.pill-hover-bg : transparent;
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                Text {
+                    text: root.tps-text;
+                    font-size: 11px;
+                    font-weight: 500;
+                    color: tps-ta.has-hover ? root.text-primary : root.text-secondary;
+                    vertical-alignment: center;
+                }
+            }
+
+            tps-ta := TouchArea {
+                changed has-hover => {
+                    if self.has-hover {
+                        root.hover-changed("实时速率", (tps-chip.x + tps-chip.width / 2) / 1px);
+                    } else {
+                        root.hover-changed("", 0);
+                    }
+                }
+            }
+        }
+
+        // 4. 当前账号（仿对话标题动态圆角浅灰条，纯文字一体展示 `li**22 Pixel`，常态无底色，点击无动作）
+        acc-chip := Rectangle {
+            height: 28px;
+            border-radius: 7px;
+            background: acc-ta.has-hover ? root.pill-hover-bg : transparent;
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                Text {
+                    text: root.account-display-text;
+                    font-size: 11px;
+                    font-weight: 500;
+                    color: acc-ta.has-hover ? root.text-primary : root.text-secondary;
+                    vertical-alignment: center;
+                }
+            }
+
+            acc-ta := TouchArea {
+                changed has-hover => {
+                    if self.has-hover {
+                        root.hover-changed("当前账号", (acc-chip.x + acc-chip.width / 2) / 1px);
+                    } else {
+                        root.hover-changed("", 0);
+                    }
+                }
+            }
+        }
+
+        // 5. 控制面板图标（28×28 圆形动态 Hover，14×14 细线框分栏面板图标，唯一可点击项）
+        panel-btn := Rectangle {
+            width: 28px;
+            height: 28px;
+            border-radius: 14px;
+            background: panel-ta.has-hover ? root.circle-hover-bg : transparent;
+
+            // 与官方右侧「文档 / 右侧栏」同族的 14×14 细线框分栏控制面板图标
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                border-radius: 2.5px;
+                border-width: 1.3px;
+                border-color: root.icon-stroke;
+                background: transparent;
+
+                // 顶部横分割线
+                Rectangle {
+                    x: 1px;
+                    y: 4.5px;
+                    width: parent.width - 2px;
+                    height: 1.2px;
+                    background: root.icon-stroke;
+                }
+                // 下半区居中竖分割线
+                Rectangle {
+                    x: 6.4px;
+                    y: 5.5px;
+                    width: 1.2px;
+                    height: parent.height - 6.5px;
+                    background: root.icon-stroke;
+                }
+            }
+
+            panel-ta := TouchArea {
+                mouse-cursor: pointer;
+                changed has-hover => {
+                    if self.has-hover {
+                        root.hover-changed("打开控制面板", (panel-btn.x + panel-btn.width / 2) / 1px);
+                    } else {
+                        root.hover-changed("", 0);
+                    }
+                }
+                clicked => { root.open-main-clicked(); }
+            }
+        }
+    }
+}
+
+/// 顶栏悬浮窗独立悬停气泡提示窗口（鼠标穿透、零黑底、不抢焦点）
+export component FloatingTooltipWindow inherits Window {
+    in property <bool> dark-mode: false;
+    in property <string> tip-text: "";
+    out property <float> content-width-px: tip-box.preferred-width / 1px;
+
+    no-frame: true;
+    always-on-top: true;
+    default-font-family: Theme.font-family;
+    background: dark-mode ? #2D2F34 : #202124;
+    width: tip-box.preferred-width;
+    height: 24px;
+
+    tip-box := Rectangle {
+        width: self.preferred-width;
+        height: 24px;
+        border-width: 1px;
+        border-color: dark-mode ? #44474E : #3C4043;
+        background: dark-mode ? #2D2F34 : #202124;
+
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            Text {
+                text: root.tip-text;
+                font-size: 11px;
+                font-weight: 500;
+                color: #FFFFFF;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

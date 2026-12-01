@@ -10,10 +10,12 @@ pub mod data_paths;
 pub mod db;
 pub mod import;
 pub mod logger;
-pub mod oauth;
 pub mod process;
 pub mod quota;
 pub mod secure_account_storage;
 pub mod telegram;
 
-pub use account::*;
+pub use account::{
+    delete_account, get_current_account, get_current_account_id, list_accounts, load_account,
+    reorder_accounts, update_account_quota,
+};

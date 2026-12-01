@@ -1,12 +1,13 @@
 import { Palette, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AccountCardData, AddTab, QuotaSlotData, ToastKind } from "types.slint";
+import { AccountCardData, ManagedAccountItem, QuotaSlotData, ToastKind } from "types.slint";
 import { AccountCard } from "components/account_card.slint";
-import { AddAccountModal } from "modals/add_account_modal.slint";
+import { AccountManagerModal } from "modals/account_manager_modal.slint";
 import { SettingsModal } from "modals/settings_modal.slint";
-import { DeleteConfirmModal } from "modals/delete_confirm_modal.slint";
+import { BackupConflictModal } from "modals/backup_conflict_modal.slint";
+import { FloatingBarWindow, FloatingTooltipWindow } from "floating_bar.slint";
 
-export { Theme, AccountCardData, QuotaSlotData, ToastKind, AddTab }
+export { Theme, AccountCardData, ManagedAccountItem, QuotaSlotData, ToastKind, FloatingBarWindow, FloatingTooltipWindow }
 
 export struct AccountRowData {
     count: int,
@@ -28,18 +29,11 @@ component AccountCardSlot inherits VerticalLayout {
     in property <string> dragging-id: "";
     in property <string> drag-over-id: "";
     in property <bool> any-switching: false;
-    in property <bool> any-refreshing: false;
 
     callback switch-clicked(string);
-    callback refresh-clicked(string);
-    callback delete-clicked(string, string);
     callback country-clicked(string);
     callback toggle-enabled-clicked(string, bool);
     callback label-picker-clicked(string, string, string, string, bool);
-    callback dismiss-error-clicked(string);
-    callback copy-error-clicked(string);
-    callback verify-url-clicked(string);
-    callback relogin-clicked(string);
     callback drag-started(string, int, length, length, length, length);
     callback drag-pointer-moved(string, length, length);
     callback drag-released();
@@ -59,17 +53,10 @@ component AccountCardSlot inherits VerticalLayout {
         is-dragging: root.dragging-id == root.account.id;
         is-drag-over: root.dragging-id != "" && root.drag-over-id == root.account.id && root.dragging-id != root.account.id;
         any-switching: root.any-switching;
-        any-refreshing: root.any-refreshing;
         switch-clicked(id) => { root.switch-clicked(id); }
-        refresh-clicked(id) => { root.refresh-clicked(id); }
-        delete-clicked(id, email) => { root.delete-clicked(id, email); }
         country-clicked(email) => { root.country-clicked(email); }
         toggle-enabled-clicked(id, en) => { root.toggle-enabled-clicked(id, en); }
         label-picker-clicked(id, email, lbl, hint, ver) => { root.label-picker-clicked(id, email, lbl, hint, ver); }
-        dismiss-error-clicked(k) => { root.dismiss-error-clicked(k); }
-        copy-error-clicked(msg) => { root.copy-error-clicked(msg); }
-        verify-url-clicked(u) => { root.verify-url-clicked(u); }
-        relogin-clicked(email) => { root.relogin-clicked(email); }
         drag-started(id, idx, w, h, ax, ay) => { root.drag-started(id, idx, w, h, ax, ay); }
         drag-pointer-moved(id, dx, dy) => { root.drag-pointer-moved(id, dx, dy); }
         drag-released() => { root.drag-released(); }
@@ -250,12 +237,12 @@ export component AppWindow inherits Window {
     }
 
     public function focus-active-modal() {
-        if delete-confirm-id != "" {
-            del-modal.activate-focus();
+        if backup-conflict-dup-count > 0 {
+            backup-conflict-modal.activate-focus();
         } else if show-settings-modal {
             set-modal.activate-focus();
-        } else if show-add-modal {
-            add-modal.activate-focus();
+        } else if show-account-manager-modal {
+            mgr-modal.activate-focus();
         } else if label-picker-id != "" {
             lp-modal.activate-focus();
         }
@@ -263,11 +250,9 @@ export component AppWindow inherits Window {
 
     // ===== 顶栏与运行状态 =====
     in property <bool> is-maximized: false;
-    in property <bool> capsule-connected: false;
     in property <bool> client-running: false;
     in property <bool> launching-client: false;
     in property <bool> any-switching: false;
-    in property <bool> any-refreshing: false;
     in property <int> account-count: 0;
     in property <[AccountRowData]> account-rows: [];
 
@@ -296,12 +281,11 @@ export component AppWindow inherits Window {
     in property <ToastKind> toast-kind: ToastKind.info;
     in property <string> toast-text: "";
 
-    // ===== 添加账号弹窗状态 =====
-    in-out property <bool> show-add-modal: false;
-    in-out property <AddTab> add-tab: AddTab.native-login;
-    in property <string> relogin-hint: "";
+    // ===== 账号管理弹窗状态 =====
+    in-out property <bool> show-account-manager-modal: false;
+    in property <[ManagedAccountItem]> managed-accounts: [];
+    in-out property <string> manager-pending-delete-id: "";
     in property <bool> native-login-pending: false;
-    in-out property <string> token-input: "";
     in property <bool> adding-account: false;
 
     // ===== 设置弹窗状态 =====
@@ -309,9 +293,7 @@ export component AppWindow inherits Window {
     in property <string> setting-theme-mode: "system";
     in property <string> setting-auto-switch-mode: "off";
     in property <bool> setting-capsule-enabled: true;
-    in property <bool> setting-auto-resume: true;
     in property <bool> setting-hook-account-enabled: true;
-    in property <bool> setting-auto-update-on-idle: true;
     in property <bool> setting-telegram-enabled: false;
     in-out property <string> setting-telegram-bot-token: "";
     in-out property <string> setting-telegram-chat-id: "";
@@ -319,14 +301,14 @@ export component AppWindow inherits Window {
     in property <bool> setting-hide-tray: false;
     in property <bool> setting-launch-with-antigravity: false;
     in property <bool> saving-settings: false;
-    in property <bool> relaunching-capsule: false;
     in property <bool> file-dialog-open: false;
     in property <string> last-export-summary: "";
     in property <string> last-export-path: "";
 
-    // ===== 删除确认弹窗状态 =====
-    in property <string> delete-confirm-id: "";
-    in property <string> delete-confirm-email: "";
+    // ===== 备份恢复冲突确认弹窗状态 =====
+    in property <int> backup-conflict-total: 0;
+    in property <int> backup-conflict-dup-count: 0;
+    in property <string> backup-conflict-summary: "";
 
     // ===== 窗口与标题栏回调 =====
     callback titlebar-drag();
@@ -334,32 +316,26 @@ export component AppWindow inherits Window {
     callback toggle-maximize-clicked();
     callback close-clicked();
     callback launch-client-clicked();
-    callback open-add-modal-clicked();
+    callback open-account-manager-clicked();
     callback open-settings-clicked();
     callback dismiss-toast-clicked();
 
     // ===== 账号卡片回调 =====
     callback switch-account-clicked(string);
-    callback refresh-account-clicked(string);
-    callback request-delete-account(string, string);
     callback open-country-url(string);
     callback toggle-account-enabled(string, bool);
     callback open-label-picker(string);
     callback close-label-picker();
     callback change-account-label(string, string);
-    callback dismiss-error(string);
-    callback copy-error(string);
-    callback open-verify-url(string);
-    callback relogin-account(string);
     callback drag-started(string, int, float, float);
     callback drag-pointer-moved(string, float, float);
     callback drag-finished();
 
-    // ===== 添加账号弹窗回调 =====
-    callback close-add-modal();
+    // ===== 账号管理弹窗回调 =====
+    callback close-account-manager-modal();
+    callback delete-managed-account(string, string);
     callback start-native-login();
     callback cancel-native-login();
-    callback import-token(string);
     callback import-local();
 
     // ===== 设置弹窗回调 =====
@@ -367,10 +343,7 @@ export component AppWindow inherits Window {
     callback change-theme(string);
     callback change-auto-switch-mode(string);
     callback toggle-capsule(bool);
-    callback relaunch-with-capsule();
-    callback toggle-auto-resume(bool);
     callback toggle-hook-account(bool);
-    callback toggle-auto-update-on-idle(bool);
     callback save-telegram-config(bool, string, string);
     callback test-telegram-config(string, string);
     callback toggle-hide-tray(bool);
@@ -381,9 +354,9 @@ export component AppWindow inherits Window {
     callback open-export-folder(string);
     callback open-author-url();
 
-    // ===== 删除确认弹窗回调 =====
-    callback cancel-delete();
-    callback confirm-delete();
+    // ===== 备份恢复冲突弹窗回调 =====
+    callback resolve-backup-conflict(bool);
+    callback cancel-backup-conflict();
 
     Rectangle {
         width: 100%;
@@ -474,28 +447,6 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
-
-                        if capsule-connected : VerticalLayout {
-                            alignment: center;
-                            Rectangle {
-                                height: 18px;
-                                border-radius: 4px;
-                                border-width: 1px;
-                                border-color: Theme.ok-border;
-                                background: Theme.ok-bg;
-                                HorizontalLayout {
-                                    padding-left: 6px;
-                                    padding-right: 6px;
-                                    Text {
-                                        text: setting-capsule-enabled ? "底栏已连接" : "面板已连接";
-                                        font-size: 10px;
-                                        font-weight: 600;
-                                        color: Theme.ok-5h;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                        }
                     }
 
                     Rectangle {
@@ -552,7 +503,7 @@ export component AppWindow inherits Window {
                                 background: add-ta.has-hover ? Theme.hover : Theme.subtle;
 
                                 Text {
-                                    text: "+ 添加账号";
+                                    text: "账号管理";
                                     font-size: 12px;
                                     font-weight: 500;
                                     color: Theme.text;
@@ -562,7 +513,7 @@ export component AppWindow inherits Window {
 
                                 add-ta := TouchArea {
                                     mouse-cursor: pointer;
-                                    clicked => { root.open-add-modal-clicked(); }
+                                    clicked => { root.open-account-manager-clicked(); }
                                 }
                             }
                         }
@@ -735,9 +686,9 @@ export component AppWindow inherits Window {
                             background: Theme.card;
 
                             VerticalLayout {
-                                padding: 20px;
+                                padding: 24px;
                                 alignment: center;
-                                spacing: 8px;
+                                spacing: 10px;
 
                                 Text {
                                     text: "暂无 Antigravity 账号";
@@ -745,6 +696,41 @@ export component AppWindow inherits Window {
                                     font-weight: 600;
                                     color: Theme.text;
                                     horizontal-alignment: center;
+                                }
+
+                                Text {
+                                    text: "点击下方按钮或右上角「账号管理」，通过官方客户端登录或从本机导入账号";
+                                    font-size: 12px;
+                                    color: Theme.text-muted;
+                                    horizontal-alignment: center;
+                                }
+
+                                HorizontalLayout {
+                                    alignment: center;
+                                    padding-top: 4px;
+
+                                    Rectangle {
+                                        height: 32px;
+                                        border-radius: 7px;
+                                        background: empty-mgr-ta.has-hover ? Theme.primary-hover : Theme.primary-bg;
+
+                                        HorizontalLayout {
+                                            padding-left: 16px;
+                                            padding-right: 16px;
+                                            Text {
+                                                text: "打开账号管理";
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                color: Theme.primary-text;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        empty-mgr-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.open-account-manager-clicked(); }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -791,17 +777,10 @@ export component AppWindow inherits Window {
                                         dragging-id: root.dragging-account-id;
                                         drag-over-id: root.drag-over-account-id;
                                         any-switching: root.any-switching;
-                                        any-refreshing: root.any-refreshing;
                                         switch-clicked(id) => { root.switch-account-clicked(id); }
-                                        refresh-clicked(id) => { root.refresh-account-clicked(id); }
-                                        delete-clicked(id, email) => { root.request-delete-account(id, email); }
                                         country-clicked(email) => { root.open-country-url(email); }
                                         toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
                                         label-picker-clicked(id, email, lbl, hint, ver) => { root.open-label-picker(id); }
-                                        dismiss-error-clicked(k) => { root.dismiss-error(k); }
-                                        copy-error-clicked(msg) => { root.copy-error(msg); }
-                                        verify-url-clicked(u) => { root.open-verify-url(u); }
-                                        relogin-clicked(email) => { root.relogin-account(email); }
                                         drag-started(id, idx, w, h, ax, ay) => {
                                             root.drag-origin-x = ax - grid-stage.absolute-position.x;
                                             root.drag-origin-y = ay - grid-stage.absolute-position.y;
@@ -828,17 +807,10 @@ export component AppWindow inherits Window {
                                         dragging-id: root.dragging-account-id;
                                         drag-over-id: root.drag-over-account-id;
                                         any-switching: root.any-switching;
-                                        any-refreshing: root.any-refreshing;
                                         switch-clicked(id) => { root.switch-account-clicked(id); }
-                                        refresh-clicked(id) => { root.refresh-account-clicked(id); }
-                                        delete-clicked(id, email) => { root.request-delete-account(id, email); }
                                         country-clicked(email) => { root.open-country-url(email); }
                                         toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
                                         label-picker-clicked(id, email, lbl, hint, ver) => { root.open-label-picker(id); }
-                                        dismiss-error-clicked(k) => { root.dismiss-error(k); }
-                                        copy-error-clicked(msg) => { root.copy-error(msg); }
-                                        verify-url-clicked(u) => { root.open-verify-url(u); }
-                                        relogin-clicked(email) => { root.relogin-account(email); }
                                         drag-started(id, idx, w, h, ax, ay) => {
                                             root.drag-origin-x = ax - grid-stage.absolute-position.x;
                                             root.drag-origin-y = ay - grid-stage.absolute-position.y;
@@ -865,17 +837,10 @@ export component AppWindow inherits Window {
                                         dragging-id: root.dragging-account-id;
                                         drag-over-id: root.drag-over-account-id;
                                         any-switching: root.any-switching;
-                                        any-refreshing: root.any-refreshing;
                                         switch-clicked(id) => { root.switch-account-clicked(id); }
-                                        refresh-clicked(id) => { root.refresh-account-clicked(id); }
-                                        delete-clicked(id, email) => { root.request-delete-account(id, email); }
                                         country-clicked(email) => { root.open-country-url(email); }
                                         toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
                                         label-picker-clicked(id, email, lbl, hint, ver) => { root.open-label-picker(id); }
-                                        dismiss-error-clicked(k) => { root.dismiss-error(k); }
-                                        copy-error-clicked(msg) => { root.copy-error(msg); }
-                                        verify-url-clicked(u) => { root.open-verify-url(u); }
-                                        relogin-clicked(email) => { root.relogin-account(email); }
                                         drag-started(id, idx, w, h, ax, ay) => {
                                             root.drag-origin-x = ax - grid-stage.absolute-position.x;
                                             root.drag-origin-y = ay - grid-stage.absolute-position.y;
@@ -902,17 +867,10 @@ export component AppWindow inherits Window {
                                         dragging-id: root.dragging-account-id;
                                         drag-over-id: root.drag-over-account-id;
                                         any-switching: root.any-switching;
-                                        any-refreshing: root.any-refreshing;
                                         switch-clicked(id) => { root.switch-account-clicked(id); }
-                                        refresh-clicked(id) => { root.refresh-account-clicked(id); }
-                                        delete-clicked(id, email) => { root.request-delete-account(id, email); }
                                         country-clicked(email) => { root.open-country-url(email); }
                                         toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
                                         label-picker-clicked(id, email, lbl, hint, ver) => { root.open-label-picker(id); }
-                                        dismiss-error-clicked(k) => { root.dismiss-error(k); }
-                                        copy-error-clicked(msg) => { root.copy-error(msg); }
-                                        verify-url-clicked(u) => { root.open-verify-url(u); }
-                                        relogin-clicked(email) => { root.relogin-account(email); }
                                         drag-started(id, idx, w, h, ax, ay) => {
                                             root.drag-origin-x = ax - grid-stage.absolute-position.x;
                                             root.drag-origin-y = ay - grid-stage.absolute-position.y;
@@ -935,7 +893,6 @@ export component AppWindow inherits Window {
                                 is-ghost: true;
                                 account: root.dragging-account;
                                 any-switching: root.any-switching;
-                                any-refreshing: root.any-refreshing;
                                 width: root.drag-card-width;
                                 height: root.drag-card-height;
                                 x: root.drag-origin-x + root.drag-pointer-dx;
@@ -959,18 +916,18 @@ export component AppWindow inherits Window {
             label-selected(id, lbl) => { root.change-account-label(id, lbl); }
         }
 
-        // ===== 添加账号弹窗 =====
-        add-modal := AddAccountModal {
-            visible: show-add-modal;
-            relogin-hint: root.relogin-hint;
-            active-tab <=> root.add-tab;
+        // ===== 账号管理弹窗 =====
+        mgr-modal := AccountManagerModal {
+            visible: show-account-manager-modal;
+            accounts: root.managed-accounts;
+            any-switching: root.any-switching;
             native-login-pending: root.native-login-pending;
-            token-input <=> root.token-input;
             adding-account: root.adding-account;
-            close-clicked => { root.close-add-modal(); }
+            pending-delete-id <=> root.manager-pending-delete-id;
+            close-clicked => { root.close-account-manager-modal(); }
+            delete-confirmed(id, email) => { root.delete-managed-account(id, email); }
             start-native-login-clicked => { root.start-native-login(); }
             cancel-native-login-clicked => { root.cancel-native-login(); }
-            import-token-clicked(raw) => { root.import-token(raw); }
             import-local-clicked => { root.import-local(); }
         }
 
@@ -980,9 +937,7 @@ export component AppWindow inherits Window {
             theme-mode: root.setting-theme-mode;
             auto-switch-mode: root.setting-auto-switch-mode;
             capsule-enabled: root.setting-capsule-enabled;
-            auto-resume-after-switch: root.setting-auto-resume;
             hook-account-enabled: root.setting-hook-account-enabled;
-            auto-update-on-idle: root.setting-auto-update-on-idle;
             telegram-enabled: root.setting-telegram-enabled;
             telegram-bot-token <=> root.setting-telegram-bot-token;
             telegram-chat-id <=> root.setting-telegram-chat-id;
@@ -990,7 +945,6 @@ export component AppWindow inherits Window {
             hide-tray: root.setting-hide-tray;
             launch-with-antigravity: root.setting-launch-with-antigravity;
             saving: root.saving-settings;
-            relaunching: root.relaunching-capsule;
             file-dialog-open: root.file-dialog-open;
             account-count: root.account-count;
             last-export-summary: root.last-export-summary;
@@ -999,10 +953,7 @@ export component AppWindow inherits Window {
             change-theme(m) => { root.change-theme(m); }
             change-auto-switch-mode(m) => { root.change-auto-switch-mode(m); }
             toggle-capsule(en) => { root.toggle-capsule(en); }
-            relaunch-with-capsule-clicked => { root.relaunch-with-capsule(); }
-            toggle-auto-resume(en) => { root.toggle-auto-resume(en); }
             toggle-hook-account(en) => { root.toggle-hook-account(en); }
-            toggle-auto-update-on-idle(en) => { root.toggle-auto-update-on-idle(en); }
             save-telegram-clicked(en, tok, cid) => { root.save-telegram-config(en, tok, cid); }
             test-telegram-clicked(tok, cid) => { root.test-telegram-config(tok, cid); }
             toggle-hide-tray(h) => { root.toggle-hide-tray(h); }
@@ -1014,12 +965,15 @@ export component AppWindow inherits Window {
             open-author-url-clicked => { root.open-author-url(); }
         }
 
-        // ===== 删除确认弹窗 =====
-        del-modal := DeleteConfirmModal {
-            visible: delete-confirm-id != "";
-            email: root.delete-confirm-email;
-            cancel-clicked => { root.cancel-delete(); }
-            confirm-clicked => { root.confirm-delete(); }
+        // ===== 备份恢复冲突确认弹窗 =====
+        backup-conflict-modal := BackupConflictModal {
+            visible: backup-conflict-dup-count > 0;
+            total-count: root.backup-conflict-total;
+            duplicate-count: root.backup-conflict-dup-count;
+            duplicate-summary: root.backup-conflict-summary;
+            keep-local-clicked => { root.resolve-backup-conflict(false); }
+            overwrite-clicked => { root.resolve-backup-conflict(true); }
+            cancel-clicked => { root.cancel-backup-conflict(); }
         }
 
         // ===== 右下角自适应折行 Toast 通知条（显式绑定内容宽高，彻底修复全屏遮挡缺陷）=====

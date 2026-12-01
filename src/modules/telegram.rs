@@ -4,7 +4,7 @@
 //! - 关闭开关（或未配置 Token / Chat ID）时不启动任何后台协程、不分配轮询缓冲，零常驻运行内存；
 //! - 首次启动长轮询先以 `offset=-1&timeout=0` 排空离线积压的历史指令，严禁一开开关误执行旧命令；
 //! - 严格校验 `Chat ID` 白名单；所有通知与回执采用纯文本按 3800 字符安全分片，规避 MarkdownV2 转义报错丢消息；
-//! - 支持 `/account`、`/account <序号|关键词>`、`/refresh <序号>`、`/status`、`/restart`、`/logs`、`/update`。
+//! - 支持 `/acc`（兼容 `/account`）、`/acc <序号|关键词>`、`/status`（兼容 `/statue`）、`/restart`、`/logs`。
 
 use crate::modules::{agy_command, antigravity_capsule, config, logger, process, quota};
 use serde::Deserialize;
@@ -362,22 +362,18 @@ async fn handle_authorized_command(token: &str, chat_id: i64, raw_text: &str) {
             let help = format!(
                 "AgyKit v{} 远程控制面指令：\n\
                  /acc - 查看所有账号状态、5h/Week 额度与倒计时（0 Token，兼容 /account）\n\
-                 /acc <序号|关键词> - 切换账号并等待 10~30s 启动健康检查\n\
-                 /refresh <序号> - 额度刷新指定冷账号（3 分钟冷却 + 满额跳过）\n\
+                 /acc <序号|关键词> - 纯本地快照切换账号并等待 10~20s 启动健康检查\n\
                  /status - 查看 AgyKit/本地面板/Antigravity/当前账号四维状态（兼容 /statue）\n\
                  /restart - 优雅重启 Antigravity 客户端\n\
-                 /logs - 查看最近 40 行脱敏运行日志\n\
-                 /update - 检测官方更新提示（/update now 立即触发更新重启）",
+                 /logs - 查看最近 40 行脱敏运行日志",
                 env!("CARGO_PKG_VERSION")
             );
             let _ = send_plain_message(token, chat_id, &help).await;
         }
         "acc" | "account" => handle_account_cmd(token, chat_id, &arg).await,
-        "refresh" => handle_refresh_cmd(token, chat_id, &arg).await,
         "status" | "statue" => handle_status_cmd(token, chat_id).await,
         "restart" => handle_restart_cmd(token, chat_id).await,
         "logs" => handle_logs_cmd(token, chat_id).await,
-        "update" => handle_update_cmd(token, chat_id, &arg).await,
         _ => {}
     }
 }
@@ -440,11 +436,7 @@ fn format_telegram_accounts_list() -> String {
             None => ("--".to_string(), "--".to_string()),
         };
 
-        let status_label = if !acc.enabled && !is_cur {
-            format!("{}·未启用", health.label())
-        } else {
-            health.label().to_string()
-        };
+        let status_label = health.label();
 
         lines.push(format!(
             "\n[{}] {} {}{} ({} | {})\n  Gemini: {}\n  Claude: {}",
@@ -458,7 +450,7 @@ fn format_telegram_accounts_list() -> String {
             c_text
         ));
     }
-    lines.push("\n指令：/acc <序号> 切号 | /refresh <序号> 单点刷新冷号".to_string());
+    lines.push("\n指令：/acc <序号|关键词> 切号 | /status 查看状态".to_string());
     lines.join("\n")
 }
 
@@ -483,15 +475,9 @@ async fn handle_account_cmd(token: &str, chat_id: i64, arg: &str) {
                 if current_id.as_deref() == Some(acc.id.as_str()) {
                     return Err(format!("当前已在使用 {}，无需切换。", acc.email));
                 }
-                if acc.pending_oauth {
-                    return Err(format!("账号 {} 尚未完成登录，无法切换。", acc.email));
-                }
-                if acc.disabled {
-                    return Err(format!("账号 {} 当前为异常/禁用状态，请先在桌面端重新登录。", acc.email));
-                }
                 if !acc.enabled {
                     return Err(format!(
-                        "账号 {} 当前未启用，请先在桌面端主面板开启启用圆点后再切换。",
+                        "账号 {} 当前已停用，请先在桌面端主面板开启启用圆点后再切换。",
                         acc.email
                     ));
                 }
@@ -544,7 +530,6 @@ async fn handle_account_cmd(token: &str, chat_id: i64, arg: &str) {
     // 统一走 perform_switch_account_internal，内部会自动完成健康检查并统一向 TG 推送成败结果
     if let Err(err) = crate::service::perform_switch_account_internal(
         target_id,
-        None,
         crate::service::SwitchTriggerSource::Telegram,
     )
     .await
@@ -553,83 +538,6 @@ async fn handle_account_cmd(token: &str, chat_id: i64, arg: &str) {
     } else {
         crate::events::emit(crate::events::AppEvent::AccountsChanged);
     }
-}
-
-async fn handle_refresh_cmd(token: &str, chat_id: i64, arg: &str) {
-    if arg.is_empty() {
-        let _ = send_plain_message(
-            token,
-            chat_id,
-            "用法：/refresh <序号|关键词>\n（仅支持单点刷新单个冷账号，受 3 分钟单号冷却与满额跳过保护）",
-        )
-        .await;
-        return;
-    }
-
-    let arg_owned = arg.to_string();
-    let target_res = tokio::task::spawn_blocking(move || {
-        let accounts = crate::modules::list_accounts()?;
-        match agy_command::lookup_account_by_arg(&accounts, &arg_owned) {
-            agy_command::AccountLookupResult::Matched(acc) => {
-                Ok((acc.id.clone(), acc.email.clone()))
-            }
-            agy_command::AccountLookupResult::OutOfRange { index, total } => {
-                Err(format!("序号 {} 超出范围（1..={}）。", index, total))
-            }
-            agy_command::AccountLookupResult::NoAccounts => Err("暂无已保存账号。".to_string()),
-            agy_command::AccountLookupResult::NotFound(kw) => {
-                Err(format!("未找到匹配 {} 的账号。", kw))
-            }
-            agy_command::AccountLookupResult::Ambiguous(kw, _) => {
-                Err(format!("关键词 {} 匹配到多个账号，请改用序号。", kw))
-            }
-        }
-    })
-    .await
-    .map_err(|e| format!("查找账号失败: {}", e))
-    .and_then(|r| r);
-
-    let (target_id, target_email) = match target_res {
-        Ok(pair) => pair,
-        Err(err) => {
-            let _ = send_plain_message(token, chat_id, &err).await;
-            return;
-        }
-    };
-
-    let reply = match crate::service::refresh_single_cold_account(target_id).await {
-        Ok(crate::service::SingleRefreshOutcome::Updated(acc)) => {
-            let now_ts = chrono::Utc::now().timestamp();
-            let detail = match acc.quota.as_ref() {
-                Some(q) => {
-                    let dq = quota::extract_display_quotas(q);
-                    let fmt = |h5: Option<&crate::models::quota::ModelQuota>,
-                               wk: Option<&crate::models::quota::ModelQuota>| {
-                        let mut v = Vec::new();
-                        if let Some(s) = h5 {
-                            v.push(quota::project_bucket(quota::BucketKind::FiveHour, s, now_ts).inline_summary);
-                        }
-                        if let Some(s) = wk {
-                            v.push(quota::project_bucket(quota::BucketKind::Weekly, s, now_ts).inline_summary);
-                        }
-                        if v.is_empty() { "--".to_string() } else { v.join(" | ") }
-                    };
-                    format!(
-                        "\nGemini: {}\nClaude: {}",
-                        fmt(dq.gemini_5h.as_ref(), dq.gemini_weekly.as_ref()),
-                        fmt(dq.claude_5h.as_ref(), dq.claude_weekly.as_ref())
-                    )
-                }
-                None => String::new(),
-            };
-            format!("✅ 已刷新 {} 额度：{}", target_email, detail)
-        }
-        Ok(crate::service::SingleRefreshOutcome::Skipped(reason)) => {
-            format!("ℹ️ 已跳过 {}：{}", target_email, reason)
-        }
-        Err(err) => format!("❌ 刷新 {} 失败：{}", target_email, err),
-    };
-    let _ = send_plain_message(token, chat_id, &reply).await;
 }
 
 async fn handle_status_cmd(token: &str, chat_id: i64) {
@@ -642,9 +550,8 @@ async fn handle_status_cmd(token: &str, chat_id: i64) {
 
 async fn handle_restart_cmd(token: &str, chat_id: i64) {
     let _ = send_plain_message(token, chat_id, "⏳ 正在优雅重启 Antigravity 客户端…").await;
-    let reply = match crate::service::relaunch_antigravity_with_capsule().await {
+    let reply = match crate::service::restart_antigravity_client().await {
         Ok(pid) => {
-            // 简单健康检查确认新进程稳定存活
             tokio::time::sleep(Duration::from_secs(4)).await;
             let alive = tokio::task::spawn_blocking(process::is_antigravity_running)
                 .await
@@ -670,27 +577,6 @@ async fn handle_logs_cmd(token: &str, chat_id: i64) {
     let _ = send_plain_message(token, chat_id, &text).await;
 }
 
-async fn handle_update_cmd(token: &str, chat_id: i64, arg: &str) {
-    if arg.eq_ignore_ascii_case("now") || arg.eq_ignore_ascii_case("apply") {
-        let _ = send_plain_message(token, chat_id, "⏳ 正在点击官方 Restart to Update 按钮…").await;
-        let reply = match antigravity_capsule::trigger_official_update_restart().await {
-            Ok(msg) => format!("✅ {}", msg),
-            Err(err) => format!("❌ 触发更新失败：{}", err),
-        };
-        let _ = send_plain_message(token, chat_id, &reply).await;
-        return;
-    }
-
-    let reply = if antigravity_capsule::is_official_update_ready() {
-        "🆕 检测到 Antigravity 右上角出现官方更新提示「Restart to Update →」！\n客户端空闲时将按设置自动更新，也可直接回复 /update now 立即触发更新重启。".to_string()
-    } else if !antigravity_capsule::get_runtime_status().cdp_connected {
-        "⚠️ 当前未连接到 Antigravity 客户端页面，无法检测右上角更新提示（可发送 /restart 重连）。".to_string()
-    } else {
-        "✅ 当前未检测到 Antigravity 官方更新提示。".to_string()
-    };
-    let _ = send_plain_message(token, chat_id, &reply).await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,8 +592,8 @@ mod tests {
             Some(("account".to_string(), "2".to_string()))
         );
         assert_eq!(
-            parse_bot_command("  /refresh 3  "),
-            Some(("refresh".to_string(), "3".to_string()))
+            parse_bot_command("  /status  "),
+            Some(("status".to_string(), String::new()))
         );
         assert_eq!(parse_bot_command("普通聊天消息"), None);
     }

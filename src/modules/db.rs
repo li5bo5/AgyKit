@@ -11,12 +11,25 @@ const ONBOARDING_KEY: &str = "antigravityOnboarding";
 const APP_STORAGE_LAST_LOGIN_USER_KEY: &str = "agy.onboarding.lastLoginUsername";
 const APP_STORAGE_LAST_LOGIN_GCP_TOS_KEY: &str = "agy.onboarding.lastLoginIsGcpTos";
 
-/// `%APPDATA%\Antigravity\app_storage.json` 引导校验键快照（用于切号失败回滚）
+/// `%APPDATA%\Antigravity\app_storage.json` 引导校验键快照（用于切号失败回滚与黑盒状态持久化）
 #[derive(Debug, Clone, Default)]
 pub struct AppStorageOnboardingSnapshot {
-    existed: bool,
-    last_login_username: Option<serde_json::Value>,
-    last_login_is_gcp_tos: Option<serde_json::Value>,
+    pub existed: bool,
+    pub last_login_username: Option<serde_json::Value>,
+    pub last_login_is_gcp_tos: Option<serde_json::Value>,
+}
+
+/// 从 `app_storage.json` 读取最近登录邮箱（本地零网络兜底）
+pub fn read_app_storage_last_login_email(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let map = parse_app_storage_object(path).ok()?;
+    map.get(APP_STORAGE_LAST_LOGIN_USER_KEY)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.contains('@'))
+        .map(str::to_owned)
 }
 
 fn parse_app_storage_object(path: &Path) -> Result<serde_json::Map<String, serde_json::Value>, String> {
@@ -51,19 +64,46 @@ pub fn sync_app_storage_onboarding_to_path(path: &Path, account: &Account) -> Re
         return Ok(());
     }
     let mut map = parse_app_storage_object(path)?;
-    map.insert(
-        APP_STORAGE_LAST_LOGIN_USER_KEY.to_string(),
-        serde_json::Value::String(account.email.clone()),
-    );
-    let gcp_tos_str = if resolve_account_is_gcp_tos(account).unwrap_or(false) {
-        "true"
+    if let Some(ref snap) = account.auth_snapshot {
+        if let Some(ref user_val) = snap.app_storage_last_login_user {
+            map.insert(APP_STORAGE_LAST_LOGIN_USER_KEY.to_string(), user_val.clone());
+        } else {
+            map.insert(
+                APP_STORAGE_LAST_LOGIN_USER_KEY.to_string(),
+                serde_json::Value::String(account.email.clone()),
+            );
+        }
+        if let Some(ref gcp_val) = snap.app_storage_last_login_gcp_tos {
+            map.insert(
+                APP_STORAGE_LAST_LOGIN_GCP_TOS_KEY.to_string(),
+                gcp_val.clone(),
+            );
+        } else {
+            let gcp_tos_str = if resolve_account_is_gcp_tos(account).unwrap_or(false) {
+                "true"
+            } else {
+                "false"
+            };
+            map.insert(
+                APP_STORAGE_LAST_LOGIN_GCP_TOS_KEY.to_string(),
+                serde_json::Value::String(gcp_tos_str.to_string()),
+            );
+        }
     } else {
-        "false"
-    };
-    map.insert(
-        APP_STORAGE_LAST_LOGIN_GCP_TOS_KEY.to_string(),
-        serde_json::Value::String(gcp_tos_str.to_string()),
-    );
+        map.insert(
+            APP_STORAGE_LAST_LOGIN_USER_KEY.to_string(),
+            serde_json::Value::String(account.email.clone()),
+        );
+        let gcp_tos_str = if resolve_account_is_gcp_tos(account).unwrap_or(false) {
+            "true"
+        } else {
+            "false"
+        };
+        map.insert(
+            APP_STORAGE_LAST_LOGIN_GCP_TOS_KEY.to_string(),
+            serde_json::Value::String(gcp_tos_str.to_string()),
+        );
+    }
     let serialized = serde_json::to_string(&serde_json::Value::Object(map))
         .map_err(|e| format!("序列化 app_storage.json 失败: {}", e))?;
     crate::modules::atomic_write::write_string_atomic(path, &serialized)
@@ -99,12 +139,67 @@ pub fn restore_app_storage_onboarding_snapshot(
     crate::modules::atomic_write::write_string_atomic(path, &serialized)
 }
 
-/// `state.vscdb` 认证相关键值快照（用于原生登录捕获取消与切号异常回滚）
+/// `state.vscdb` 认证相关键值快照（用于原生登录捕获取消、切号异常回滚与黑盒状态持久化）
 #[derive(Debug, Clone, Default)]
 pub struct StateDbAuthSnapshot {
-    oauth_token: Option<Vec<u8>>,
-    user_status: Option<Vec<u8>>,
-    enterprise_preferences: Option<Vec<u8>>,
+    pub oauth_token: Option<Vec<u8>>,
+    pub user_status: Option<Vec<u8>>,
+    pub enterprise_preferences: Option<Vec<u8>>,
+}
+
+impl StateDbAuthSnapshot {
+    pub fn has_any(&self) -> bool {
+        self.oauth_token.is_some()
+            || self.user_status.is_some()
+            || self.enterprise_preferences.is_some()
+    }
+
+    pub fn from_client_auth_snapshot(snap: &crate::models::ClientAuthSnapshot) -> Option<Self> {
+        let decode_opt = |b64: &Option<String>| -> Option<Vec<u8>> {
+            b64.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| general_purpose::STANDARD.decode(s).ok())
+        };
+        let state = Self {
+            oauth_token: decode_opt(&snap.state_db_oauth_token_b64),
+            user_status: decode_opt(&snap.state_db_user_status_b64),
+            enterprise_preferences: decode_opt(&snap.state_db_enterprise_pref_b64),
+        };
+        state.has_any().then_some(state)
+    }
+}
+
+/// 捕获当前本机官方客户端三端完整黑盒登录态快照（系统凭据 + state.vscdb + app_storage.json）
+pub fn capture_full_client_auth_snapshot() -> Result<crate::models::ClientAuthSnapshot, String> {
+    let desktop = crate::modules::antigravity_credential::capture_desktop_credential_snapshot()?;
+    let db_snap = crate::modules::antigravity_paths::legacy_state_db_path()
+        .ok()
+        .and_then(|p| capture_state_db_auth_snapshot(&p).ok())
+        .unwrap_or_default();
+    let app_snap = crate::modules::antigravity_paths::app_storage_json_path()
+        .ok()
+        .and_then(|p| capture_app_storage_onboarding_snapshot(&p).ok())
+        .unwrap_or_default();
+
+    let encode_opt = |bytes: &Option<Vec<u8>>| -> Option<String> {
+        bytes
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .map(|b| general_purpose::STANDARD.encode(b))
+    };
+
+    Ok(crate::models::ClientAuthSnapshot {
+        system_credential_raw: desktop.system_secret,
+        fallback_token_raw: desktop.fallback_content,
+        cli_token_raw: desktop.cli_content,
+        state_db_oauth_token_b64: encode_opt(&db_snap.oauth_token),
+        state_db_user_status_b64: encode_opt(&db_snap.user_status),
+        state_db_enterprise_pref_b64: encode_opt(&db_snap.enterprise_preferences),
+        app_storage_last_login_user: app_snap.last_login_username,
+        app_storage_last_login_gcp_tos: app_snap.last_login_is_gcp_tos,
+        captured_at: chrono::Utc::now().timestamp(),
+    })
 }
 
 /// 推导账号的 is_gcp_tos 属性（优先使用 token 中的显式字段，若缺失则通过配额层级返回的 is_gcp_tos 判定）
@@ -262,8 +357,24 @@ pub fn read_state_db_user_email(db_path: &Path) -> Option<String> {
     protobuf::extract_email_from_unified_user_status(&topic)
 }
 
-/// 按账号数据注入 Token 到指定数据库路径。
+/// 按账号数据注入 Token 到指定数据库路径：若账号携带 `ClientAuthSnapshot` 原始 state.vscdb 字节，优先原样事务恢复。
 pub fn inject_account_token_to_path(db_path: &Path, account: &Account) -> Result<String, String> {
+    if let Some(ref snap) = account.auth_snapshot {
+        if let Some(db_snap) = StateDbAuthSnapshot::from_client_auth_snapshot(snap) {
+            restore_state_db_auth_snapshot(db_path, &db_snap)?;
+            let conn = open_state_db(db_path)?;
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)",
+                [ONBOARDING_KEY, "true"],
+            );
+            crate::modules::logger::log_info(&format!(
+                "[DB] 已原样事务还原 state.vscdb 黑盒认证快照: {}",
+                account.email
+            ));
+            return Ok("已原样恢复 state.vscdb 登录态快照".to_string());
+        }
+    }
+
     let resolved_is_gcp_tos = resolve_account_is_gcp_tos(account);
     let resolved_project_id = resolve_account_project_id(account);
     inject_token_to_path_with_metadata(

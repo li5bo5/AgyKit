@@ -15,7 +15,7 @@ pub fn shared_client() -> &'static Client {
     })
 }
 
-/// 获取复用的本地回环 HTTP 客户端（强制禁用代理，2 秒超时，供 CDP 轮询复用）
+/// 获取复用的本地回环 HTTP 客户端（强制禁用代理，2 秒超时，供 2B 本机 LanguageServer 只读查询复用）
 pub fn loopback_client() -> &'static Client {
     LOOPBACK_CLIENT.get_or_init(|| {
         Client::builder()

@@ -1,0 +1,450 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { ManagedAccountItem } from "../types.slint";
+
+/// 账号管理弹窗（上方自适应高度账号列表 + 行内二次确认删除，下方并排「客户端登录 / 本机导入」）
+export component AccountManagerModal inherits Rectangle {
+    in property <[ManagedAccountItem]> accounts: [];
+    in property <bool> any-switching: false;
+    in property <bool> native-login-pending: false;
+    in property <bool> adding-account: false;
+    in-out property <string> pending-delete-id: "";
+
+    callback close-clicked();
+    callback delete-confirmed(string, string);
+    callback start-native-login-clicked();
+    callback cancel-native-login-clicked();
+    callback import-local-clicked();
+
+    public function activate-focus() {
+        modal-focus.focus();
+    }
+
+    property <bool> delete-locked: any-switching || native-login-pending;
+
+    width: 100%;
+    height: 100%;
+    background: Theme.overlay-backdrop;
+
+    modal-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(ev) => {
+            if ev.text == Key.Escape {
+                if root.pending-delete-id != "" {
+                    root.pending-delete-id = "";
+                } else {
+                    root.close-clicked();
+                }
+                return accept;
+            }
+            return reject;
+        }
+
+        // 遮罩层拦截点击与滚轮穿透
+        TouchArea {
+            width: 100%;
+            height: 100%;
+            scroll-event(_) => { accept }
+        }
+
+        Rectangle {
+            width: 488px;
+            height: Math.min(modal-body.preferred-height, root.height - 48px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            background: Theme.card;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000055;
+            drop-shadow-offset-y: 8px;
+
+            modal-body := VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+
+                // ===== 顶部标题栏 =====
+                HorizontalLayout {
+                    height: 24px;
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "账号管理";
+                            font-size: 14px;
+                            font-weight: 700;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+                        if accounts.length > 0 : Text {
+                            text: "(" + accounts.length + ")";
+                            font-size: 12px;
+                            font-weight: 500;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 24px;
+                        height: 24px;
+                        border-radius: 5px;
+                        background: close-ta.has-hover ? Theme.hover : transparent;
+                        Text {
+                            text: "×";
+                            font-size: 16px;
+                            color: close-ta.has-hover ? Theme.text : Theme.text-muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        close-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.pending-delete-id = "";
+                                root.close-clicked();
+                            }
+                        }
+                    }
+                }
+
+                // ===== 中部自适应高度账号列表区（超过上限 264px 自动内部滚动）=====
+                if accounts.length == 0 : Rectangle {
+                    height: 44px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    background: Theme.subtle;
+
+                    Text {
+                        text: "暂无已保存账号，可通过下方按钮登录或从本机导入";
+                        font-size: 12px;
+                        color: Theme.text-muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if accounts.length > 0 : Rectangle {
+                    height: Math.min(list-col.preferred-height + 2px, 264px);
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    background: Theme.subtle;
+                    clip: true;
+
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        content-width: Math.max(1px, self.width - 12px);
+                        content-height: list-col.preferred-height;
+
+                        list-col := VerticalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: Math.max(1px, parent.width - 12px);
+                            padding: 6px;
+                            spacing: 4px;
+
+                            for item in root.accounts : Rectangle {
+                                height: 36px;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: root.pending-delete-id == item.id
+                                    ? Theme.danger-border
+                                    : item.is-current ? Theme.selected-border : Theme.border;
+                                background: root.pending-delete-id == item.id
+                                    ? Theme.danger-bg
+                                    : item.is-current ? Theme.selected-bg : Theme.card;
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 8px;
+                                    spacing: 8px;
+
+                                    // 左侧：邮箱 + 身份标签 + 当前标记
+                                    HorizontalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 6px;
+                                        alignment: start;
+
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            text: item.email;
+                                            font-size: 12px;
+                                            font-weight: item.is-current ? 600 : 500;
+                                            color: Theme.text;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                height: 18px;
+                                                border-radius: 4px;
+                                                border-width: 1px;
+                                                border-color: item.label-verified ? Theme.ok-border : Theme.danger-border;
+                                                background: item.label-verified ? Theme.ok-bg : Theme.danger-bg-strong;
+                                                HorizontalLayout {
+                                                    padding-left: 5px;
+                                                    padding-right: 5px;
+                                                    Text {
+                                                        text: item.display-label;
+                                                        font-size: 10px;
+                                                        font-weight: 600;
+                                                        color: item.label-verified ? Theme.ok-5h : Theme.danger-5h;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if item.is-current : VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                height: 18px;
+                                                border-radius: 4px;
+                                                border-width: 1px;
+                                                border-color: Theme.selected-border;
+                                                background: Theme.selected-cap-bg;
+                                                HorizontalLayout {
+                                                    padding-left: 5px;
+                                                    padding-right: 5px;
+                                                    Text {
+                                                        text: "当前";
+                                                        font-size: 10px;
+                                                        font-weight: 600;
+                                                        color: Theme.accent;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // 右侧：常态「删除」按钮 / 行内二次确认「取消 + 确认删除」
+                                    if root.pending-delete-id != item.id : VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            height: 24px;
+                                            border-radius: 5px;
+                                            border-width: 1px;
+                                            border-color: (!root.delete-locked && del-ta.has-hover)
+                                                ? Theme.danger-border
+                                                : Theme.border;
+                                            background: (!root.delete-locked && del-ta.has-hover)
+                                                ? Theme.danger-bg-strong
+                                                : Theme.subtle;
+                                            opacity: root.delete-locked ? 0.5 : 1.0;
+
+                                            HorizontalLayout {
+                                                padding-left: 9px;
+                                                padding-right: 9px;
+                                                Text {
+                                                    text: "删除";
+                                                    font-size: 11px;
+                                                    font-weight: 500;
+                                                    color: (!root.delete-locked && del-ta.has-hover)
+                                                        ? Theme.danger-5h
+                                                        : Theme.text-sec;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            del-ta := TouchArea {
+                                                enabled: !root.delete-locked;
+                                                mouse-cursor: root.delete-locked ? not-allowed : pointer;
+                                                clicked => { root.pending-delete-id = item.id; }
+                                            }
+                                        }
+                                    }
+
+                                    if root.pending-delete-id == item.id : HorizontalLayout {
+                                        spacing: 5px;
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                height: 24px;
+                                                border-radius: 5px;
+                                                border-width: 1px;
+                                                border-color: Theme.border;
+                                                background: cancel-del-ta.has-hover ? Theme.hover : Theme.card;
+
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    Text {
+                                                        text: "取消";
+                                                        font-size: 11px;
+                                                        font-weight: 500;
+                                                        color: Theme.text;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                cancel-del-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.pending-delete-id = ""; }
+                                                }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                height: 24px;
+                                                border-radius: 5px;
+                                                background: confirm-del-ta.has-hover
+                                                    ? Theme.red-btn-hover
+                                                    : Theme.red-btn;
+
+                                                HorizontalLayout {
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    Text {
+                                                        text: "确认删除";
+                                                        font-size: 11px;
+                                                        font-weight: 600;
+                                                        color: #FFFFFF;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                confirm-del-ta := TouchArea {
+                                                    enabled: !root.delete-locked;
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        root.pending-delete-id = "";
+                                                        root.delete-confirmed(item.id, item.email);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ===== 底部操作栏：并排「客户端登录」与「本机导入」=====
+                if !native-login-pending : HorizontalLayout {
+                    spacing: 8px;
+                    height: 36px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        border-radius: 8px;
+                        background: (!adding-account && !any-switching && login-ta.has-hover)
+                            ? Theme.primary-hover
+                            : Theme.primary-bg;
+                        opacity: (adding-account || any-switching) ? 0.55 : 1.0;
+
+                        Text {
+                            text: "客户端登录";
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.primary-text;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        login-ta := TouchArea {
+                            enabled: !adding-account && !any-switching;
+                            mouse-cursor: (adding-account || any-switching) ? not-allowed : pointer;
+                            clicked => {
+                                root.pending-delete-id = "";
+                                root.start-native-login-clicked();
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: (!adding-account && import-ta.has-hover)
+                            ? Theme.border-strong
+                            : Theme.border;
+                        background: (!adding-account && import-ta.has-hover)
+                            ? Theme.hover
+                            : Theme.subtle;
+                        opacity: adding-account ? 0.55 : 1.0;
+
+                        Text {
+                            text: adding-account ? "正在读取本机快照..." : "本机导入";
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.text;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        import-ta := TouchArea {
+                            enabled: !adding-account;
+                            mouse-cursor: adding-account ? not-allowed : pointer;
+                            clicked => {
+                                root.pending-delete-id = "";
+                                root.import-local-clicked();
+                            }
+                        }
+                    }
+                }
+
+                // 官方客户端登录捕获等待态
+                if native-login-pending : VerticalLayout {
+                    spacing: 8px;
+
+                    Rectangle {
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.selected-border;
+                        background: Theme.selected-bg;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            Text {
+                                text: "正在等待官方 Antigravity 客户端完成登录并捕获本地快照…";
+                                font-size: 11px;
+                                font-weight: 500;
+                                color: Theme.accent;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 34px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Theme.danger-border;
+                        background: cancel-nl-ta.has-hover ? Theme.danger-bg-strong : Theme.danger-bg;
+
+                        Text {
+                            text: "取消并恢复原活跃账号";
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.danger-5h;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        cancel-nl-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.cancel-native-login-clicked(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

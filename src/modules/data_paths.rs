@@ -12,27 +12,8 @@ static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
 static COMPATIBILITY_TASKS: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
-fn custom_data_dir() -> Option<PathBuf> {
-    for key in [
-        "COCKPIT_TOOLS_TEST_DATA_DIR",
-        "COCKPIT_TEST_DATA_DIR",
-        "COCKPIT_TOOLS_DATA_DIR",
-    ] {
-        if let Ok(value) = std::env::var(key) {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed));
-            }
-        }
-    }
-    None
-}
-
 /// 解析本机数据目录路径（保留旧 `.antigravity_cockpit` 数据目录兼容）
 pub fn resolve_data_dir() -> Result<PathBuf, String> {
-    if let Some(path) = custom_data_dir() {
-        return Ok(path);
-    }
     let home = dirs::home_dir().ok_or("无法获取用户主目录")?;
     resolve_cached_root(&DATA_ROOT, &home)
 }
