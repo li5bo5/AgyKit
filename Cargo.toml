@@ -1,7 +1,7 @@
 [package]
 name = "agy-kit"
 version = "1.0.0"
-description = "AgyKit - 纯 Rust + Slint 无 WebView 的 Antigravity 账号管理与底栏状态助手"
+description = "AgyKit - 纯 Rust + Slint 原生 Antigravity 账号管理与底栏状态助手"
 authors = ["AgyKit"]
 license = "AGPL-3.0-only"
 edition = "2021"
@@ -16,7 +16,7 @@ slint-build = "1"
 winresource = "0.1"
 
 [dependencies]
-# Slint 纯软件渲染（零 WebView、零 GPU 驱动常驻开销）
+# Slint 纯软件渲染（极低内存与 GPU 驱动常驻开销）
 slint = { version = "1", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-software", "raw-window-handle-06"] }
 raw-window-handle = "0.6"
 

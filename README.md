@@ -4,7 +4,7 @@
 [![Built with Rust](https://img.shields.io/badge/Rust-Slint_Native-orange?logo=rust)](https://www.rust-lang.org/)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 
-**AgyKit** 是一款基于 **纯 Rust + Slint** 构建的零 WebView 原生桌面端 **Antigravity 账号管理、安全自动切号与远程运维助手**。单文件便携运行，极低内存占用，专为解决多账号使用中的**风控与数据安全痛点**以及**离开电脑后的远程管控需求**而设计。
+**AgyKit** 是一款基于 **纯 Rust + Slint** 构建的原生桌面端 **Antigravity 账号管理、安全自动切号与远程运维助手**。单文件便携运行，极低内存占用，专为解决多账号使用中的**风控与数据安全痛点**以及**离开电脑后的远程管控需求**而设计。
 
 ---
 
@@ -13,7 +13,7 @@
 - **切号逻辑极致安全**：零后台云端扫号、三端凭据快照原子回滚、全局防重入锁、切后启动健康核验、AES-256-GCM 本地静态加密，严防风控与客户端状态损坏。
 - **远程操作开箱即用**：内置零驻留 Telegram 独立控制面，**无需公网 IP、无需内网穿透、无需自建中转服务**，手机随时查额度、切号、重启、看脱敏日志、触发官方更新。
 - **无人值守自动闭环**：串联「额度归零自动切号 → 自动回到原对话续跑 → 客户端空闲自动更新 → 手机实时收到回执」，长任务离席也能稳健推进。
-- **轻量纯净零侵入**：纯 Rust 软件渲染无 WebView/GPU 常驻开销；CDP 仅限 `127.0.0.1` 回环且不篡改 `app.asar`；关闭或退出即无痕清理。
+- **轻量纯净**：纯 Rust 原生软件渲染，极低内存与 GPU 常驻开销；CDP 仅限 `127.0.0.1` 回环且不篡改 `app.asar`；关闭或退出即无痕清理。
 
 ---
 
@@ -113,7 +113,7 @@ AgyKit 内置**零驻留 Telegram 独立控制面**，无需配置云服务器�
 
 ## 下载与安装
 
-- **推荐方式**：前往 [GitHub Releases](https://github.com/li5bo5/AgyKit/releases) 下载最新单文件便携版 `AgyKit-v<版本>.exe`，解压或双击即可直接运行，无需安装任何 WebView 或运行库。
+- **推荐方式**：前往 [GitHub Releases](https://github.com/li5bo5/AgyKit/releases) 下载最新单文件便携版 `AgyKit-v<版本>.exe`，双击即可直接运行，无需安装额外运行库。
 
 ---
 
