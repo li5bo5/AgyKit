@@ -88,11 +88,13 @@ static GLOBAL_TPS_DB_CACHE: OnceLock<Mutex<GlobalTpsDbCacheMap>> = OnceLock::new
 static GLOBAL_TPS_1H_CACHE: OnceLock<Mutex<Option<(Instant, f64)>>> = OnceLock::new();
 static VERIFIED_LS_EMAIL: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
 static LAST_QUOTA_SYNC: OnceLock<Mutex<Option<LastQuotaSyncRecord>>> = OnceLock::new();
+static LAST_QUOTA_UNALIGNED_ATTEMPT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
 static LAST_FLOATING_SNAP: OnceLock<Mutex<FloatingBarSnapshot>> = OnceLock::new();
 static AUTO_ROTATE_STATE: OnceLock<Mutex<AutoRotateState>> = OnceLock::new();
 
 const LS_QUOTA_SYNC_INTERVAL: Duration = Duration::from_secs(3);
 const LS_QUOTA_IDLE_BACKOFF_INTERVAL: Duration = Duration::from_secs(20);
+const LS_QUOTA_UNALIGNED_BACKOFF_INTERVAL: Duration = Duration::from_secs(12);
 const AUTO_ROTATE_COOLDOWN: Duration = Duration::from_secs(60);
 
 fn runtime_state() -> &'static Mutex<ServiceRuntimeState> {
@@ -148,6 +150,12 @@ pub fn reset_auto_rotate_circuit_breaker() {
 
 pub fn invalidate_ls_quota_cache() {
     if let Ok(mut guard) = LAST_QUOTA_SYNC.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = LAST_QUOTA_UNALIGNED_ATTEMPT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
         *guard = None;
     }
     if let Ok(mut guard) = VERIFIED_LS_EMAIL.get_or_init(|| Mutex::new(None)).lock() {
@@ -294,25 +302,8 @@ pub fn start_capsule_service() {
     }
     STOP_REQUESTED.store(false, Ordering::SeqCst);
 
-    std::thread::Builder::new()
-        .name("agykit-hub-telemetry".to_string())
-        .spawn(|| {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(r) => r,
-                Err(err) => {
-                    crate::modules::logger::log_error(&format!(
-                        "[HubTelemetry] 创建 Tokio 运行时失败: {}",
-                        err
-                    ));
-                    return;
-                }
-            };
-            rt.block_on(service_main_loop());
-        })
-        .ok();
+    // 复用全局唯一 Tokio 运行时，避免重复维护第二套线程与 Reactor 驱动
+    crate::service::spawn(service_main_loop());
 }
 
 pub fn shutdown_capsule_sync() {
@@ -470,32 +461,11 @@ enum PbVal<'a> {
     Bytes(&'a [u8]),
 }
 
-fn read_varint(buf: &[u8], start: usize) -> Option<(u64, usize)> {
-    let mut val = 0u64;
-    let mut shift = 0u32;
-    let mut i = start;
-    while i < buf.len() {
-        let b = buf[i];
-        i += 1;
-        if shift < 64 {
-            val |= ((b & 0x7f) as u64) << shift;
-        }
-        if (b & 0x80) == 0 {
-            return Some((val, i));
-        }
-        shift += 7;
-        if shift > 70 {
-            return None;
-        }
-    }
-    None
-}
-
 fn parse_pb_map(buf: &[u8]) -> HashMap<u32, Vec<PbVal<'_>>> {
     let mut fields: HashMap<u32, Vec<PbVal<'_>>> = HashMap::new();
     let mut i = 0usize;
     while i < buf.len() {
-        let Some((tag, next_i)) = read_varint(buf, i) else {
+        let Ok((tag, next_i)) = crate::utils::protobuf::read_varint(buf, i) else {
             break;
         };
         i = next_i;
@@ -506,18 +476,20 @@ fn parse_pb_map(buf: &[u8]) -> HashMap<u32, Vec<PbVal<'_>>> {
         }
         match wt {
             0 => {
-                let Some((val, n_i)) = read_varint(buf, i) else {
+                let Ok((val, n_i)) = crate::utils::protobuf::read_varint(buf, i) else {
                     break;
                 };
                 i = n_i;
                 fields.entry(fn_num).or_default().push(PbVal::Varint(val));
             }
             2 => {
-                let Some((len, n_i)) = read_varint(buf, i) else {
+                let Ok((len, n_i)) = crate::utils::protobuf::read_varint(buf, i) else {
                     break;
                 };
                 i = n_i;
-                let len = len as usize;
+                let Ok(len) = usize::try_from(len) else {
+                    break;
+                };
                 if i.saturating_add(len) > buf.len() {
                     break;
                 }
@@ -799,8 +771,9 @@ fn read_conversation_snapshot_sync(conv_id: &str) -> Option<(String, Conversatio
     let _ = conn.busy_timeout(Duration::from_millis(250));
 
     let mut gen_rows: Vec<ParsedGenRow> = Vec::new();
+    // 逆序仅取最新 8 条生成记录即可获得最新非零上下文/速率，避免流式输出期间长对话全表重扫
     let mut stmt = conn
-        .prepare("SELECT data FROM gen_metadata ORDER BY idx ASC")
+        .prepare("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 8")
         .ok()?;
     let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0)).ok()?;
     for row_res in rows {
@@ -809,6 +782,7 @@ fn read_conversation_snapshot_sync(conv_id: &str) -> Option<(String, Conversatio
             gen_rows.push(parsed);
         }
     }
+    gen_rows.reverse();
 
     let compact_count = conn
         .query_row(
@@ -816,7 +790,7 @@ fn read_conversation_snapshot_sync(conv_id: &str) -> Option<(String, Conversatio
             [],
             |row| row.get::<_, u32>(0),
         )
-        .ok()?;
+        .unwrap_or(0);
 
     let mut snap = aggregate_gen_rows_snapshot(&gen_rows, compact_count);
 
@@ -1023,22 +997,9 @@ fn extract_single_aligned_ls_email(bundle: &serde_json::Value) -> Option<String>
 
 fn is_ls_quota_identity_aligned(bundle: &serde_json::Value, expected_email: &str) -> bool {
     let expected = expected_email.trim();
-    if expected.is_empty() {
-        return false;
-    }
-    if bundle.get("authStatus").is_some_and(has_explicit_unauth_flag) {
-        return false;
-    }
-    let mut seen_emails = Vec::new();
-    for key in ["authStatus", "userStatus", "localUserInfo"] {
-        if let Some(sub) = bundle.get(key) {
-            collect_emails_recursive(sub, &mut seen_emails);
-        }
-    }
-    !seen_emails.is_empty()
-        && seen_emails
-            .iter()
-            .all(|e| e.eq_ignore_ascii_case(expected))
+    !expected.is_empty()
+        && extract_single_aligned_ls_email(bundle)
+            .is_some_and(|e| e.eq_ignore_ascii_case(expected))
 }
 
 fn is_local_state_db_email_aligned(expected_email: &str) -> bool {
@@ -1079,11 +1040,10 @@ fn extract_display_name_recursive(val: &serde_json::Value) -> Option<String> {
     }
 }
 
-fn build_quota_data_from_ls_summary_items(
+fn parse_ls_incoming_buckets(
     items: &[serde_json::Value],
-) -> Option<crate::models::QuotaData> {
-    let mut quota = crate::models::QuotaData::new();
-    let mut added = 0usize;
+) -> Vec<(String, Option<String>, i32, String)> {
+    let mut incoming = Vec::new();
     for g in items {
         let Some(bs) = g.get("buckets").and_then(|v| v.as_array()) else {
             continue;
@@ -1110,12 +1070,22 @@ fn build_quota_data_from_ls_summary_items(
                 .unwrap_or("")
                 .to_string();
             let pct = crate::modules::quota::fraction_to_percentage(frac);
-            quota.add_model(bucket_id.to_string(), display_name, pct, reset_time);
-            added += 1;
+            incoming.push((bucket_id.to_string(), display_name, pct, reset_time));
         }
     }
-    if added == 0 {
+    incoming
+}
+
+fn build_quota_data_from_ls_summary_items(
+    items: &[serde_json::Value],
+) -> Option<crate::models::QuotaData> {
+    let incoming = parse_ls_incoming_buckets(items);
+    if incoming.is_empty() {
         return None;
+    }
+    let mut quota = crate::models::QuotaData::new();
+    for (bucket_id, display_name, pct, reset_time) in incoming {
+        quota.add_model(bucket_id, display_name, pct, reset_time);
     }
     quota.last_updated = chrono::Utc::now().timestamp();
     Some(quota)
@@ -1247,36 +1217,7 @@ fn apply_ls_summary_items_to_account(
     items: &[serde_json::Value],
 ) -> Option<(bool, crate::models::QuotaData)> {
     let target_acc = crate::modules::load_account(account_id).ok()?;
-    let mut incoming_buckets: Vec<(String, Option<String>, i32, String)> = Vec::new();
-    for g in items {
-        let Some(bs) = g.get("buckets").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        for b in bs {
-            let Some(bucket_id) = b
-                .get("bucketId")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let Some(frac) = b.get("remainingFraction").and_then(|v| v.as_f64()) else {
-                continue;
-            };
-            let display_name = b
-                .get("displayName")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let reset_time = b
-                .get("resetTime")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let pct = crate::modules::quota::fraction_to_percentage(frac);
-            incoming_buckets.push((bucket_id.to_string(), display_name, pct, reset_time));
-        }
-    }
+    let incoming_buckets = parse_ls_incoming_buckets(items);
     if incoming_buckets.is_empty() {
         return None;
     }
@@ -1324,7 +1265,7 @@ fn is_quota_all_5h_full(quota: &crate::models::QuotaData) -> bool {
         && c5.is_none_or(|p| p >= 100)
 }
 
-fn maybe_trigger_auto_rotate_if_exhausted(
+async fn maybe_trigger_auto_rotate_if_exhausted(
     current_id: &str,
     current_email: &str,
     quota: &crate::models::QuotaData,
@@ -1362,15 +1303,19 @@ fn maybe_trigger_auto_rotate_if_exhausted(
         }
     }
 
-    let Ok(accounts) = crate::modules::list_accounts() else {
-        return;
-    };
-    let candidate = crate::modules::quota::select_best_auto_rotate_candidate(
-        &accounts,
-        current_id,
-        exhausted_target,
-        now_ts,
-    );
+    let current_id_owned = current_id.to_string();
+    let candidate = tokio::task::spawn_blocking(move || {
+        let accounts = crate::modules::list_accounts().ok()?;
+        crate::modules::quota::select_best_auto_rotate_candidate(
+            &accounts,
+            &current_id_owned,
+            exhausted_target,
+            now_ts,
+        )
+    })
+    .await
+    .ok()
+    .flatten();
 
     let Some(selection) = candidate else {
         let key = (
@@ -1410,8 +1355,8 @@ fn maybe_trigger_auto_rotate_if_exhausted(
         st.last_no_candidate_key = None;
     }
 
-    let target_id = selection.account.id.clone();
-    let target_email = selection.account.email.clone();
+    let target_id = selection.account_id.clone();
+    let target_email = selection.account_email.clone();
     let from_email = current_email.to_string();
     crate::modules::logger::log_info(&format!(
         "[AutoRotate] 检测到 {} {} 组余额归零 (mode={})，优选满血账号 {}（{}）",
@@ -1496,13 +1441,39 @@ async fn sync_hot_account_quota_via_hub(hub: &HubDaemonInfo, active_conv_fp: &st
         return true;
     }
 
+    let should_skip_unaligned_backoff = LAST_QUOTA_UNALIGNED_ATTEMPT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .is_some_and(|guard| {
+            guard.is_some_and(|ts| ts.elapsed() < LS_QUOTA_UNALIGNED_BACKOFF_INTERVAL)
+        });
+    if should_skip_unaligned_backoff {
+        return runtime_state()
+            .lock()
+            .map(|s| s.hub_connected)
+            .unwrap_or(false);
+    }
+
     let Some(bundle) = fetch_hub_quota_summary_bundle(hub).await else {
+        if let Ok(mut guard) = LAST_QUOTA_UNALIGNED_ATTEMPT
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+        {
+            *guard = Some(Instant::now());
+        }
         return false;
     };
 
     let Some(acc) = cur_acc else {
         if let Some(ls_email) = extract_single_aligned_ls_email(&bundle) {
             set_verified_ls_email(&ls_email);
+        }
+        if let Ok(mut guard) = LAST_QUOTA_UNALIGNED_ATTEMPT
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+        {
+            *guard = Some(Instant::now());
         }
         return true;
     };
@@ -1523,6 +1494,9 @@ async fn sync_hot_account_quota_via_hub(hub: &HubDaemonInfo, active_conv_fp: &st
             let found = list
                 .into_iter()
                 .find(|a| a.email.eq_ignore_ascii_case(&ls_email_owned))?;
+            if !found.enabled {
+                let _ = crate::modules::account::set_account_enabled(&found.id, true);
+            }
             let _ = crate::modules::account::restore_current_account_id(Some(found.id.clone()));
             Some((found.id, found.email))
         })
@@ -1544,7 +1518,20 @@ async fn sync_hot_account_quota_via_hub(hub: &HubDaemonInfo, active_conv_fp: &st
     };
 
     if !aligned {
+        if let Ok(mut guard) = LAST_QUOTA_UNALIGNED_ATTEMPT
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+        {
+            *guard = Some(Instant::now());
+        }
         return true;
+    }
+
+    if let Ok(mut guard) = LAST_QUOTA_UNALIGNED_ATTEMPT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        *guard = None;
     }
 
     set_verified_ls_email(&target_email);
@@ -1570,7 +1557,7 @@ async fn sync_hot_account_quota_via_hub(hub: &HubDaemonInfo, active_conv_fp: &st
             if changed {
                 events::emit(AppEvent::AccountsChanged);
             }
-            maybe_trigger_auto_rotate_if_exhausted(&target_acc_id, &target_email, &latest_q);
+            maybe_trigger_auto_rotate_if_exhausted(&target_acc_id, &target_email, &latest_q).await;
         }
     }
     true
@@ -1649,15 +1636,7 @@ async fn service_main_loop() {
             None => (String::new(), ConversationSnapshot::default()),
         };
 
-        // 2. 通过 2B 直连同步热账号双组实时配额与自动切号判定
-        if let Some(ref hub) = hub_opt {
-            let ok = sync_hot_account_quota_via_hub(hub, &conv_fp).await;
-            set_runtime_state(ok);
-        } else {
-            set_runtime_state(false);
-        }
-
-        // 3. 组装顶栏 5 项悬浮窗实时快照
+        // 2. 先组装并发布顶栏 5 项悬浮窗实时快照，避免 2B 配额网络慢响应拖慢本地速率/上下文显示
         let display_tps = if conv_snap.last_tps > 0.0 {
             conv_snap.last_tps
         } else {
@@ -1689,6 +1668,14 @@ async fn service_main_loop() {
             account_short_name,
             account_label,
         });
+
+        // 3. 通过 2B 直连同步热账号双组实时配额与自动切号判定
+        if let Some(ref hub) = hub_opt {
+            let ok = sync_hot_account_quota_via_hub(hub, &conv_fp).await;
+            set_runtime_state(ok);
+        } else {
+            set_runtime_state(false);
+        }
 
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(1200)) => {}

@@ -35,10 +35,12 @@ impl SwitchTriggerSource {
     }
 }
 
-/// 获取全局共享的 Tokio 多线程运行时
+/// 获取全局共享的 Tokio 多线程运行时（限定轻量工作线程数，降低多核常驻内存与调度开销）
 pub fn runtime() -> &'static Runtime {
     GLOBAL_RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
             .enable_all()
             .thread_name("agykit-bg")
             .build()
@@ -63,7 +65,7 @@ fn legacy_antigravity_state_db_path() -> Result<PathBuf, String> {
         }
         if let Ok(conn) = rusqlite::Connection::open(&path) {
             let _ = conn.execute(
-                "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value TEXT)",
+                "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
                 [],
             );
         }
@@ -160,19 +162,33 @@ fn format_switch_failure_tg_msg(
     )
 }
 
+fn merge_preserving_existing_db_snapshot(
+    mut next: models::ClientAuthSnapshot,
+    existing: Option<&models::ClientAuthSnapshot>,
+) -> models::ClientAuthSnapshot {
+    if let Some(prev) = existing {
+        if next.state_db_oauth_token_b64.is_none() {
+            next.state_db_oauth_token_b64 = prev.state_db_oauth_token_b64.clone();
+        }
+        if next.state_db_user_status_b64.is_none() {
+            next.state_db_user_status_b64 = prev.state_db_user_status_b64.clone();
+        }
+        if next.state_db_enterprise_pref_b64.is_none() {
+            next.state_db_enterprise_pref_b64 = prev.state_db_enterprise_pref_b64.clone();
+        }
+    }
+    next
+}
+
 /// 关闭客户端后，将原活跃热账号当前磁盘上最新的三端本地状态快照回存，保留官方客户端运行期间自动续期的最新凭据
-fn save_outgoing_hot_account_snapshot(previous_account_id: Option<&str>) {
+fn save_outgoing_hot_account_snapshot(previous_account_id: Option<&str>) -> Result<(), String> {
     let Some(prev_id) = previous_account_id else {
-        return;
+        return Ok(());
     };
-    let Ok(prev_acc) = modules::load_account(prev_id) else {
-        return;
-    };
-    let Ok(snap) = modules::db::capture_full_client_auth_snapshot() else {
-        return;
-    };
+    let prev_acc = modules::load_account(prev_id)?;
+    let snap = modules::db::capture_full_client_auth_snapshot()?;
     if !snap.has_desktop_credentials() {
-        return;
+        return Ok(());
     }
     // 核对本地 state.vscdb / app_storage 邮箱与原热账号一致后再回存，严防串号污染
     let db_email = modules::antigravity_paths::legacy_state_db_path()
@@ -186,18 +202,14 @@ fn save_outgoing_hot_account_snapshot(previous_account_id: Option<&str>) {
         .or(app_email.as_deref())
         .is_some_and(|e| e.eq_ignore_ascii_case(&prev_acc.email));
     if email_matches {
-        if let Err(err) = modules::account::update_account_auth_snapshot(prev_id, snap) {
-            modules::logger::log_warn(&format!(
-                "[Switch] 回存原热账号最新本地快照失败 ({}): {}",
-                prev_acc.email, err
-            ));
-        } else {
-            modules::logger::log_info(&format!(
-                "[Switch] 已回存原热账号最新三端本地快照: {}",
-                prev_acc.email
-            ));
-        }
+        let merged = merge_preserving_existing_db_snapshot(snap, prev_acc.auth_snapshot.as_ref());
+        modules::account::update_account_auth_snapshot(prev_id, merged)?;
+        modules::logger::log_info(&format!(
+            "[Switch] 已回存原热账号最新三端本地快照: {}",
+            prev_acc.email
+        ));
     }
+    Ok(())
 }
 
 /// 统一重启切号核心逻辑（纯本地黑盒状态快照切换，零 Google 云端请求，零 CDP 参数）
@@ -258,20 +270,72 @@ pub async fn perform_switch_account_internal(
     let account_for_cred = account.clone();
     let prev_id_for_save = previous_current_id.clone();
     let write_res = tokio::task::spawn_blocking(move || {
-        // 关端释放锁后，先回存原热账号最新三端本地状态快照（保留官方端静默续期成果）
+        let mut backup_errors: Vec<String> = Vec::new();
+        let prev_label = prev_id_for_save
+            .as_deref()
+            .and_then(|id| modules::load_account(id).ok())
+            .map(|a| a.email)
+            .unwrap_or_else(|| "本机当前登录态".to_string());
+
+        // 关端释放锁后，先尝试回存原热账号最新三端本地状态快照；若失败仅记告警与 TG 通知，不中断切号
         if prev_id_for_save.as_deref() != Some(account_for_cred.id.as_str()) {
-            save_outgoing_hot_account_snapshot(prev_id_for_save.as_deref());
+            if let Err(err) = save_outgoing_hot_account_snapshot(prev_id_for_save.as_deref()) {
+                modules::logger::log_warn(&format!(
+                    "[Switch] 回存原热账号最新本地快照失败 ({}): {}",
+                    prev_label, err
+                ));
+                backup_errors.push(format!("回存原账号快照失败: {}", err));
+            }
         }
 
-        let cred_backup = modules::antigravity_credential::capture_desktop_credential_snapshot().ok();
+        let cred_backup = match modules::antigravity_credential::capture_desktop_credential_snapshot()
+        {
+            Ok(snap) => Some(snap),
+            Err(err) => {
+                modules::logger::log_warn(&format!("[Switch] 切前备份系统凭据失败: {}", err));
+                backup_errors.push(format!("备份系统凭据失败: {}", err));
+                None
+            }
+        };
         let db_path = legacy_antigravity_state_db_path().ok();
-        let db_backup = db_path
-            .as_deref()
-            .and_then(|p| modules::db::capture_state_db_auth_snapshot(p).ok());
+        let db_backup = match db_path.as_deref() {
+            Some(p) => match modules::db::capture_state_db_auth_snapshot(p) {
+                Ok(snap) => Some(snap),
+                Err(err) => {
+                    modules::logger::log_warn(&format!(
+                        "[Switch] 切前备份 state.vscdb 失败: {}",
+                        err
+                    ));
+                    backup_errors.push(format!("备份 state.vscdb 失败: {}", err));
+                    None
+                }
+            },
+            None => None,
+        };
         let app_storage_path = modules::antigravity_paths::app_storage_json_path().ok();
-        let app_storage_backup = app_storage_path
-            .as_deref()
-            .and_then(|p| modules::db::capture_app_storage_onboarding_snapshot(p).ok());
+        let app_storage_backup = match app_storage_path.as_deref() {
+            Some(p) => match modules::db::capture_app_storage_onboarding_snapshot(p) {
+                Ok(snap) => Some(snap),
+                Err(err) => {
+                    modules::logger::log_warn(&format!(
+                        "[Switch] 切前备份 app_storage.json 失败: {}",
+                        err
+                    ));
+                    backup_errors.push(format!("备份 app_storage.json 失败: {}", err));
+                    None
+                }
+            },
+            None => None,
+        };
+
+        if !backup_errors.is_empty() {
+            modules::telegram::notify_if_enabled(format!(
+                "⚠️ 之前账号备份失败（已继续切换至 {}）\n之前账号：{}\n失败原因：{}",
+                account_for_cred.email,
+                prev_label,
+                backup_errors.join("；")
+            ));
+        }
 
         modules::antigravity_credential::write_antigravity_desktop_switch_credentials(
             &account_for_cred,
@@ -426,8 +490,8 @@ pub fn list_accounts_sync() -> Result<Vec<models::Account>, String> {
     modules::list_accounts()
 }
 
-pub fn get_current_account_sync() -> Result<Option<models::Account>, String> {
-    modules::get_current_account()
+pub fn get_current_account_id_sync() -> Result<Option<String>, String> {
+    modules::get_current_account_id()
 }
 
 pub async fn delete_account(account_id: String) -> Result<(), String> {
@@ -664,7 +728,12 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
         if was_running {
             modules::process::close_antigravity(10)?;
         }
-        save_outgoing_hot_account_snapshot(previous_current_id.as_deref());
+        if let Err(err) = save_outgoing_hot_account_snapshot(previous_current_id.as_deref()) {
+            modules::logger::log_warn(&format!(
+                "[NativeLogin] 回存原活跃账号本地快照失败: {}",
+                err
+            ));
+        }
 
         let cred_snapshot =
             modules::antigravity_credential::capture_desktop_credential_snapshot()?;
@@ -843,6 +912,7 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
             initial_quota,
             None,
             None,
+            Some(true),
             true,
         )?;
         if let Some(snap) = full_snapshot {
@@ -973,4 +1043,41 @@ pub fn start_background_schedulers() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_preserving_existing_db_snapshot_never_wipes_valid_state_db_fields() {
+        let existing = models::ClientAuthSnapshot {
+            system_credential_raw: Some("old_cred".to_string()),
+            state_db_oauth_token_b64: Some("valid_oauth_b64".to_string()),
+            state_db_user_status_b64: Some("valid_status_b64".to_string()),
+            state_db_enterprise_pref_b64: Some("valid_ent_b64".to_string()),
+            ..Default::default()
+        };
+        let incoming = models::ClientAuthSnapshot {
+            system_credential_raw: Some("new_cred".to_string()),
+            state_db_oauth_token_b64: None,
+            state_db_user_status_b64: None,
+            state_db_enterprise_pref_b64: None,
+            ..Default::default()
+        };
+        let merged = merge_preserving_existing_db_snapshot(incoming, Some(&existing));
+        assert_eq!(merged.system_credential_raw.as_deref(), Some("new_cred"));
+        assert_eq!(
+            merged.state_db_oauth_token_b64.as_deref(),
+            Some("valid_oauth_b64")
+        );
+        assert_eq!(
+            merged.state_db_user_status_b64.as_deref(),
+            Some("valid_status_b64")
+        );
+        assert_eq!(
+            merged.state_db_enterprise_pref_b64.as_deref(),
+            Some("valid_ent_b64")
+        );
+    }
 }

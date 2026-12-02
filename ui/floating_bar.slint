@@ -2,14 +2,14 @@ import { Theme } from "theme.slint";
 
 /// 顶栏 5 项原生风格跟随悬浮窗（精准贴靠 Antigravity 顶栏第 2 行右侧空白区）
 ///
-/// 视觉原则：
-/// - 高度严格 28px，与官方右侧 3 图标圆心同线对齐，底色实时吸取 Antigravity 顶栏真实 RGB（日间 #FAFAFA）消除色差；
-/// - 5 项常态全部透明无灰底，仅鼠标移入某一项时浮现柔和浅灰背景并弹出下方中文提示；
-/// - 账号合并为纯文字一体展示（如 `li**22 Pixel`），面板图标采用与官方同族的 14px 细线框风格；
-/// - 仅第 5 项面板图标响应点击唤醒主窗口，前 4 项纯展示 + hover 提示防误触。
+/// 视觉原则（对齐 Antigravity 官方全局 UI）：
+/// - 高度严格 28px，与官方右侧图标圆心同线对齐，底色实时吸取 Antigravity 顶栏真实 RGB（日间 #FAFAFA / 夜间 #121214）；
+/// - 5 项常态全部透明无灰底，Hover 统一为全胶囊圆角（border-radius: 14px，日间 #ECECEC / 夜间 #27272A）；
+/// - 4 项文字统一 12px 常规体（font-weight: 400）+ Segoe UI，消除前粗后细割裂；
+/// - 仅第 5 项面板图标响应点击唤醒主窗口，前 4 项纯展示 + hover 气泡提示防误触。
 export component FloatingBarWindow inherits Window {
     in property <bool> dark-mode: false;
-    in property <color> bar-bg: dark-mode ? #181818 : #FAFAFA;
+    in property <color> bar-bg: dark-mode ? #121214 : #FAFAFA;
     in property <string> compact-count-text: "0";
     in property <string> context-pct-text: "--%";
     in property <string> tps-text: "-- tok/s";
@@ -27,11 +27,10 @@ export component FloatingBarWindow inherits Window {
     width: bar-row.preferred-width;
     height: 28px;
 
-    property <color> circle-hover-bg: dark-mode ? #2B2D31 : #ECECEC;
-    property <color> pill-hover-bg: dark-mode ? #2B2D31 : #F0F0F0;
-    property <color> text-primary: dark-mode ? #E4E4E7 : #27272A;
+    property <color> hover-bg: dark-mode ? #27272A : #ECECEC;
+    property <color> text-primary: dark-mode ? #F4F4F5 : #18181B;
     property <color> text-secondary: dark-mode ? #A1A1AA : #52525B;
-    property <color> icon-stroke: dark-mode ? #D4D4D8 : #3F3F46;
+    property <color> icon-idle: dark-mode ? #A1A1AA : #52525B;
 
     bar-row := HorizontalLayout {
         padding-left: 2px;
@@ -41,20 +40,20 @@ export component FloatingBarWindow inherits Window {
         spacing: 4px;
         alignment: end;
 
-        // 1. 压缩次数（圆形动态 Hover，去图标，纯数字，点击无动作）
+        // 1. 压缩次数（全胶囊圆形 Hover，纯数字，点击无动作）
         compact-chip := Rectangle {
             min-width: 28px;
             height: 28px;
             border-radius: 14px;
-            background: compact-ta.has-hover ? root.circle-hover-bg : transparent;
+            background: compact-ta.has-hover ? root.hover-bg : transparent;
 
             HorizontalLayout {
-                padding-left: 7px;
-                padding-right: 7px;
+                padding-left: 8px;
+                padding-right: 8px;
                 Text {
                     text: root.compact-count-text;
-                    font-size: 11px;
-                    font-weight: 600;
+                    font-size: 12px;
+                    font-weight: 400;
                     color: compact-ta.has-hover ? root.text-primary : root.text-secondary;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -72,20 +71,20 @@ export component FloatingBarWindow inherits Window {
             }
         }
 
-        // 2. 上下文%（圆形/紧凑圆角动态 Hover，点击无动作）
+        // 2. 上下文%（全胶囊 Hover，点击无动作）
         ctx-chip := Rectangle {
-            min-width: 34px;
+            min-width: 36px;
             height: 28px;
             border-radius: 14px;
-            background: ctx-ta.has-hover ? root.circle-hover-bg : transparent;
+            background: ctx-ta.has-hover ? root.hover-bg : transparent;
 
             HorizontalLayout {
-                padding-left: 7px;
-                padding-right: 7px;
+                padding-left: 9px;
+                padding-right: 9px;
                 Text {
                     text: root.context-pct-text;
-                    font-size: 11px;
-                    font-weight: 600;
+                    font-size: 12px;
+                    font-weight: 400;
                     color: ctx-ta.has-hover ? root.text-primary : root.text-secondary;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -103,19 +102,19 @@ export component FloatingBarWindow inherits Window {
             }
         }
 
-        // 3. Token 速率（仿对话标题动态圆角浅灰条，常态无底色，点击无动作）
+        // 3. Token 速率（全胶囊 Hover，常态无底色，点击无动作）
         tps-chip := Rectangle {
             height: 28px;
-            border-radius: 7px;
-            background: tps-ta.has-hover ? root.pill-hover-bg : transparent;
+            border-radius: 14px;
+            background: tps-ta.has-hover ? root.hover-bg : transparent;
 
             HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
+                padding-left: 10px;
+                padding-right: 10px;
                 Text {
                     text: root.tps-text;
-                    font-size: 11px;
-                    font-weight: 500;
+                    font-size: 12px;
+                    font-weight: 400;
                     color: tps-ta.has-hover ? root.text-primary : root.text-secondary;
                     vertical-alignment: center;
                 }
@@ -132,19 +131,19 @@ export component FloatingBarWindow inherits Window {
             }
         }
 
-        // 4. 当前账号（仿对话标题动态圆角浅灰条，纯文字一体展示 `li**22 Pixel`，常态无底色，点击无动作）
+        // 4. 当前账号（全胶囊 Hover，纯文字一体展示 `li**22 Pixel`，常态无底色，点击无动作）
         acc-chip := Rectangle {
             height: 28px;
-            border-radius: 7px;
-            background: acc-ta.has-hover ? root.pill-hover-bg : transparent;
+            border-radius: 14px;
+            background: acc-ta.has-hover ? root.hover-bg : transparent;
 
             HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
+                padding-left: 10px;
+                padding-right: 10px;
                 Text {
                     text: root.account-display-text;
-                    font-size: 11px;
-                    font-weight: 500;
+                    font-size: 12px;
+                    font-weight: 400;
                     color: acc-ta.has-hover ? root.text-primary : root.text-secondary;
                     vertical-alignment: center;
                 }
@@ -166,7 +165,9 @@ export component FloatingBarWindow inherits Window {
             width: 28px;
             height: 28px;
             border-radius: 14px;
-            background: panel-ta.has-hover ? root.circle-hover-bg : transparent;
+            background: panel-ta.has-hover ? root.hover-bg : transparent;
+
+            property <color> stroke-color: panel-ta.has-hover ? root.text-primary : root.icon-idle;
 
             // 与官方右侧「文档 / 右侧栏」同族的 14×14 细线框分栏控制面板图标
             Rectangle {
@@ -176,7 +177,7 @@ export component FloatingBarWindow inherits Window {
                 y: (parent.height - self.height) / 2;
                 border-radius: 2.5px;
                 border-width: 1.3px;
-                border-color: root.icon-stroke;
+                border-color: panel-btn.stroke-color;
                 background: transparent;
 
                 // 顶部横分割线
@@ -185,7 +186,7 @@ export component FloatingBarWindow inherits Window {
                     y: 4.5px;
                     width: parent.width - 2px;
                     height: 1.2px;
-                    background: root.icon-stroke;
+                    background: panel-btn.stroke-color;
                 }
                 // 下半区居中竖分割线
                 Rectangle {
@@ -193,7 +194,7 @@ export component FloatingBarWindow inherits Window {
                     y: 5.5px;
                     width: 1.2px;
                     height: parent.height - 6.5px;
-                    background: root.icon-stroke;
+                    background: panel-btn.stroke-color;
                 }
             }
 
@@ -212,7 +213,7 @@ export component FloatingBarWindow inherits Window {
     }
 }
 
-/// 顶栏悬浮窗独立悬停气泡提示窗口（鼠标穿透、零黑底、不抢焦点）
+/// 顶栏悬浮窗独立悬停气泡提示窗口（对齐官方浅/深色圆角气泡，配合 Win11 DWM 原生圆角与柔和投影）
 export component FloatingTooltipWindow inherits Window {
     in property <bool> dark-mode: false;
     in property <string> tip-text: "";
@@ -221,25 +222,26 @@ export component FloatingTooltipWindow inherits Window {
     no-frame: true;
     always-on-top: true;
     default-font-family: Theme.font-family;
-    background: dark-mode ? #2D2F34 : #202124;
+    background: dark-mode ? #27272A : #FFFFFF;
     width: tip-box.preferred-width;
-    height: 24px;
+    height: 26px;
 
     tip-box := Rectangle {
         width: self.preferred-width;
-        height: 24px;
+        height: 26px;
+        border-radius: 8px;
         border-width: 1px;
-        border-color: dark-mode ? #44474E : #3C4043;
-        background: dark-mode ? #2D2F34 : #202124;
+        border-color: dark-mode ? #3F3F46 : #E4E4E7;
+        background: dark-mode ? #27272A : #FFFFFF;
 
         HorizontalLayout {
-            padding-left: 8px;
-            padding-right: 8px;
+            padding-left: 11px;
+            padding-right: 11px;
             Text {
                 text: root.tip-text;
-                font-size: 11px;
-                font-weight: 500;
-                color: #FFFFFF;
+                font-size: 12px;
+                font-weight: 400;
+                color: dark-mode ? #F4F4F5 : #3F3F46;
                 vertical-alignment: center;
             }
         }

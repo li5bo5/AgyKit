@@ -33,7 +33,7 @@ component AccountCardSlot inherits VerticalLayout {
     callback switch-clicked(string);
     callback country-clicked(string);
     callback toggle-enabled-clicked(string, bool);
-    callback label-picker-clicked(string, string, string, string, bool);
+    callback label-picker-clicked(string);
     callback drag-started(string, int, length, length, length, length);
     callback drag-pointer-moved(string, length, length);
     callback drag-released();
@@ -56,7 +56,7 @@ component AccountCardSlot inherits VerticalLayout {
         switch-clicked(id) => { root.switch-clicked(id); }
         country-clicked(email) => { root.country-clicked(email); }
         toggle-enabled-clicked(id, en) => { root.toggle-enabled-clicked(id, en); }
-        label-picker-clicked(id, email, lbl, hint, ver) => { root.label-picker-clicked(id, email, lbl, hint, ver); }
+        label-picker-clicked(id) => { root.label-picker-clicked(id); }
         drag-started(id, idx, w, h, ax, ay) => { root.drag-started(id, idx, w, h, ax, ay); }
         drag-pointer-moved(id, dx, dy) => { root.drag-pointer-moved(id, dx, dy); }
         drag-released() => { root.drag-released(); }
@@ -134,7 +134,7 @@ component LabelPickerModal inherits Rectangle {
                         Text {
                             text: "身份标签与权益核验";
                             font-size: 13px;
-                            font-weight: 700;
+                            font-weight: 600;
                             color: Theme.text;
                         }
                         Text {
@@ -148,7 +148,7 @@ component LabelPickerModal inherits Rectangle {
                     Rectangle {
                         width: 24px;
                         height: 24px;
-                        border-radius: 5px;
+                        border-radius: 12px;
                         background: lp-close-ta.has-hover ? Theme.hover : transparent;
                         Text {
                             text: "×";
@@ -327,7 +327,7 @@ export component AppWindow inherits Window {
     callback open-label-picker(string);
     callback close-label-picker();
     callback change-account-label(string, string);
-    callback drag-started(string, int, float, float);
+    callback drag-started(string, int);
     callback drag-pointer-moved(string, float, float);
     callback drag-finished();
 
@@ -421,7 +421,7 @@ export component AppWindow inherits Window {
                         Text {
                             text: "AgyKit";
                             font-size: 13px;
-                            font-weight: 700;
+                            font-weight: 600;
                             color: Theme.text;
                             vertical-alignment: center;
                         }
@@ -430,18 +430,18 @@ export component AppWindow inherits Window {
                             alignment: center;
                             Rectangle {
                                 height: 18px;
-                                border-radius: 4px;
+                                border-radius: 9px;
                                 border-width: 1px;
                                 border-color: Theme.border;
                                 background: Theme.subtle;
                                 HorizontalLayout {
-                                    padding-left: 6px;
-                                    padding-right: 6px;
+                                    padding-left: 7px;
+                                    padding-right: 7px;
                                     Text {
                                         text: root.app-version;
                                         font-size: 10px;
-                                        font-weight: 500;
-                                        color: Theme.text-sec;
+                                        font-weight: 400;
+                                        color: Theme.text-muted;
                                         vertical-alignment: center;
                                     }
                                 }
@@ -463,14 +463,14 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 width: 92px;
                                 height: 26px;
-                                border-radius: 6px;
+                                border-radius: 13px;
                                 border-width: 1px;
                                 border-color: (!client-running && !launching-client && launch-ta.has-hover)
                                     ? Theme.border-strong
                                     : Theme.border;
                                 background: (!client-running && !launching-client && launch-ta.has-hover)
                                     ? Theme.hover
-                                    : Theme.subtle;
+                                    : Theme.card;
                                 opacity: launching-client ? 0.65 : 1.0;
 
                                 Text {
@@ -478,7 +478,7 @@ export component AppWindow inherits Window {
                                         ? "启动中..."
                                         : client-running ? "运行中" : "启动客户端";
                                     font-size: 12px;
-                                    font-weight: 500;
+                                    font-weight: 400;
                                     color: client-running ? Theme.text-muted : Theme.text;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
@@ -497,15 +497,15 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 width: 92px;
                                 height: 26px;
-                                border-radius: 6px;
+                                border-radius: 13px;
                                 border-width: 1px;
                                 border-color: add-ta.has-hover ? Theme.border-strong : Theme.border;
-                                background: add-ta.has-hover ? Theme.hover : Theme.subtle;
+                                background: add-ta.has-hover ? Theme.hover : Theme.card;
 
                                 Text {
                                     text: "账号管理";
                                     font-size: 12px;
-                                    font-weight: 500;
+                                    font-weight: 400;
                                     color: Theme.text;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
@@ -523,15 +523,15 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 width: 92px;
                                 height: 26px;
-                                border-radius: 6px;
+                                border-radius: 13px;
                                 border-width: 1px;
                                 border-color: set-ta.has-hover ? Theme.border-strong : Theme.border;
-                                background: set-ta.has-hover ? Theme.hover : Theme.subtle;
+                                background: set-ta.has-hover ? Theme.hover : Theme.card;
 
                                 Text {
                                     text: "设置";
                                     font-size: 12px;
-                                    font-weight: 500;
+                                    font-weight: 400;
                                     color: Theme.text;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
@@ -711,16 +711,16 @@ export component AppWindow inherits Window {
 
                                     Rectangle {
                                         height: 32px;
-                                        border-radius: 7px;
+                                        border-radius: 16px;
                                         background: empty-mgr-ta.has-hover ? Theme.primary-hover : Theme.primary-bg;
 
                                         HorizontalLayout {
-                                            padding-left: 16px;
-                                            padding-right: 16px;
+                                            padding-left: 18px;
+                                            padding-right: 18px;
                                             Text {
                                                 text: "打开账号管理";
                                                 font-size: 12px;
-                                                font-weight: 600;
+                                                font-weight: 500;
                                                 color: Theme.primary-text;
                                                 vertical-alignment: center;
                                             }
@@ -780,13 +780,13 @@ export component AppWindow inherits Window {
                                         switch-clicked(id) => { root.switch-account-clicked(id); }
                                         country-clicked(email) => { root.open-country-url(email); }
                                         toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
-                                        label-picker-clicked(id, email, lbl, hint, ver) => { root.open-label-picker(id); }
+                                        label-picker-clicked(id) => { root.open-label-picker(id); }
                                         drag-started(id, idx, w, h, ax, ay) => {
                                             root.drag-origin-x = ax - grid-stage.absolute-position.x;
                                             root.drag-origin-y = ay - grid-stage.absolute-position.y;
                                             root.drag-card-width = w;
                                             root.drag-card-height = h;
-                                            root.drag-started(id, idx, w / 1px, h / 1px);
+                                            root.drag-started(id, idx);
                                         }
                                         drag-pointer-moved(id, dx, dy) => {
                                             root.drag-pointer-dx = dx;
@@ -810,13 +810,13 @@ export component AppWindow inherits Window {
                                         switch-clicked(id) => { root.switch-account-clicked(id); }
                                         country-clicked(email) => { root.open-country-url(email); }
                                         toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
-                                        label-picker-clicked(id, email, lbl, hint, ver) => { root.open-label-picker(id); }
+                                        label-picker-clicked(id) => { root.open-label-picker(id); }
                                         drag-started(id, idx, w, h, ax, ay) => {
                                             root.drag-origin-x = ax - grid-stage.absolute-position.x;
                                             root.drag-origin-y = ay - grid-stage.absolute-position.y;
                                             root.drag-card-width = w;
                                             root.drag-card-height = h;
-                                            root.drag-started(id, idx, w / 1px, h / 1px);
+                                            root.drag-started(id, idx);
                                         }
                                         drag-pointer-moved(id, dx, dy) => {
                                             root.drag-pointer-dx = dx;
@@ -840,13 +840,13 @@ export component AppWindow inherits Window {
                                         switch-clicked(id) => { root.switch-account-clicked(id); }
                                         country-clicked(email) => { root.open-country-url(email); }
                                         toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
-                                        label-picker-clicked(id, email, lbl, hint, ver) => { root.open-label-picker(id); }
+                                        label-picker-clicked(id) => { root.open-label-picker(id); }
                                         drag-started(id, idx, w, h, ax, ay) => {
                                             root.drag-origin-x = ax - grid-stage.absolute-position.x;
                                             root.drag-origin-y = ay - grid-stage.absolute-position.y;
                                             root.drag-card-width = w;
                                             root.drag-card-height = h;
-                                            root.drag-started(id, idx, w / 1px, h / 1px);
+                                            root.drag-started(id, idx);
                                         }
                                         drag-pointer-moved(id, dx, dy) => {
                                             root.drag-pointer-dx = dx;
@@ -870,13 +870,13 @@ export component AppWindow inherits Window {
                                         switch-clicked(id) => { root.switch-account-clicked(id); }
                                         country-clicked(email) => { root.open-country-url(email); }
                                         toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
-                                        label-picker-clicked(id, email, lbl, hint, ver) => { root.open-label-picker(id); }
+                                        label-picker-clicked(id) => { root.open-label-picker(id); }
                                         drag-started(id, idx, w, h, ax, ay) => {
                                             root.drag-origin-x = ax - grid-stage.absolute-position.x;
                                             root.drag-origin-y = ay - grid-stage.absolute-position.y;
                                             root.drag-card-width = w;
                                             root.drag-card-height = h;
-                                            root.drag-started(id, idx, w / 1px, h / 1px);
+                                            root.drag-started(id, idx);
                                         }
                                         drag-pointer-moved(id, dx, dy) => {
                                             root.drag-pointer-dx = dx;
@@ -982,16 +982,16 @@ export component AppWindow inherits Window {
             height: toast-layout.preferred-height;
             x: parent.width - self.width - 16px;
             y: parent.height - self.height - 16px;
-            border-radius: 8px;
+            border-radius: 12px;
             border-width: 1px;
-            border-color: Theme.border-strong;
+            border-color: Theme.border;
             background: Theme.card;
             drop-shadow-blur: 16px;
-            drop-shadow-color: #00000045;
+            drop-shadow-color: #00000028;
             drop-shadow-offset-y: 4px;
 
             toast-layout := HorizontalLayout {
-                padding-left: 12px;
+                padding-left: 14px;
                 padding-right: 14px;
                 padding-top: 9px;
                 padding-bottom: 9px;
@@ -1000,7 +1000,7 @@ export component AppWindow inherits Window {
                 Text {
                     text: toast-kind == ToastKind.success ? "✓" : toast-kind == ToastKind.error ? "✕" : "✦";
                     font-size: 13px;
-                    font-weight: 700;
+                    font-weight: 600;
                     color: toast-kind == ToastKind.success
                         ? Theme.ok-5h
                         : toast-kind == ToastKind.error ? Theme.danger-5h : Theme.accent;
@@ -1011,7 +1011,7 @@ export component AppWindow inherits Window {
                     horizontal-stretch: 1;
                     text: root.toast-text;
                     font-size: 12px;
-                    font-weight: 500;
+                    font-weight: 400;
                     color: Theme.text;
                     wrap: word-wrap;
                     vertical-alignment: center;

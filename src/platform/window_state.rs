@@ -172,7 +172,8 @@ pub fn save_main_window_state(state: &MainWindowState) -> Result<(), String> {
 mod win {
     use super::*;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use std::ffi::OsStr;
+    use std::ffi::{c_void, OsStr};
+    use std::mem;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
@@ -190,12 +191,50 @@ mod win {
         SW_SHOW, WM_NCLBUTTONDOWN,
     };
 
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_ROUND: u32 = 2;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
     pub fn extract_hwnd(window: &slint::Window) -> Option<HWND> {
         let binding = window.window_handle();
         let handle = binding.window_handle().ok()?;
         match handle.as_raw() {
             RawWindowHandle::Win32(h) => Some(h.hwnd.get() as HWND),
             _ => None,
+        }
+    }
+
+    /// 为无边框主窗口应用 Win11 原生圆角、阴影与主题边框色（Win10 安全无操作）
+    pub fn apply_main_window_dwm_style(window: &slint::Window, dark_mode: bool) {
+        let Some(hwnd) = extract_hwnd(window) else {
+            return;
+        };
+        let corner = DWMWCP_ROUND;
+        // COLORREF 格式 0x00BBGGRR：日间 #E4E4E7 / 夜间 #27272A
+        let border_color: u32 = if dark_mode { 0x002A_2727 } else { 0x00E7_E4E4 };
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner as *const u32).cast(),
+                mem::size_of::<u32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&border_color as *const u32).cast(),
+                mem::size_of::<u32>() as u32,
+            );
         }
     }
 
@@ -542,6 +581,7 @@ mod win {
 #[cfg(not(target_os = "windows"))]
 mod win {
     use super::*;
+    pub fn apply_main_window_dwm_style(_window: &slint::Window, _dark_mode: bool) {}
     pub fn is_hwnd_ready(_window: &slint::Window) -> bool {
         true
     }
@@ -575,8 +615,9 @@ mod win {
 }
 
 pub use win::{
-    apply_hwnd_geometry, bring_to_front, capture_and_save, detect_system_dark_mode, is_hwnd_ready,
-    is_maximized, minimize_window, preset_initial_size, start_drag, toggle_maximize,
+    apply_hwnd_geometry, apply_main_window_dwm_style, bring_to_front, capture_and_save,
+    detect_system_dark_mode, is_hwnd_ready, is_maximized, minimize_window, preset_initial_size,
+    start_drag, toggle_maximize,
 };
 
 #[cfg(test)]

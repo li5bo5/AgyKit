@@ -1,5 +1,7 @@
 /target
 /release-portable
 /.agents
+/.workbuddy
+/审计报告
 /一键打包exe.bat
 *.log

@@ -18,7 +18,7 @@ export component AccountCard inherits Rectangle {
     callback switch-clicked(string);
     callback country-clicked(string);
     callback toggle-enabled-clicked(string, bool);
-    callback label-picker-clicked(string, string, string, string, bool);
+    callback label-picker-clicked(string);
     callback drag-started(string, int, length, length, length, length);
     callback drag-pointer-moved(string, length, length);
     callback drag-released();
@@ -269,13 +269,7 @@ export component AccountCard inherits Rectangle {
                                 enabled: !root.is-ghost;
                                 mouse-cursor: pointer;
                                 clicked => {
-                                    root.label-picker-clicked(
-                                        account.id,
-                                        account.email,
-                                        account.display-label,
-                                        account.label-hint,
-                                        account.label-verified
-                                    );
+                                    root.label-picker-clicked(account.id);
                                 }
                             }
                         }

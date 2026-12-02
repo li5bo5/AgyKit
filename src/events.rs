@@ -60,6 +60,16 @@ pub fn register_event_handler(handler: EventHandler) {
     }
 }
 
+fn is_command_event(event: &AppEvent) -> bool {
+    matches!(
+        event,
+        AppEvent::ShowMainWindow
+            | AppEvent::SwitchFromCli { .. }
+            | AppEvent::LaunchAntigravity
+            | AppEvent::QuitRequested
+    )
+}
+
 /// 广播应用事件（注册处理器前暂存缓冲，防止启动阶段丢事件）
 pub fn emit(event: AppEvent) {
     let handler = match bus().lock() {
@@ -69,6 +79,16 @@ pub fn emit(event: AppEvent) {
             } else {
                 if guard.pending.len() < 64 {
                     guard.pending.push(event);
+                } else {
+                    eprintln!("[EventBus] 启动早期事件缓冲已满(64)");
+                    if is_command_event(&event) {
+                        if let Some(pos) = guard.pending.iter().position(|e| !is_command_event(e)) {
+                            guard.pending.remove(pos);
+                        } else {
+                            guard.pending.remove(0);
+                        }
+                        guard.pending.push(event);
+                    }
                 }
                 return;
             }

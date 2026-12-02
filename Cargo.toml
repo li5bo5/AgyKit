@@ -1,6 +1,6 @@
 [package]
 name = "agy-kit"
-version = "1.1.0"
+version = "1.1.2"
 description = "AgyKit - 纯 Rust + Slint 原生 Antigravity 账号管理与顶栏状态助手"
 authors = ["AgyKit"]
 license = "AGPL-3.0-only"
@@ -28,10 +28,10 @@ open = "5"
 
 # 核心业务依赖
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 chrono = "0.4"
 dirs = "5.0"
-reqwest = { version = "0.12", features = ["json", "gzip", "deflate", "socks", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["charset", "http2", "json", "gzip", "deflate", "socks", "rustls-tls-native-roots"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "time"] }
 tracing-appender = "0.2"

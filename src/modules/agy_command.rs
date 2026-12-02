@@ -601,7 +601,7 @@ pub fn sync_global_account_command_files(enabled: bool) -> Result<(), String> {
 
     if !enabled {
         if let Some(updated_json) = update_hooks_json_content(existing_hooks.as_deref(), None)? {
-            crate::modules::atomic_write::write_string_atomic(&hooks_path, &updated_json)
+            crate::modules::atomic_write::write_string_atomic_no_backup(&hooks_path, &updated_json)
                 .map_err(|e| format!("更新 hooks.json 摘除 /account Hook 失败: {}", e))?;
             crate::modules::logger::log_info("[AgyCommand] 已从 hooks.json 摘除 agykit-account 项");
         }
@@ -622,7 +622,7 @@ pub fn sync_global_account_command_files(enabled: bool) -> Result<(), String> {
         .map(|s| s == desired_wrapper)
         .unwrap_or(false);
     if !wrapper_matches {
-        crate::modules::atomic_write::write_string_atomic(&wrapper_path, &desired_wrapper)
+        crate::modules::atomic_write::write_string_atomic_no_backup(&wrapper_path, &desired_wrapper)
             .map_err(|e| format!("写入 agykit-hook.cmd 失败: {}", e))?;
         crate::modules::logger::log_info(&format!(
             "[AgyCommand] 已同步固定 Hook 转发脚本: {} -> {}",
@@ -635,7 +635,7 @@ pub fn sync_global_account_command_files(enabled: bool) -> Result<(), String> {
     if let Some(updated_json) =
         update_hooks_json_content(existing_hooks.as_deref(), Some(&wrapper_str))?
     {
-        crate::modules::atomic_write::write_string_atomic(&hooks_path, &updated_json)
+        crate::modules::atomic_write::write_string_atomic_no_backup(&hooks_path, &updated_json)
             .map_err(|e| format!("写入 hooks.json 失败: {}", e))?;
         crate::modules::logger::log_info(&format!(
             "[AgyCommand] 已同步全局 hooks.json ({}): {}",

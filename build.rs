@@ -27,7 +27,7 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon.ico");
         res.set("ProductName", "AgyKit");
-        res.set("FileDescription", "AgyKit - Antigravity 账号管理与底栏状态助手");
+        res.set("FileDescription", "AgyKit - Antigravity 账号管理与顶栏状态助手");
         res.compile().expect("嵌入 Windows 图标资源失败");
     }
 }

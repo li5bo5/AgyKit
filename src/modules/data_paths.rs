@@ -50,26 +50,51 @@ fn same_directory(left: &Path, right: &Path) -> bool {
     }
 }
 
+fn is_symlink_or_reparse_point(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 fn select_root(base: &Path) -> Result<RootSelection, String> {
     let current = base.join(DATA_DIR);
     let legacy = base.join(LEGACY_DATA_DIR);
     // symlink_metadata 可检测失效链接，防止将其误判为全新安装并覆盖空目录
     let current_metadata = metadata_if_present(&current)?;
     let legacy_metadata = metadata_if_present(&legacy)?;
-    if legacy_metadata.is_some() {
+    if let Some(ref meta) = legacy_metadata {
         if !legacy.is_dir() {
-            return Err(format!("旧数据目录不可用: {}", legacy.display()));
-        }
-        if current_metadata.is_some() && same_directory(&current, &legacy) {
+            if is_symlink_or_reparse_point(meta)
+                && fs::remove_dir(&legacy)
+                    .or_else(|_| fs::remove_file(&legacy))
+                    .is_ok()
+            {
+                // 失效悬空目录链接已自愈清理，平滑回退到新数据目录
+            } else {
+                return Err(format!("旧数据目录不可用: {}", legacy.display()));
+            }
+        } else {
+            if current_metadata.is_some() && same_directory(&current, &legacy) {
+                return Ok(RootSelection {
+                    path: current,
+                    compatibility: None,
+                });
+            }
             return Ok(RootSelection {
-                path: current,
-                compatibility: None,
+                path: legacy.clone(),
+                compatibility: Some((current, legacy)),
             });
         }
-        return Ok(RootSelection {
-            path: legacy.clone(),
-            compatibility: Some((current, legacy)),
-        });
     }
     if current_metadata.is_some() && !current.is_dir() {
         return Err(format!("数据目录不可用: {}", current.display()));

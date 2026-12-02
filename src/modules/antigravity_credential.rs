@@ -42,6 +42,7 @@ extern "system" {
 const CRED_TYPE_GENERIC: u32 = 1;
 const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
 const ERROR_NOT_FOUND: i32 = 1168;
+const CRED_MAX_CREDENTIAL_BLOB_SIZE: usize = 2560;
 
 #[derive(serde::Serialize)]
 struct AntigravityCredentialToken {
@@ -107,7 +108,10 @@ fn parse_antigravity_system_credential(
     Ok(AntigravitySystemCredential { refresh_token })
 }
 
-fn build_antigravity_credential_payload(account: &Account) -> Result<String, String> {
+fn build_antigravity_credential_payload_inner(
+    account: &Account,
+    include_id_token: bool,
+) -> Result<String, String> {
     let expiry = chrono::DateTime::from_timestamp(account.token.expiry_timestamp, 0)
         .unwrap_or_else(chrono::Utc::now)
         .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
@@ -120,9 +124,26 @@ fn build_antigravity_credential_payload(account: &Account) -> Result<String, Str
             expiry,
         },
         auth_method: "consumer".to_string(),
-        id_token: account.token.id_token.clone(),
+        id_token: if include_id_token {
+            account.token.id_token.clone()
+        } else {
+            None
+        },
     })
     .map_err(|e| format!("序列化 Antigravity 系统凭据失败: {}", e))
+}
+
+fn build_antigravity_credential_payload(account: &Account) -> Result<String, String> {
+    let payload = build_antigravity_credential_payload_inner(account, true)?;
+    if payload.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE && account.token.id_token.is_some() {
+        crate::modules::logger::log_warn(&format!(
+            "[Antigravity 2.0] 兼容系统凭据体积 ({} 字节) 超出 {} 字节上限，自动省略可选 id_token 重试",
+            payload.len(),
+            CRED_MAX_CREDENTIAL_BLOB_SIZE
+        ));
+        return build_antigravity_credential_payload_inner(account, false);
+    }
+    Ok(payload)
 }
 
 fn initialized_cli_session_path(
@@ -333,6 +354,13 @@ fn write_antigravity_system_payload(payload_json: &str) -> Result<(), String> {
         .chain(std::iter::once(0))
         .collect();
     let secret = payload_json.as_bytes();
+    if secret.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE {
+        return Err(format!(
+            "系统凭据体积 ({} 字节) 超出 Windows Credential Manager {} 字节上限",
+            secret.len(),
+            CRED_MAX_CREDENTIAL_BLOB_SIZE
+        ));
+    }
 
     let credential = CredentialW {
         flags: 0,
@@ -418,4 +446,27 @@ pub fn read_antigravity_system_credential() -> Result<Option<AntigravitySystemCr
         return Ok(None);
     };
     parse_antigravity_system_credential(&secret).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{Account, TokenData};
+
+    #[test]
+    fn oversize_id_token_is_trimmed_to_fit_windows_credential_limit() {
+        let mut token = TokenData::new(
+            "access_123".to_string(),
+            "1//refresh_456".to_string(),
+            3600,
+            Some("user@example.com".to_string()),
+            None,
+            None,
+        );
+        token.id_token = Some("x".repeat(3000));
+        let acc = Account::new("id1".to_string(), "user@example.com".to_string(), token);
+        let payload = build_antigravity_credential_payload(&acc).expect("should build trimmed payload");
+        assert!(payload.len() <= CRED_MAX_CREDENTIAL_BLOB_SIZE);
+        assert!(!payload.contains("id_token"));
+    }
 }

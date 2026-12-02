@@ -19,15 +19,16 @@ mod win {
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, HANDLE,
         INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{ReadFile, PIPE_ACCESS_INBOUND};
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe,
+        PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+        PIPE_WAIT,
     };
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId, OpenMutexW};
@@ -116,10 +117,14 @@ mod win {
         }
         let pipe_name = session_pipe_name();
         if already_exists {
+            let needs_foreground = agy_command::parse_switch_account_arg(args).is_none()
+                && !args.iter().any(|arg| arg == LAUNCH_ANTIGRAVITY_ARG);
             unsafe {
                 CloseHandle(handle);
-                // 允许已运行的主实例顺利将窗口置顶
-                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                // 仅在需要唤醒主窗口时才放宽前台权限，后台切号/跟随启动不放宽
+                if needs_foreground {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                }
             }
             if let Err(err) = forward_args_to_existing(&pipe_name, args) {
                 logger::log_warn(&format!("[SingleInstance] 转发参数给已有实例失败: {}", err));
@@ -168,13 +173,36 @@ mod win {
         let pipe = pipe_raw as HANDLE;
         let mut data = Vec::new();
         let mut buf = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(2);
         loop {
+            let mut avail: u32 = 0;
+            let peek_ok = unsafe {
+                PeekNamedPipe(
+                    pipe,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut avail,
+                    ptr::null_mut(),
+                )
+            };
+            if peek_ok == 0 {
+                break;
+            }
+            if avail == 0 {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+                continue;
+            }
+            let to_read = (avail as usize).min(buf.len()) as u32;
             let mut read_bytes: u32 = 0;
             let ok = unsafe {
                 ReadFile(
                     pipe,
                     buf.as_mut_ptr(),
-                    buf.len() as u32,
+                    to_read,
                     &mut read_bytes,
                     ptr::null_mut(),
                 )

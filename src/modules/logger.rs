@@ -3,7 +3,7 @@ use chrono::{DateTime, Duration, Local};
 use regex::{Captures, Regex};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use tracing::{error, info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
@@ -11,13 +11,13 @@ use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, Env
 const APP_LOG_FILE_PREFIX: &str = "app.log";
 const LOG_RETENTION_DAYS: i64 = 3;
 
-static LOG_GUARD: OnceLock<WorkerGuard> = OnceLock::new();
+static LOG_GUARD: OnceLock<Mutex<Option<WorkerGuard>>> = OnceLock::new();
 static EMAIL_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b")
         .expect("email regex should be valid")
 });
 static TG_BOT_TOKEN_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b\d{6,15}:[A-Za-z0-9_\-]{20,}\b").expect("tg token regex should be valid")
+    Regex::new(r"(?i)(?:bot)?\d{6,15}:[A-Za-z0-9_\-]{20,}").expect("tg token regex should be valid")
 });
 
 struct LocalTimer;
@@ -152,7 +152,9 @@ pub fn init_logger() {
         .with(app_file_layer)
         .try_init();
 
-    let _ = LOG_GUARD.set(app_guard);
+    if let Ok(mut guard) = LOG_GUARD.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some(app_guard);
+    }
 
     info!("日志系统已完成初始化");
 
@@ -160,6 +162,15 @@ pub fn init_logger() {
     std::thread::spawn(move || {
         cleanup_expired_logs(&log_dir);
     });
+}
+
+/// 进程退出前主动释放非阻塞日志守卫，确保尾部缓冲日志全部落盘
+pub fn shutdown_logger() {
+    if let Some(lock) = LOG_GUARD.get() {
+        if let Ok(mut guard) = lock.lock() {
+            let _ = guard.take();
+        }
+    }
 }
 
 /// 读取最新日志文件末尾 N 行（用于 Telegram `/logs` 与切号失败诊断回传，已自动脱敏）
@@ -250,5 +261,25 @@ fn mask_domain_head(head: &str) -> String {
         1 => "*".to_string(),
         2 => format!("{}*", chars[0]),
         _ => format!("{}***{}", chars[0], chars[chars.len() - 1]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_message_masks_telegram_bot_url_and_raw_token() {
+        let url_err = "轮询网络异常: error sending request for url (https://api.telegram.org/bot841234567:AAHxyz_1234567890abcdefghi/getUpdates?timeout=25)";
+        let cleaned = sanitize_message(url_err);
+        assert!(!cleaned.contains("841234567"));
+        assert!(!cleaned.contains("AAHxyz_1234567890abcdefghi"));
+        assert!(cleaned.contains("<tg_bot_token>"));
+
+        let raw_tok = "token=841234567:AAHxyz_1234567890abcdefghi user=alice@gmail.com";
+        let cleaned_raw = sanitize_message(raw_tok);
+        assert!(!cleaned_raw.contains("841234567"));
+        assert!(!cleaned_raw.contains("alice@gmail.com"));
+        assert!(cleaned_raw.contains("<tg_bot_token>"));
     }
 }

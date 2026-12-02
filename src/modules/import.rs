@@ -84,6 +84,7 @@ pub async fn import_from_local_logic() -> Result<Account, String> {
             initial_quota,
             None,
             None,
+            Some(true),
             true,
         )?;
         modules::account::update_account_auth_snapshot(&account.id, full_snapshot.clone())?;
@@ -202,13 +203,11 @@ pub fn apply_backup_restore(
             acc.quota.clone(),
             acc.custom_label.clone(),
             acc.notes.clone(),
+            Some(acc.enabled),
             false,
         )?;
         if let Some(snap) = acc.auth_snapshot.clone() {
             modules::account::update_account_auth_snapshot(&saved.id, snap)?;
-        }
-        if !acc.enabled {
-            let _ = modules::account::set_account_enabled(&saved.id, false);
         }
 
         if is_duplicate {

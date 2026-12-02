@@ -218,7 +218,7 @@ async fn send_plain_message(token: &str, chat_id: i64, text: &str) -> Result<(),
             }))
             .send()
             .await
-            .map_err(|e| format!("网络错误: {}", e))?;
+            .map_err(|e| format!("网络错误: {}", e.without_url()))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -248,7 +248,7 @@ async fn fetch_updates(
         .timeout(Duration::from_secs(timeout_secs + 15))
         .send()
         .await
-        .map_err(|e| format!("轮询网络异常: {}", e))?;
+        .map_err(|e| format!("轮询网络异常: {}", e.without_url()))?;
 
     if !resp.status().is_success() {
         let status = resp.status();

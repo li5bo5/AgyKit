@@ -106,7 +106,7 @@ pub fn sync_app_storage_onboarding_to_path(path: &Path, account: &Account) -> Re
     }
     let serialized = serde_json::to_string(&serde_json::Value::Object(map))
         .map_err(|e| format!("序列化 app_storage.json 失败: {}", e))?;
-    crate::modules::atomic_write::write_string_atomic(path, &serialized)
+    crate::modules::atomic_write::write_string_atomic_no_backup(path, &serialized)
 }
 
 /// 恢复 `app_storage.json` 中引导校验键的原值（保留期间其它字段无损）
@@ -136,7 +136,7 @@ pub fn restore_app_storage_onboarding_snapshot(
     }
     let serialized = serde_json::to_string(&serde_json::Value::Object(map))
         .map_err(|e| format!("序列化回滚 app_storage.json 失败: {}", e))?;
-    crate::modules::atomic_write::write_string_atomic(path, &serialized)
+    crate::modules::atomic_write::write_string_atomic_no_backup(path, &serialized)
 }
 
 /// `state.vscdb` 认证相关键值快照（用于原生登录捕获取消、切号异常回滚与黑盒状态持久化）
@@ -173,14 +173,14 @@ impl StateDbAuthSnapshot {
 /// 捕获当前本机官方客户端三端完整黑盒登录态快照（系统凭据 + state.vscdb + app_storage.json）
 pub fn capture_full_client_auth_snapshot() -> Result<crate::models::ClientAuthSnapshot, String> {
     let desktop = crate::modules::antigravity_credential::capture_desktop_credential_snapshot()?;
-    let db_snap = crate::modules::antigravity_paths::legacy_state_db_path()
-        .ok()
-        .and_then(|p| capture_state_db_auth_snapshot(&p).ok())
-        .unwrap_or_default();
-    let app_snap = crate::modules::antigravity_paths::app_storage_json_path()
-        .ok()
-        .and_then(|p| capture_app_storage_onboarding_snapshot(&p).ok())
-        .unwrap_or_default();
+    let db_snap = match crate::modules::antigravity_paths::legacy_state_db_path() {
+        Ok(p) => capture_state_db_auth_snapshot(&p)?,
+        Err(_) => StateDbAuthSnapshot::default(),
+    };
+    let app_snap = match crate::modules::antigravity_paths::app_storage_json_path() {
+        Ok(p) => capture_app_storage_onboarding_snapshot(&p)?,
+        Err(_) => AppStorageOnboardingSnapshot::default(),
+    };
 
     let encode_opt = |bytes: &Option<Vec<u8>>| -> Option<String> {
         bytes
@@ -322,10 +322,10 @@ pub fn clear_state_db_auth(db_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 将备份的 `state.vscdb` 认证键值快照事务写回
-pub fn restore_state_db_auth_snapshot(
+fn restore_state_db_auth_snapshot_internal(
     db_path: &Path,
     snapshot: &StateDbAuthSnapshot,
+    ensure_onboarding: bool,
 ) -> Result<(), String> {
     if !db_path.is_file() {
         return Ok(());
@@ -341,9 +341,24 @@ pub fn restore_state_db_auth_snapshot(
         ENTERPRISE_PREF_KEY,
         snapshot.enterprise_preferences.as_deref(),
     )?;
+    if ensure_onboarding {
+        tx.execute(
+            "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)",
+            [ONBOARDING_KEY, "true"],
+        )
+        .map_err(|e| format!("写入 Onboarding 标记失败: {}", e))?;
+    }
     tx.commit()
         .map_err(|e| format!("提交还原认证态事务失败: {}", e))?;
     Ok(())
+}
+
+/// 将备份的 `state.vscdb` 认证键值快照事务写回
+pub fn restore_state_db_auth_snapshot(
+    db_path: &Path,
+    snapshot: &StateDbAuthSnapshot,
+) -> Result<(), String> {
+    restore_state_db_auth_snapshot_internal(db_path, snapshot, false)
 }
 
 /// 从 `state.vscdb` 读取当前写入的 userStatus 邮箱（供切号健康检查核对）
@@ -361,12 +376,7 @@ pub fn read_state_db_user_email(db_path: &Path) -> Option<String> {
 pub fn inject_account_token_to_path(db_path: &Path, account: &Account) -> Result<String, String> {
     if let Some(ref snap) = account.auth_snapshot {
         if let Some(db_snap) = StateDbAuthSnapshot::from_client_auth_snapshot(snap) {
-            restore_state_db_auth_snapshot(db_path, &db_snap)?;
-            let conn = open_state_db(db_path)?;
-            let _ = conn.execute(
-                "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)",
-                [ONBOARDING_KEY, "true"],
-            );
+            restore_state_db_auth_snapshot_internal(db_path, &db_snap, true)?;
             crate::modules::logger::log_info(&format!(
                 "[DB] 已原样事务还原 state.vscdb 黑盒认证快照: {}",
                 account.email

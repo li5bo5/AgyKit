@@ -143,10 +143,11 @@ impl ExhaustedQuotaTarget {
     }
 }
 
-/// 自动切号优选候选结果（附带可读决策原因，供日志与 Telegram 通知展示）
+/// 自动切号优选候选结果（轻量结构，避免克隆整包凭据快照，附带可读决策原因）
 #[derive(Debug, Clone)]
 pub struct AutoRotateSelection {
-    pub account: crate::models::Account,
+    pub account_id: String,
+    pub account_email: String,
     pub target: ExhaustedQuotaTarget,
     pub reason: String,
 }
@@ -306,7 +307,8 @@ pub fn select_best_auto_rotate_candidate(
             best = Some((
                 key,
                 AutoRotateSelection {
-                    account: acc.clone(),
+                    account_id: acc.id.clone(),
+                    account_email: acc.email.clone(),
                     target,
                     reason,
                 },
@@ -899,6 +901,6 @@ mod tests {
             now,
         )
         .expect("should pick pro_soon_wk");
-        assert_eq!(picked.account.id, "pro_soon_wk");
+        assert_eq!(picked.account_id, "pro_soon_wk");
     }
 }

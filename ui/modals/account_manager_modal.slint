@@ -76,14 +76,14 @@ export component AccountManagerModal inherits Rectangle {
                         Text {
                             text: "账号管理";
                             font-size: 14px;
-                            font-weight: 700;
+                            font-weight: 600;
                             color: Theme.text;
                             vertical-alignment: center;
                         }
                         if accounts.length > 0 : Text {
                             text: "(" + accounts.length + ")";
                             font-size: 12px;
-                            font-weight: 500;
+                            font-weight: 400;
                             color: Theme.text-muted;
                             vertical-alignment: center;
                         }
@@ -92,7 +92,7 @@ export component AccountManagerModal inherits Rectangle {
                     Rectangle {
                         width: 24px;
                         height: 24px;
-                        border-radius: 5px;
+                        border-radius: 12px;
                         background: close-ta.has-hover ? Theme.hover : transparent;
                         Text {
                             text: "×";

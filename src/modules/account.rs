@@ -35,6 +35,7 @@ const ACCOUNTS_DIR: &str = "accounts";
 struct ListAccountsCacheEntry {
     cached_at: Instant,
     accounts: Vec<Account>,
+    current_account_id: Option<String>,
 }
 
 fn invalidate_list_accounts_cache() {
@@ -57,11 +58,42 @@ fn read_list_accounts_cache() -> Option<Vec<Account>> {
     Some(entry.accounts.clone())
 }
 
-fn write_list_accounts_cache(accounts: &[Account]) {
+fn read_cached_current_account_id() -> Option<Option<String>> {
+    let Ok(cache) = LIST_ACCOUNTS_CACHE.lock() else {
+        return None;
+    };
+    let entry = cache.as_ref()?;
+    if entry.cached_at.elapsed() > Duration::from_millis(LIST_ACCOUNTS_CACHE_TTL_MS) {
+        return None;
+    }
+    Some(entry.current_account_id.clone())
+}
+
+fn read_cached_current_account() -> Option<Option<Account>> {
+    let Ok(cache) = LIST_ACCOUNTS_CACHE.lock() else {
+        return None;
+    };
+    let entry = cache.as_ref()?;
+    if entry.cached_at.elapsed() > Duration::from_millis(LIST_ACCOUNTS_CACHE_TTL_MS) {
+        return None;
+    }
+    match entry.current_account_id.as_deref() {
+        None => Some(None),
+        Some(cid) => entry
+            .accounts
+            .iter()
+            .find(|a| a.id == cid)
+            .cloned()
+            .map(Some),
+    }
+}
+
+fn write_list_accounts_cache(accounts: &[Account], current_account_id: Option<String>) {
     if let Ok(mut cache) = LIST_ACCOUNTS_CACHE.lock() {
         *cache = Some(ListAccountsCacheEntry {
             cached_at: Instant::now(),
             accounts: accounts.to_vec(),
+            current_account_id,
         });
     }
 }
@@ -415,7 +447,7 @@ pub fn list_accounts() -> Result<Vec<Account>, String> {
         ));
     }
 
-    write_list_accounts_cache(&accounts);
+    write_list_accounts_cache(&accounts, index.current_account_id.clone());
     Ok(accounts)
 }
 
@@ -515,7 +547,8 @@ fn find_matching_account_id(
     Ok(None)
 }
 
-/// 添加或更新账号（支持一并写入初始配额、标签、备注以及设为当前活跃热账号）
+/// 添加或更新账号（支持一并写入初始配额、标签、备注、启用状态以及设为当前活跃热账号）
+#[allow(clippy::too_many_arguments)]
 pub fn upsert_account_full(
     email: String,
     name: Option<String>,
@@ -523,6 +556,7 @@ pub fn upsert_account_full(
     initial_quota: Option<QuotaData>,
     custom_label: Option<String>,
     notes: Option<String>,
+    enabled: Option<bool>,
     set_as_current: bool,
 ) -> Result<Account, String> {
     let email = email.trim().to_string();
@@ -561,6 +595,9 @@ pub fn upsert_account_full(
     } else {
         Account::new(build_account_storage_id(&email), email.clone(), token)
     };
+    if let Some(en) = enabled {
+        account.enabled = en;
+    }
     if name.is_some() {
         account.name = name;
     }
@@ -578,6 +615,7 @@ pub fn upsert_account_full(
         }
     }
     if set_as_current {
+        account.enabled = true;
         account.last_switched_at = Some(account.last_used);
     }
     save_account(&account)?;
@@ -594,14 +632,14 @@ pub fn upsert_account_full(
             last_used: account.last_used,
         });
     }
-    if set_as_current || index.current_account_id.is_none() {
+    if set_as_current {
         index.current_account_id = Some(account.id.clone());
     }
     save_account_index(&index)?;
     Ok(account)
 }
 
-/// 删除账号
+/// 删除账号（同步清理详情主文件与 `.json.bak` 残留密文快照）
 pub fn delete_account(account_id: &str) -> Result<(), String> {
     let _lock = ACCOUNT_INDEX_LOCK
         .lock()
@@ -627,6 +665,14 @@ pub fn delete_account(account_id: &str) -> Result<(), String> {
     if account_path.exists() {
         crate::modules::atomic_write::remove_file_locked(&account_path)
             .map_err(|e| format!("删除账号文件失败: {}", e))?;
+    }
+    let backup_path = accounts_dir.join(format!("{}.json.bak", account_id));
+    if let Err(err) = crate::modules::atomic_write::remove_file_locked(&backup_path) {
+        modules::logger::log_warn(&format!(
+            "[Account] 删除账号备份残留失败: path={}, err={}",
+            backup_path.display(),
+            err
+        ));
     }
 
     Ok(())
@@ -663,14 +709,20 @@ pub fn reorder_accounts(account_ids: &[String]) -> Result<(), String> {
     save_account_index(&index)
 }
 
-/// 获取当前账号 ID
+/// 获取当前账号 ID（优先命中 2.5s 内存缓存，避免高频重复读盘）
 pub fn get_current_account_id() -> Result<Option<String>, String> {
+    if let Some(cached) = read_cached_current_account_id() {
+        return Ok(cached);
+    }
     let index = load_account_index()?;
     Ok(index.current_account_id)
 }
 
-/// 获取当前激活账号
+/// 获取当前激活账号（优先命中 2.5s 内存缓存，避免重复读索引与二次解密）
 pub fn get_current_account() -> Result<Option<Account>, String> {
+    if let Some(cached) = read_cached_current_account() {
+        return Ok(cached);
+    }
     if let Some(id) = get_current_account_id()? {
         let account = load_account(&id)?;
         Ok(Some(account))

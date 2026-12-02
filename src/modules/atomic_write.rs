@@ -175,6 +175,45 @@ pub fn write_string_atomic(path: &Path, content: &str) -> Result<(), String> {
     write_string_atomic_internal(path, content, true)
 }
 
+/// 原子替换目标文件且不生成 `.bak`（适用于外部官方客户端目录，如 `app_storage.json` / `hooks.json`，顺手清理历史残留 `.bak`）
+pub fn write_string_atomic_no_backup(path: &Path, content: &str) -> Result<(), String> {
+    let lock = path_write_lock(path)?;
+    let _guard = lock.lock().map_err(|_| "文件写入锁已损坏".to_string())?;
+    write_string_atomic_internal(path, content, false)?;
+    let _ = remove_secret_backup(path);
+    Ok(())
+}
+
+/// 清理指定目录下超过指定时长的崩溃残留 `.*.tmp.*` 临时文件
+pub fn cleanup_stale_temp_files(dir: &Path, max_age: std::time::Duration) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with('.') || !name.contains(".tmp.") {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age >= max_age)
+            && fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Read, merge and replace under the same path lock used by ordinary writers.
 pub(crate) fn update_string_atomic<F>(path: &Path, build_content: F) -> Result<(), String>
 where
@@ -365,5 +404,25 @@ mod tests {
             fs::read_to_string(&path).expect("current should remain unchanged"),
             r#"{"version":1}"#
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_string_atomic_no_backup_skips_and_cleans_bak_and_cleanup_removes_stale_tmp() {
+        let dir = make_temp_dir("atomic_write_no_bak");
+        let path = dir.join("hooks.json");
+        let bak = build_backup_path(&path).expect("backup path");
+        fs::write(&bak, r#"{"old":1}"#).expect("seed legacy bak");
+
+        super::write_string_atomic_no_backup(&path, r#"{"new":2}"#).expect("write no bak");
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"new":2}"#);
+        assert!(!bak.exists());
+
+        let stale_tmp = dir.join(".hooks.json.tmp.1234.9999.atomic");
+        fs::write(&stale_tmp, "partial").expect("write stale tmp");
+        let removed = super::cleanup_stale_temp_files(&dir, std::time::Duration::ZERO);
+        assert_eq!(removed, 1);
+        assert!(!stale_tmp.exists());
+        let _ = fs::remove_dir_all(dir);
     }
 }
