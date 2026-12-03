@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::sync::Notify;
 
 #[derive(Debug, Clone, Serialize)]
@@ -23,11 +23,13 @@ pub struct CapsuleRuntimeStatus {
     pub hub_connected: bool,
 }
 
-/// 顶栏 5 项原生跟随悬浮窗实时展示快照（纯展示，不含额度圆与下拉切号）
+/// 顶栏 6 项原生跟随悬浮窗实时展示快照（纯当前对话指标 + Antigravity 当前真实登录账号）
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FloatingBarSnapshot {
     pub compact_count: u32,
     pub context_pct_text: String,
+    /// 当前活跃对话最近一次有效模型回复的 Unix 秒级时间戳（None 表示尚无缓存）
+    pub cache_updated_epoch_sec: Option<u64>,
     pub tps_text: String,
     /// 当前账号缩写（前 2 字符 + "**" + 后 2 字符，仅用于顶栏统一长度展示）
     pub account_short_name: String,
@@ -59,11 +61,11 @@ struct ConversationSnapshot {
     max_context_tokens: u64,
     compact_count: u32,
     last_tps: f64,
+    cache_updated_epoch_sec: Option<u64>,
 }
 
-type SpeedSample = (f64, u64, f64);
-type GlobalTpsDbCacheMap = HashMap<PathBuf, (String, Vec<SpeedSample>)>;
 type LastQuotaSyncRecord = (Instant, String, String, bool);
+type SummaryActiveConvCache = Option<(String, Option<String>)>;
 
 #[derive(Default)]
 struct ServiceRuntimeState {
@@ -84,8 +86,7 @@ static NATIVE_LOGIN_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RUNTIME_STATE: OnceLock<Mutex<ServiceRuntimeState>> = OnceLock::new();
 static WAKE_NOTIFY: OnceLock<Notify> = OnceLock::new();
 static CONV_CACHE: OnceLock<Mutex<HashMap<String, (String, ConversationSnapshot)>>> = OnceLock::new();
-static GLOBAL_TPS_DB_CACHE: OnceLock<Mutex<GlobalTpsDbCacheMap>> = OnceLock::new();
-static GLOBAL_TPS_1H_CACHE: OnceLock<Mutex<Option<(Instant, f64)>>> = OnceLock::new();
+static SUMMARY_ACTIVE_CONV_CACHE: OnceLock<Mutex<SummaryActiveConvCache>> = OnceLock::new();
 static VERIFIED_LS_EMAIL: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
 static LAST_QUOTA_SYNC: OnceLock<Mutex<Option<LastQuotaSyncRecord>>> = OnceLock::new();
 static LAST_QUOTA_UNALIGNED_ATTEMPT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
@@ -189,33 +190,59 @@ pub fn get_latest_floating_bar_snapshot() -> FloatingBarSnapshot {
 }
 
 fn default_floating_bar_snapshot() -> FloatingBarSnapshot {
-    let (short_name, label) = resolve_current_account_bar_display();
+    let (short_name, label) = resolve_current_account_bar_display(false);
     FloatingBarSnapshot {
         compact_count: 0,
         context_pct_text: "0%".to_string(),
+        cache_updated_epoch_sec: None,
         tps_text: "-- tok/s".to_string(),
         account_short_name: short_name,
         account_label: label,
     }
 }
 
-fn resolve_current_account_bar_display() -> (String, String) {
-    let Ok(accounts) = crate::modules::list_accounts() else {
+fn resolve_bar_account_display_from_sources(
+    live_email: Option<&str>,
+    accounts: &[crate::models::Account],
+    current_account_id: Option<&str>,
+) -> (String, String) {
+    let label_states = crate::modules::quota::resolve_account_label_states(accounts);
+    if let Some(email) = live_email.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(matched) = accounts
+            .iter()
+            .find(|a| a.email.eq_ignore_ascii_case(email))
+        {
+            let label = label_states
+                .get(&matched.id)
+                .map(|s| s.display_label.clone())
+                .unwrap_or_else(|| "Free".to_string());
+            return (format_masked_account_name(&matched.email), label);
+        }
+        return (format_masked_account_name(email), String::new());
+    }
+    let Some(cur) = current_account_id.and_then(|cid| accounts.iter().find(|a| a.id == cid)) else {
         return ("--".to_string(), String::new());
     };
-    let current_id = crate::modules::get_current_account_id().ok().flatten();
-    let Some(cur) = current_id
-        .as_deref()
-        .and_then(|cid| accounts.iter().find(|a| a.id == cid))
-    else {
-        return ("--".to_string(), String::new());
-    };
-    let label_states = crate::modules::quota::resolve_account_label_states(&accounts);
     let label = label_states
         .get(&cur.id)
         .map(|s| s.display_label.clone())
         .unwrap_or_else(|| "Free".to_string());
     (format_masked_account_name(&cur.email), label)
+}
+
+fn resolve_current_account_bar_display(prefer_live_client: bool) -> (String, String) {
+    let accounts = crate::modules::list_accounts().unwrap_or_default();
+    let current_id = crate::modules::get_current_account_id().ok().flatten();
+    let live_email = if prefer_live_client {
+        get_verified_ls_email_public().or_else(|| {
+            crate::modules::antigravity_paths::legacy_state_db_path()
+                .ok()
+                .and_then(|p| crate::modules::db::read_state_db_user_email(&p))
+        })
+    } else {
+        None
+    };
+    resolve_bar_account_display_from_sources(live_email.as_deref(), &accounts, current_id.as_deref())
 }
 
 /// 统一格式化四维运行状态（供本地 `/status` Hook 与 Telegram 共用）
@@ -610,7 +637,7 @@ fn parse_gen_row(data: &[u8]) -> Option<ParsedGenRow> {
     })
 }
 
-fn parse_step15_speed_sample(meta_bytes: &[u8]) -> Option<SpeedSample> {
+fn parse_step15_speed_sample(meta_bytes: &[u8]) -> Option<(u64, f64)> {
     let sm = parse_pb_map(meta_bytes);
     let t1_sec = pb_first_bytes(&sm, 1).map(parse_timestamp_sec).unwrap_or(0.0);
     let t7_sec = pb_first_bytes(&sm, 7).map(parse_timestamp_sec).unwrap_or(0.0);
@@ -630,7 +657,25 @@ fn parse_step15_speed_sample(meta_bytes: &[u8]) -> Option<SpeedSample> {
     } else {
         pb_first_varint(&u, 3).unwrap_or(0)
     };
-    (gen > 0).then_some((t7_sec, gen, dt))
+    (gen > 0).then_some((gen, dt))
+}
+
+/// 解析 `step_type = 15` 元数据中有效模型回复对应的服务端缓存刷新秒级时间戳。
+/// 仅当本次调用实际消耗输入/缓存 Token（`uncached_in + cached_in > 0`）时才视为刷新缓存，
+/// 避免断网或额度耗尽报错的步骤误重置 5 分钟缓存倒计时。
+fn parse_step15_cache_touch_sec(meta_bytes: &[u8]) -> Option<u64> {
+    let sm = parse_pb_map(meta_bytes);
+    let usage_b = pb_first_bytes(&sm, 9)?;
+    let u = parse_pb_map(usage_b);
+    let uncached_in = pb_first_varint(&u, 2).unwrap_or(0);
+    let cached_in = pb_first_varint(&u, 5).unwrap_or(0);
+    if uncached_in.saturating_add(cached_in) == 0 {
+        return None;
+    }
+    let t1_sec = pb_first_bytes(&sm, 1).map(parse_timestamp_sec).unwrap_or(0.0);
+    let t7_sec = pb_first_bytes(&sm, 7).map(parse_timestamp_sec).unwrap_or(0.0);
+    let anchor = if t7_sec > 0.0 { t7_sec } else { t1_sec };
+    (anchor > 0.0).then_some(anchor.floor() as u64)
 }
 
 fn aggregate_gen_rows_snapshot(
@@ -657,22 +702,6 @@ fn aggregate_gen_rows_snapshot(
         }
     }
     snap
-}
-
-fn compute_weighted_tps(samples: &[SpeedSample], cutoff_sec: f64) -> f64 {
-    let mut total_gen = 0u64;
-    let mut total_dt = 0.0f64;
-    for &(end_ts, gen_tokens, dt_sec) in samples {
-        if end_ts >= cutoff_sec && gen_tokens > 0 && dt_sec >= 0.05 {
-            total_gen = total_gen.saturating_add(gen_tokens);
-            total_dt += dt_sec;
-        }
-    }
-    if total_gen > 0 && total_dt >= 0.05 {
-        ((total_gen as f64 / total_dt) * 10.0).round() / 10.0
-    } else {
-        0.0
-    }
 }
 
 fn db_fingerprint(db_path: &Path) -> Option<String> {
@@ -725,6 +754,63 @@ fn resolve_conversation_db(conv_id: &str) -> Option<PathBuf> {
         .join("conversations")
         .join(format!("{}.db", conv_id));
     candidate.is_file().then_some(candidate)
+}
+
+/// 从 `conversation_summaries.db` 按用户最近输入时间提取顶层活跃对话候选（排除子代理与后台无用户输入任务）
+fn query_latest_user_input_conversation_ids_from_conn(conn: &Connection) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT conversation_id FROM conversation_summaries \
+         WHERE nesting_depth = 0 \
+           AND COALESCE(parent_conversation_id, '') = '' \
+           AND COALESCE(last_user_input_time, '') != '' \
+         ORDER BY last_user_input_time DESC, last_modified_time DESC \
+         LIMIT 5",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    rows.filter_map(|r| r.ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 只读定位用户最近发过消息的顶层对话 ID（受 `.db`/`.db-wal` 指纹缓存保护，彻底杜绝后台并行任务抢占顶栏）
+fn find_latest_user_input_conversation_id_sync() -> Option<String> {
+    let summary_db = dirs::home_dir()?
+        .join(".gemini")
+        .join("antigravity")
+        .join("conversation_summaries.db");
+    if !summary_db.is_file() {
+        return None;
+    }
+    let fp = db_fingerprint(&summary_db)?;
+
+    let cache = SUMMARY_ACTIVE_CONV_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_fp, cached_id)) = guard.as_ref() {
+            if cached_fp == &fp {
+                return cached_id.clone();
+            }
+        }
+    }
+
+    let conn = Connection::open_with_flags(
+        &summary_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(200));
+    let selected = query_latest_user_input_conversation_ids_from_conn(&conn)
+        .into_iter()
+        .find(|cid| resolve_conversation_db(cid).is_some());
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((fp, selected.clone()));
+    }
+    selected
 }
 
 fn find_most_recent_conversation_id_from_disk() -> Option<String> {
@@ -794,17 +880,25 @@ fn read_conversation_snapshot_sync(conv_id: &str) -> Option<(String, Conversatio
 
     let mut snap = aggregate_gen_rows_snapshot(&gen_rows, compact_count);
 
-    if snap.last_tps <= 0.0 {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT metadata FROM steps WHERE step_type = 15 AND metadata IS NOT NULL ORDER BY idx DESC LIMIT 1",
-        ) {
-            if let Ok(mut rows) = stmt.query([]) {
-                if let Ok(Some(row)) = rows.next() {
-                    if let Ok(meta_bytes) = row.get::<_, Vec<u8>>(0) {
-                        if let Some((_, gen, dt)) = parse_step15_speed_sample(&meta_bytes) {
-                            snap.last_tps = ((gen as f64 / dt) * 10.0).round() / 10.0;
-                        }
+    // 单次逆序主键读取最新 5 条模型响应元数据：同步提取最新有效缓存刷新时间戳与当前对话速率兜底
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT metadata FROM steps WHERE step_type = 15 AND metadata IS NOT NULL ORDER BY idx DESC LIMIT 5",
+    ) {
+        if let Ok(mut rows) = stmt.query([]) {
+            while let Ok(Some(row)) = rows.next() {
+                let Ok(meta_bytes) = row.get::<_, Vec<u8>>(0) else {
+                    continue;
+                };
+                if snap.cache_updated_epoch_sec.is_none() {
+                    snap.cache_updated_epoch_sec = parse_step15_cache_touch_sec(&meta_bytes);
+                }
+                if snap.last_tps <= 0.0 {
+                    if let Some((gen, dt)) = parse_step15_speed_sample(&meta_bytes) {
+                        snap.last_tps = ((gen as f64 / dt) * 10.0).round() / 10.0;
                     }
+                }
+                if snap.cache_updated_epoch_sec.is_some() && snap.last_tps > 0.0 {
+                    break;
                 }
             }
         }
@@ -817,104 +911,6 @@ fn read_conversation_snapshot_sync(conv_id: &str) -> Option<(String, Conversatio
         guard.insert(conv_id.to_string(), (fp.clone(), snap.clone()));
     }
     Some((fp, snap))
-}
-
-fn read_db_speed_samples(db_path: &Path) -> Option<Vec<SpeedSample>> {
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    let _ = conn.busy_timeout(Duration::from_millis(200));
-    let mut out = Vec::new();
-    let mut stmt = conn
-        .prepare("SELECT metadata FROM steps WHERE step_type = 15 AND metadata IS NOT NULL")
-        .ok()?;
-    let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0)).ok()?;
-    for row_res in rows {
-        let meta_bytes = row_res.ok()?;
-        if let Some(sample) = parse_step15_speed_sample(&meta_bytes) {
-            out.push(sample);
-        }
-    }
-    Some(out)
-}
-
-fn compute_global_avg_tps_1h() -> f64 {
-    let Some(home) = dirs::home_dir() else {
-        return 0.0;
-    };
-    let conv_dir = home.join(".gemini").join("antigravity").join("conversations");
-    let Ok(entries) = fs::read_dir(&conv_dir) else {
-        return 0.0;
-    };
-    let now_sec = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64();
-    let cutoff_sec = now_sec - 3600.0;
-
-    let mut recent_paths = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("db") || !path.is_file() {
-            continue;
-        }
-        if db_latest_mtime_sec(&path) >= cutoff_sec {
-            recent_paths.push(path);
-        }
-    }
-
-    let recent_set: HashSet<PathBuf> = recent_paths.iter().cloned().collect();
-    let cache = GLOBAL_TPS_DB_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut all_samples: Vec<SpeedSample> = Vec::new();
-
-    for path in recent_paths {
-        let Some(fp) = db_fingerprint(&path) else {
-            continue;
-        };
-        let cached = cache
-            .lock()
-            .ok()
-            .and_then(|g| g.get(&path).filter(|(f, _)| f == &fp).map(|(_, s)| s.clone()));
-        let samples = match cached {
-            Some(s) => s,
-            None => match read_db_speed_samples(&path) {
-                Some(fresh) => {
-                    if let Ok(mut g) = cache.lock() {
-                        g.insert(path.clone(), (fp, fresh.clone()));
-                    }
-                    fresh
-                }
-                None => continue,
-            },
-        };
-        all_samples.extend(samples);
-    }
-
-    if let Ok(mut g) = cache.lock() {
-        g.retain(|k, _| recent_set.contains(k));
-    }
-
-    compute_weighted_tps(&all_samples, cutoff_sec)
-}
-
-async fn read_global_avg_tps_1h_cached() -> f64 {
-    let cache = GLOBAL_TPS_1H_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, val)) = guard.as_ref() {
-            if ts.elapsed() < Duration::from_secs(10) {
-                return *val;
-            }
-        }
-    }
-    let val = tokio::task::spawn_blocking(compute_global_avg_tps_1h)
-        .await
-        .unwrap_or(0.0);
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), val));
-    }
-    val
 }
 
 // ======================= 2B 配额解析与身份对齐校验 =======================
@@ -1590,12 +1586,14 @@ async fn service_main_loop() {
             .unwrap_or(false);
         if !agy_running {
             set_runtime_state(false);
-            let (short_name, label) = tokio::task::spawn_blocking(resolve_current_account_bar_display)
-                .await
-                .unwrap_or_else(|_| ("--".to_string(), String::new()));
+            let (short_name, label) =
+                tokio::task::spawn_blocking(|| resolve_current_account_bar_display(false))
+                    .await
+                    .unwrap_or_else(|_| ("--".to_string(), String::new()));
             publish_floating_bar_snapshot_if_changed(FloatingBarSnapshot {
                 compact_count: 0,
                 context_pct_text: "0%".to_string(),
+                cache_updated_epoch_sec: None,
                 tps_text: "-- tok/s".to_string(),
                 account_short_name: short_name,
                 account_label: label,
@@ -1612,19 +1610,30 @@ async fn service_main_loop() {
             .ok()
             .flatten();
 
-        // 1. 定位当前活跃对话（优先 2B ListConversations，回退本地最新 mtime .db）并计算压缩次数 / 上下文% / 速率
-        let active_conv_id = match hub_opt.as_ref() {
-            Some(hub) => match fetch_latest_active_conversation_id_via_hub(hub).await {
-                Some(cid) => Some(cid),
+        // 1. 优先按用户最近发消息的顶层对话锁定（避免后台并行任务与子代理抢占顶栏），再回退 2B 与磁盘扫库
+        let active_conv_id = match tokio::task::spawn_blocking(
+            find_latest_user_input_conversation_id_sync,
+        )
+        .await
+        .ok()
+        .flatten()
+        {
+            Some(cid) => Some(cid),
+            None => match hub_opt.as_ref() {
+                Some(hub) => match fetch_latest_active_conversation_id_via_hub(hub).await {
+                    Some(cid) => Some(cid),
+                    None => {
+                        tokio::task::spawn_blocking(find_most_recent_conversation_id_from_disk)
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                },
                 None => tokio::task::spawn_blocking(find_most_recent_conversation_id_from_disk)
                     .await
                     .ok()
                     .flatten(),
             },
-            None => tokio::task::spawn_blocking(find_most_recent_conversation_id_from_disk)
-                .await
-                .ok()
-                .flatten(),
         };
 
         let (conv_fp, conv_snap) = match active_conv_id {
@@ -1636,14 +1645,9 @@ async fn service_main_loop() {
             None => (String::new(), ConversationSnapshot::default()),
         };
 
-        // 2. 先组装并发布顶栏 5 项悬浮窗实时快照，避免 2B 配额网络慢响应拖慢本地速率/上下文显示
-        let display_tps = if conv_snap.last_tps > 0.0 {
-            conv_snap.last_tps
-        } else {
-            read_global_avg_tps_1h_cached().await
-        };
-        let tps_text = if display_tps > 0.0 {
-            format!("{:.1} tok/s", display_tps)
+        // 2. 严格展示当前对话的压缩次数 / 上下文% / 缓存时间戳 / 当前对话速率与 Antigravity 当前登录账号
+        let tps_text = if conv_snap.last_tps > 0.0 {
+            format!("{:.1} tok/s", conv_snap.last_tps)
         } else {
             "-- tok/s".to_string()
         };
@@ -1657,13 +1661,14 @@ async fn service_main_loop() {
             "0%".to_string()
         };
         let (account_short_name, account_label) =
-            tokio::task::spawn_blocking(resolve_current_account_bar_display)
+            tokio::task::spawn_blocking(|| resolve_current_account_bar_display(true))
                 .await
                 .unwrap_or_else(|_| ("--".to_string(), String::new()));
 
         publish_floating_bar_snapshot_if_changed(FloatingBarSnapshot {
             compact_count: conv_snap.compact_count,
             context_pct_text,
+            cache_updated_epoch_sec: conv_snap.cache_updated_epoch_sec,
             tps_text,
             account_short_name,
             account_label,
@@ -1740,9 +1745,129 @@ mod tests {
     }
 
     #[test]
-    fn compute_weighted_tps_filters_to_recent_hour() {
-        let samples = vec![(1000.0, 500, 5.0), (5000.0, 300, 3.0), (5100.0, 100, 1.0)];
-        assert_eq!(compute_weighted_tps(&samples, 4000.0), 100.0);
+    fn parse_step15_cache_touch_sec_requires_nonzero_tokens_and_prefers_t7() {
+        let enc_ts = |sec: u64| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.push(0x08);
+            out.extend_from_slice(&crate::utils::protobuf::encode_varint(sec));
+            out
+        };
+        let enc_len = |field_num: u32, payload: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let tag = ((field_num as u64) << 3) | 2;
+            out.extend_from_slice(&crate::utils::protobuf::encode_varint(tag));
+            out.extend_from_slice(&crate::utils::protobuf::encode_varint(payload.len() as u64));
+            out.extend_from_slice(payload);
+            out
+        };
+        let enc_var = |field_num: u32, val: u64| -> Vec<u8> {
+            let mut out = Vec::new();
+            let tag = (field_num as u64) << 3;
+            out.extend_from_slice(&crate::utils::protobuf::encode_varint(tag));
+            out.extend_from_slice(&crate::utils::protobuf::encode_varint(val));
+            out
+        };
+
+        // 1. 正常完成响应（同时有 t1 与 t7，且存在 cached_in）：优先取 t7
+        let mut usage_ok = Vec::new();
+        usage_ok.extend_from_slice(&enc_var(2, 1200));
+        usage_ok.extend_from_slice(&enc_var(5, 80_000));
+        let mut meta_ok = Vec::new();
+        meta_ok.extend_from_slice(&enc_len(1, &enc_ts(1_700_000_100)));
+        meta_ok.extend_from_slice(&enc_len(7, &enc_ts(1_700_000_115)));
+        meta_ok.extend_from_slice(&enc_len(9, &usage_ok));
+        assert_eq!(parse_step15_cache_touch_sec(&meta_ok), Some(1_700_000_115));
+
+        // 2. 仅有 t1（尚未写入 t7）且有输入 Token：回退取 t1
+        let mut meta_t1 = Vec::new();
+        meta_t1.extend_from_slice(&enc_len(1, &enc_ts(1_700_000_200)));
+        meta_t1.extend_from_slice(&enc_len(9, &enc_var(2, 500)));
+        assert_eq!(parse_step15_cache_touch_sec(&meta_t1), Some(1_700_000_200));
+
+        // 3. 零输入/缓存 Token 的失败步骤：必须忽略返回 None
+        let mut meta_zero = Vec::new();
+        meta_zero.extend_from_slice(&enc_len(7, &enc_ts(1_700_000_300)));
+        meta_zero.extend_from_slice(&enc_len(9, &enc_var(3, 0)));
+        assert_eq!(parse_step15_cache_touch_sec(&meta_zero), None);
+    }
+
+    #[test]
+    fn query_latest_user_input_conversation_ignores_background_and_subagents() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                last_modified_time DATETIME NOT NULL,
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                last_user_input_time DATETIME NOT NULL DEFAULT ''
+            );",
+        )
+        .unwrap();
+        // 后台持续跑任务的对话：last_modified_time 最新，但 last_user_input_time 更早
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('bg-task', '2026-12-03 01:19:15+00:00', '', 0, '2026-12-03 01:03:14+00:00')",
+            [],
+        )
+        .unwrap();
+        // 子代理对话：nesting_depth = 1，必须被过滤
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('sub-agent', '2026-12-03 01:20:00+00:00', 'fg-chat', 1, '2026-12-03 01:20:00+00:00')",
+            [],
+        )
+        .unwrap();
+        // 前台用户刚刚发消息的顶层对话：last_user_input_time 最新，应排第一
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES ('fg-chat', '2026-12-03 01:15:54+00:00', '', 0, '2026-12-03 01:15:54+00:00')",
+            [],
+        )
+        .unwrap();
+
+        let ids = query_latest_user_input_conversation_ids_from_conn(&conn);
+        assert_eq!(ids, vec!["fg-chat".to_string(), "bg-task".to_string()]);
+    }
+
+    #[test]
+    fn resolve_bar_account_display_prefers_live_antigravity_email() {
+        let mut a1 = crate::models::Account::new(
+            "acc-1".to_string(),
+            "alpha12@gmail.com".to_string(),
+            crate::models::TokenData::new("a".into(), "r".into(), 0, None, None, None),
+        );
+        a1.custom_label = Some("Pro".to_string());
+        let mut a2 = crate::models::Account::new(
+            "acc-2".to_string(),
+            "beta99@gmail.com".to_string(),
+            crate::models::TokenData::new("a".into(), "r".into(), 0, None, None, None),
+        );
+        a2.custom_label = Some("Pixel".to_string());
+        let accounts = vec![a1, a2];
+
+        // Antigravity 实时登录 beta99，即使本地 current_id 仍指 acc-1，也应优先展示 beta99 Pixel
+        assert_eq!(
+            resolve_bar_account_display_from_sources(
+                Some("BETA99@gmail.com"),
+                &accounts,
+                Some("acc-1"),
+            ),
+            ("be**99".to_string(), "Pixel".to_string())
+        );
+
+        // Antigravity 登录了尚未导入本地列表的新号，直接展示缩写不串号
+        assert_eq!(
+            resolve_bar_account_display_from_sources(
+                Some("fresh01@gmail.com"),
+                &accounts,
+                Some("acc-1"),
+            ),
+            ("fr**01".to_string(), String::new())
+        );
+
+        // 无实时登录邮箱时回退本地当前账号
+        assert_eq!(
+            resolve_bar_account_display_from_sources(None, &accounts, Some("acc-1")),
+            ("al**12".to_string(), "Pro".to_string())
+        );
     }
 
     #[test]

@@ -95,6 +95,36 @@ fn reveal_file_in_explorer(path_str: &str) -> Result<(), String> {
     }
 }
 
+/// 当前对话大模型上下文缓存（Prompt Cache）安全倒计时窗口（5 分钟 = 300 秒）
+const PROMPT_CACHE_TTL_SECS: u64 = 300;
+/// 缓存临期胶囊背景色预警阈值（最后 1 分钟 = 60 秒）
+const PROMPT_CACHE_WARN_SECS: u64 = 60;
+
+fn current_unix_epoch_sec() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// 纯函数：根据当前对话最近一次有效模型回复时间戳与当前秒级时间，计算缓存倒计时文案与临期背景预警态
+pub fn compute_cache_countdown_display(
+    cache_updated_epoch_sec: Option<u64>,
+    now_epoch_sec: u64,
+) -> (String, bool) {
+    let Some(ts) = cache_updated_epoch_sec.filter(|&t| t > 0) else {
+        return ("--".to_string(), false);
+    };
+    let elapsed = now_epoch_sec.saturating_sub(ts);
+    if elapsed >= PROMPT_CACHE_TTL_SECS {
+        return ("已过期".to_string(), false);
+    }
+    let rem = PROMPT_CACHE_TTL_SECS - elapsed;
+    let mins = rem / 60;
+    let secs = rem % 60;
+    (format!("{}:{:02}", mins, secs), rem <= PROMPT_CACHE_WARN_SECS)
+}
+
 /// 计算系统托盘的实际可见状态（方案 A：动态联动防失联）
 /// - 未开启「隐藏托盘」时始终可见；
 /// - 开启「隐藏托盘」后，仅当 Antigravity 运行中或正处于切号/原生登录重启过渡期时隐藏；
@@ -158,7 +188,7 @@ pub struct AppController {
     window_generation: u64,
     geometry_timer: Option<Timer>,
     countdown_timer: Option<Timer>,
-    // 顶栏 5 项原生跟随悬浮窗与悬停气泡
+    // 顶栏 6 项原生跟随悬浮窗与悬停气泡
     floating_bar: Option<FloatingBarWindow>,
     floating_tooltip: Option<FloatingTooltipWindow>,
     floating_bar_styled: bool,
@@ -172,6 +202,7 @@ pub struct AppController {
     floating_bar_probe_tick: u8,
     floating_bar_probing_fast: bool,
     floating_bar_snapshot: FloatingBarSnapshot,
+    floating_bar_last_cache_render: (String, bool),
     floating_bar_hover: Option<(String, f32)>,
     floating_bar_timer: Option<Timer>,
     cached_antigravity_pids: Vec<u32>,
@@ -243,6 +274,7 @@ impl AppController {
             floating_bar_probe_tick: 0,
             floating_bar_probing_fast: false,
             floating_bar_snapshot,
+            floating_bar_last_cache_render: (String::new(), false),
             floating_bar_hover: None,
             floating_bar_timer: None,
             cached_antigravity_pids: Vec::new(),
@@ -325,8 +357,27 @@ impl AppController {
         }
     }
 
-    fn sync_floating_bar_data(&self) {
+    fn refresh_floating_bar_cache_countdown_if_needed(&mut self) {
+        let Some(ref bar) = self.floating_bar else {
+            return;
+        };
+        let next = compute_cache_countdown_display(
+            self.floating_bar_snapshot.cache_updated_epoch_sec,
+            current_unix_epoch_sec(),
+        );
+        if next != self.floating_bar_last_cache_render {
+            bar.set_cache_countdown_text(SharedString::from(next.0.as_str()));
+            bar.set_cache_expiring(next.1);
+            self.floating_bar_last_cache_render = next;
+        }
+    }
+
+    fn sync_floating_bar_data(&mut self) {
         let (bar_rgb, is_dark) = self.resolve_floating_bar_theme();
+        let next_cache = compute_cache_countdown_display(
+            self.floating_bar_snapshot.cache_updated_epoch_sec,
+            current_unix_epoch_sec(),
+        );
         if let Some(ref bar) = self.floating_bar {
             bar.set_dark_mode(is_dark);
             bar.set_bar_bg(slint::Color::from_rgb_u8(bar_rgb.0, bar_rgb.1, bar_rgb.2));
@@ -339,6 +390,8 @@ impl AppController {
                 self.floating_bar_snapshot.context_pct_text.as_str()
             };
             bar.set_context_pct_text(SharedString::from(ctx));
+            bar.set_cache_countdown_text(SharedString::from(next_cache.0.as_str()));
+            bar.set_cache_expiring(next_cache.1);
             let tps = if self.floating_bar_snapshot.tps_text.trim().is_empty() {
                 "-- tok/s"
             } else {
@@ -355,6 +408,7 @@ impl AppController {
                 format!("{} {}", short_name, label)
             };
             bar.set_account_display_text(SharedString::from(account_display));
+            self.floating_bar_last_cache_render = next_cache;
         }
         if let Some(ref tip) = self.floating_tooltip {
             tip.set_dark_mode(is_dark);
@@ -395,6 +449,7 @@ impl AppController {
         self.floating_bar_shrink_ticks = 0;
         self.floating_bar_probe_tick = 0;
         self.floating_bar_probing_fast = false;
+        self.floating_bar_last_cache_render = (String::new(), false);
         self.floating_bar_hover = None;
         (self.floating_bar.take(), self.floating_tooltip.take())
     }
@@ -524,7 +579,7 @@ impl AppController {
             let w = bar
                 .as_ref()
                 .map(|b| (b.get_content_width_px() as f64).max(200.0))
-                .unwrap_or(280.0);
+                .unwrap_or(330.0);
             (
                 st.cached_antigravity_pids.clone(),
                 bar,
@@ -633,7 +688,7 @@ impl AppController {
             return;
         }
 
-        // 按需创建悬浮窗并绑定仅面板按钮点击 + 5 项 hover 提示回调
+        // 按需创建悬浮窗并绑定仅面板按钮点击 + 6 项 hover 提示回调
         let bar = match existing_bar {
             Some(b) => b,
             None => match FloatingBarWindow::new() {
@@ -665,6 +720,9 @@ impl AppController {
                 }
             },
         };
+
+        // 仅在悬浮窗可见期间按整秒变化增量刷新缓存倒计时，并确保读取最新布局宽度前状态已同步
+        ctrl.borrow_mut().refresh_floating_bar_cache_countdown_if_needed();
 
         // 读取精确布局宽度并结合动态右边距计算最终贴靠坐标
         let exact_w = (bar.get_content_width_px() as f64).max(160.0);
@@ -2399,5 +2457,24 @@ mod tests {
         assert!(!compute_effective_tray_visible(true, false, true));
         // 开启隐藏托盘但客户端已退出：自动取消隐藏恢复托盘防失联
         assert!(compute_effective_tray_visible(true, false, false));
+    }
+
+    #[test]
+    fn cache_countdown_display_tracks_idle_normal_expiring_and_expired_states() {
+        // 无缓存 / 零时间戳 -> "--" 且不预警
+        assert_eq!(compute_cache_countdown_display(None, 1000), ("--".to_string(), false));
+        assert_eq!(compute_cache_countdown_display(Some(0), 1000), ("--".to_string(), false));
+        // 刚回复完成（含时钟轻微回拨保护） -> "5:00" 且不预警
+        assert_eq!(compute_cache_countdown_display(Some(1000), 1000), ("5:00".to_string(), false));
+        assert_eq!(compute_cache_countdown_display(Some(1010), 1000), ("5:00".to_string(), false));
+        // 正常倒计时区间（剩余 > 60s）
+        assert_eq!(compute_cache_countdown_display(Some(1000), 1028), ("4:32".to_string(), false));
+        assert_eq!(compute_cache_countdown_display(Some(1000), 1239), ("1:01".to_string(), false));
+        // 最后 1 分钟（1:00 ~ 0:01）触发胶囊背景预警
+        assert_eq!(compute_cache_countdown_display(Some(1000), 1240), ("1:00".to_string(), true));
+        assert_eq!(compute_cache_countdown_display(Some(1000), 1299), ("0:01".to_string(), true));
+        // 到达或超过 300s -> "已过期" 且取消背景预警
+        assert_eq!(compute_cache_countdown_display(Some(1000), 1300), ("已过期".to_string(), false));
+        assert_eq!(compute_cache_countdown_display(Some(1000), 1800), ("已过期".to_string(), false));
     }
 }

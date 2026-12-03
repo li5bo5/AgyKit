@@ -1,17 +1,19 @@
 import { Theme } from "theme.slint";
 
-/// 顶栏 5 项原生风格跟随悬浮窗（精准贴靠 Antigravity 顶栏第 2 行右侧空白区）
+/// 顶栏 6 项原生风格跟随悬浮窗（精准贴靠 Antigravity 顶栏第 2 行右侧空白区）
 ///
 /// 视觉原则（对齐 Antigravity 官方全局 UI）：
 /// - 高度严格 28px，与官方右侧图标圆心同线对齐，底色实时吸取 Antigravity 顶栏真实 RGB（日间 #FAFAFA / 夜间 #121214）；
-/// - 5 项常态全部透明无灰底，Hover 统一为全胶囊圆角（border-radius: 14px，日间 #ECECEC / 夜间 #27272A）；
-/// - 4 项文字统一 12px 常规体（font-weight: 400）+ Segoe UI，消除前粗后细割裂；
-/// - 仅第 5 项面板图标响应点击唤醒主窗口，前 4 项纯展示 + hover 气泡提示防误触。
+/// - 6 项常态透明无灰底（仅缓存倒计时剩余 <= 1 分钟时以琥珀色胶囊背景提醒），Hover 统一为全胶囊圆角（border-radius: 14px，日间 #ECECEC / 夜间 #27272A）；
+/// - 5 项文字统一 12px 常规体（font-weight: 400）+ Segoe UI，消除前粗后细割裂；
+/// - 仅第 6 项面板图标响应点击唤醒主窗口，前 5 项纯展示 + hover 气泡提示防误触。
 export component FloatingBarWindow inherits Window {
     in property <bool> dark-mode: false;
     in property <color> bar-bg: dark-mode ? #121214 : #FAFAFA;
     in property <string> compact-count-text: "0";
     in property <string> context-pct-text: "--%";
+    in property <string> cache-countdown-text: "--";
+    in property <bool> cache-expiring: false;
     in property <string> tps-text: "-- tok/s";
     in property <string> account-display-text: "--";
     out property <float> content-width-px: bar-row.preferred-width / 1px;
@@ -28,6 +30,8 @@ export component FloatingBarWindow inherits Window {
     height: 28px;
 
     property <color> hover-bg: dark-mode ? #27272A : #ECECEC;
+    property <color> warn-bg: dark-mode ? #452E12 : #FDE68A;
+    property <color> warn-hover-bg: dark-mode ? #573A17 : #FCD34D;
     property <color> text-primary: dark-mode ? #F4F4F5 : #18181B;
     property <color> text-secondary: dark-mode ? #A1A1AA : #52525B;
     property <color> icon-idle: dark-mode ? #A1A1AA : #52525B;
@@ -102,7 +106,40 @@ export component FloatingBarWindow inherits Window {
             }
         }
 
-        // 3. Token 速率（全胶囊 Hover，常态无底色，点击无动作）
+        // 3. 当前对话缓存到期倒计时（全胶囊圆角，最后 1 分钟胶囊琥珀背景色提醒，点击无动作）
+        cache-chip := Rectangle {
+            min-width: 48px;
+            height: 28px;
+            border-radius: 14px;
+            background: root.cache-expiring
+                ? (cache-ta.has-hover ? root.warn-hover-bg : root.warn-bg)
+                : (cache-ta.has-hover ? root.hover-bg : transparent);
+
+            HorizontalLayout {
+                padding-left: 9px;
+                padding-right: 9px;
+                Text {
+                    text: root.cache-countdown-text;
+                    font-size: 12px;
+                    font-weight: 400;
+                    color: (root.cache-expiring || cache-ta.has-hover) ? root.text-primary : root.text-secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+
+            cache-ta := TouchArea {
+                changed has-hover => {
+                    if self.has-hover {
+                        root.hover-changed("缓存倒计时", (cache-chip.x + cache-chip.width / 2) / 1px);
+                    } else {
+                        root.hover-changed("", 0);
+                    }
+                }
+            }
+        }
+
+        // 4. Token 速率（全胶囊 Hover，常态无底色，点击无动作）
         tps-chip := Rectangle {
             height: 28px;
             border-radius: 14px;
