@@ -7,8 +7,8 @@
 
 use crate::models::Account;
 use crate::modules::quota::{
-    extract_display_quotas, project_bucket, resolve_account_health_state,
-    resolve_account_label_states, BucketKind,
+    extract_display_quotas, project_bucket, project_five_hour_with_weekly_cap,
+    resolve_account_health_state, resolve_account_label_states, BucketKind,
 };
 use serde::Deserialize;
 use std::io::{self, Read, Write};
@@ -135,12 +135,14 @@ fn format_group_quota_brief(
     wk: Option<&crate::models::quota::ModelQuota>,
     now_ts: i64,
 ) -> String {
+    let wk_proj = wk.map(|slot| project_bucket(BucketKind::Weekly, slot, now_ts));
     let mut parts = Vec::new();
     if let Some(slot) = h5 {
-        parts.push(project_bucket(BucketKind::FiveHour, slot, now_ts).inline_summary);
+        let (p, _) = project_five_hour_with_weekly_cap(slot, wk_proj.as_ref(), now_ts);
+        parts.push(p.inline_summary);
     }
-    if let Some(slot) = wk {
-        parts.push(project_bucket(BucketKind::Weekly, slot, now_ts).inline_summary);
+    if let Some(p) = wk_proj {
+        parts.push(p.inline_summary);
     }
     if parts.is_empty() {
         "--".to_string()
@@ -377,7 +379,7 @@ fn handle_pre_invocation_payload(
     }
 
     if cmd == AccountCommand::Status {
-        let text = crate::modules::antigravity_capsule::collect_four_part_status(false);
+        let text = crate::modules::antigravity_capsule::collect_status_summary(false);
         return build_user_message_terminate_json(&text);
     }
 
@@ -451,7 +453,7 @@ pub fn run_hook_account_cli() -> i32 {
     let output = match serde_json::from_str::<PreInvocationInput>(&raw_stdin) {
         Ok(input) if input.invocation_num == 0 => match parse_account_command(&input.last_user_input) {
             Some(AccountCommand::Status) => {
-                let text = crate::modules::antigravity_capsule::collect_four_part_status(false);
+                let text = crate::modules::antigravity_capsule::collect_status_summary(false);
                 build_user_message_terminate_json(&text)
             }
             Some(_) => match crate::modules::list_accounts() {
@@ -713,20 +715,20 @@ mod tests {
     }
 
     #[test]
-    fn format_four_part_status_covers_all_required_states() {
-        use crate::modules::antigravity_capsule::format_four_part_status;
+    fn format_status_summary_covers_all_required_states() {
+        use crate::modules::antigravity_capsule::format_status_summary;
 
         assert_eq!(
-            format_four_part_status(true, true, true, Some("demo@gmail.com")),
-            "AgyKit状态：运行中\n本地面板：已连接\nAntigravity状态：运行中\n当前账号：demo@gmail.com"
+            format_status_summary(true, true, Some("demo@gmail.com")),
+            "本地面板：已连接\nAntigravity状态：运行中\n当前账号：demo@gmail.com"
         );
         assert_eq!(
-            format_four_part_status(false, true, true, Some("demo@gmail.com")),
-            "AgyKit状态：未运行\n本地面板：已连接\nAntigravity状态：运行中\n当前账号：demo@gmail.com"
+            format_status_summary(true, false, Some("demo@gmail.com")),
+            "本地面板：未连接\nAntigravity状态：运行中\n当前账号：demo@gmail.com"
         );
         assert_eq!(
-            format_four_part_status(true, false, false, None),
-            "AgyKit状态：运行中\n本地面板：未连接\nAntigravity状态：未运行\n当前账号：未选择"
+            format_status_summary(false, false, None),
+            "本地面板：未连接\nAntigravity状态：未运行\n当前账号：未选择"
         );
     }
 

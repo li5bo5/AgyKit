@@ -49,7 +49,7 @@ export component AccountManagerModal inherits Rectangle {
         }
 
         Rectangle {
-            width: 488px;
+            width: Math.min(488px, root.width - 32px);
             height: Math.min(modal-body.preferred-height, root.height - 48px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
@@ -57,6 +57,7 @@ export component AccountManagerModal inherits Rectangle {
             border-width: 1px;
             border-color: Theme.border-strong;
             background: Theme.card;
+            clip: true;
             drop-shadow-blur: 24px;
             drop-shadow-color: #00000055;
             drop-shadow-offset-y: 8px;
@@ -129,7 +130,7 @@ export component AccountManagerModal inherits Rectangle {
                 }
 
                 if accounts.length > 0 : Rectangle {
-                    height: Math.min(list-col.preferred-height + 2px, 264px);
+                    height: Math.min(list-col.preferred-height + 2px, Math.max(84px, Math.min(264px, root.height - 230px)));
                     border-radius: 8px;
                     border-width: 1px;
                     border-color: Theme.border;

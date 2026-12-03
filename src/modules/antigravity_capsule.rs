@@ -245,14 +245,12 @@ fn resolve_current_account_bar_display(prefer_live_client: bool) -> (String, Str
     resolve_bar_account_display_from_sources(live_email.as_deref(), &accounts, current_id.as_deref())
 }
 
-/// 统一格式化四维运行状态（供本地 `/status` Hook 与 Telegram 共用）
-pub fn format_four_part_status(
-    agykit_running: bool,
+/// 统一格式化三维运行状态（供本地 `/status` Hook 与 Telegram 共用）
+pub fn format_status_summary(
     agy_process_running: bool,
     hub_connected: bool,
     current_email: Option<&str>,
 ) -> String {
-    let agykit_text = if agykit_running { "运行中" } else { "未运行" };
     let panel_text = if agy_process_running && hub_connected {
         "已连接"
     } else {
@@ -268,18 +266,13 @@ pub fn format_four_part_status(
         .filter(|s| !s.is_empty())
         .unwrap_or("未选择");
     format!(
-        "AgyKit状态：{}\n本地面板：{}\nAntigravity状态：{}\n当前账号：{}",
-        agykit_text, panel_text, agy_text, account_text
+        "本地面板：{}\nAntigravity状态：{}\n当前账号：{}",
+        panel_text, agy_text, account_text
     )
 }
 
-/// 采集当前四维运行状态（2B 免 CDP 直连检测，Hook 独立子进程也可直接发现本地 `hub_<port>.json`）
-pub fn collect_four_part_status(in_daemon: bool) -> String {
-    let agykit_running = if in_daemon {
-        true
-    } else {
-        crate::platform::single_instance::is_daemon_instance_running()
-    };
+/// 采集当前三维运行状态（2B 免 CDP 直连检测，Hook 独立子进程也可直接发现本地 `hub_<port>.json`）
+pub fn collect_status_summary(in_daemon: bool) -> String {
     let agy_process_running = crate::modules::process::is_antigravity_running();
     let hub_connected = if in_daemon {
         get_runtime_status().hub_connected || discover_active_hub_daemon().is_some()
@@ -290,8 +283,7 @@ pub fn collect_four_part_status(in_daemon: bool) -> String {
         .ok()
         .flatten()
         .map(|a| a.email);
-    format_four_part_status(
-        agykit_running,
+    format_status_summary(
         agy_process_running,
         hub_connected,
         current_email.as_deref(),
@@ -1072,19 +1064,202 @@ fn parse_ls_incoming_buckets(
     incoming
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct LiveUserTierInfo {
+    subscription_tier: Option<String>,
+    tier_id: Option<String>,
+    has_paid_pro_lock: Option<bool>,
+}
+
+/// 从本机 2B `GetUserStatus` 响应提取最新套餐档位与模型 `Paid Pro` 锁态（零外部网络请求）
+fn extract_live_user_tier_info(user_status: Option<&serde_json::Value>) -> LiveUserTierInfo {
+    let Some(root) = user_status.and_then(|v| v.get("userStatus").or(Some(v))) else {
+        return LiveUserTierInfo::default();
+    };
+    let read_nonempty = |ptr: &str| -> Option<String> {
+        root.pointer(ptr)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+
+    let tier_id = read_nonempty("/userTier/id");
+    let tier_name = read_nonempty("/userTier/name");
+    let teams_tier = read_nonempty("/planStatus/planInfo/teamsTier");
+    let plan_name = read_nonempty("/planStatus/planInfo/planName");
+    let subscription_tier = tier_id
+        .clone()
+        .or_else(|| teams_tier.clone())
+        .or(tier_name)
+        .or(plan_name);
+
+    let has_paid_pro_lock = root
+        .pointer("/cascadeModelConfigData/clientModelConfigs")
+        .and_then(|v| v.as_array())
+        .filter(|arr| !arr.is_empty())
+        .map(|configs| {
+            configs.iter().any(|cfg| {
+                let disabled = cfg.get("disabled").and_then(|v| v.as_bool()) == Some(true);
+                let tag_title = cfg
+                    .get("tagTitle")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let tag_desc = cfg
+                    .get("tagDescription")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                let explicit_tag_lock = disabled
+                    && (tag_title == "paid pro"
+                        || (tag_desc.contains("paid google ai pro")
+                            && tag_desc.contains("not included")));
+                if explicit_tag_lock {
+                    return true;
+                }
+                if let (Some(tt), Some(allowed)) = (
+                    teams_tier.as_deref(),
+                    cfg.get("allowedTiers").and_then(|v| v.as_array()),
+                ) {
+                    let allowed_strs: Vec<&str> =
+                        allowed.iter().filter_map(|v| v.as_str()).collect();
+                    if !allowed_strs.is_empty()
+                        && allowed_strs
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case("TEAMS_TIER_PRO"))
+                        && !allowed_strs.iter().any(|a| a.eq_ignore_ascii_case(tt))
+                    {
+                        return true;
+                    }
+                }
+                false
+            })
+        });
+
+    LiveUserTierInfo {
+        subscription_tier,
+        tier_id,
+        has_paid_pro_lock,
+    }
+}
+
+fn is_five_hour_bucket_id(bucket_id: &str) -> bool {
+    matches!(
+        bucket_id.trim().to_ascii_lowercase().as_str(),
+        "gemini-5h" | "gemini:5h" | "3p-5h" | "claude:5h"
+    )
+}
+
+fn is_gemini_summary_bucket_id(bucket_id: &str) -> bool {
+    matches!(
+        bucket_id.trim().to_ascii_lowercase().as_str(),
+        "gemini-5h" | "gemini:5h" | "gemini-weekly" | "gemini:weekly"
+    )
+}
+
+fn is_claude_summary_bucket_id(bucket_id: &str) -> bool {
+    matches!(
+        bucket_id.trim().to_ascii_lowercase().as_str(),
+        "3p-5h" | "claude:5h" | "3p-weekly" | "claude:weekly"
+    )
+}
+
+/// 将本机 2B 最新返回的汇总桶与套餐态合并进账号配额：
+/// - 清理官方已不再返回的僵尸汇总桶（如降级 Free 后残留的 `5h` 与 `3p-*`）；
+/// - 若本次返回不含某模型组汇总桶，同步清理同组过期单模型缓存，防止兜底逻辑复活旧组数据；
+/// - 同步覆写最新 `subscription_tier` / `tier_id` / `has_paid_pro_lock`。
+fn merge_ls_summary_into_quota(
+    prev_quota: Option<&crate::models::QuotaData>,
+    incoming_buckets: Vec<(String, Option<String>, i32, String)>,
+    live_tier: &LiveUserTierInfo,
+) -> crate::models::QuotaData {
+    let incoming_ids: HashSet<String> = incoming_buckets
+        .iter()
+        .map(|(id, _, _, _)| id.trim().to_ascii_lowercase())
+        .collect();
+    let incoming_has_5h = incoming_ids.iter().any(|id| is_five_hour_bucket_id(id));
+    let incoming_has_gemini = incoming_ids.iter().any(|id| is_gemini_summary_bucket_id(id));
+    let incoming_has_claude = incoming_ids.iter().any(|id| is_claude_summary_bucket_id(id));
+
+    let mut next_quota = prev_quota.cloned().unwrap_or_default();
+    next_quota.models.retain(|m| {
+        let lower = m.name.trim().to_ascii_lowercase();
+        if crate::modules::quota::is_summary_bucket(&lower) {
+            return incoming_ids.contains(&lower);
+        }
+        if !incoming_has_claude
+            && (lower.contains("claude")
+                || lower.contains("sonnet")
+                || lower.contains("opus")
+                || lower.contains("gpt"))
+        {
+            return false;
+        }
+        if !incoming_has_gemini && lower.contains("gemini") && !lower.contains("image") {
+            return false;
+        }
+        true
+    });
+
+    for (bucket_id, display_name, pct, reset_time) in incoming_buckets {
+        if let Some(existing) = next_quota
+            .models
+            .iter_mut()
+            .find(|m| m.name.eq_ignore_ascii_case(&bucket_id))
+        {
+            existing.percentage = pct;
+            if display_name.is_some() {
+                existing.display_name = display_name;
+            }
+            existing.reset_time = reset_time;
+        } else {
+            next_quota.add_model(bucket_id, display_name, pct, reset_time);
+        }
+    }
+
+    if live_tier.subscription_tier.is_some() {
+        next_quota.subscription_tier = live_tier.subscription_tier.clone();
+        next_quota.tier_id = live_tier.tier_id.clone();
+    } else if !incoming_has_5h && !incoming_has_claude {
+        next_quota.subscription_tier = Some("FREE".to_string());
+        next_quota.tier_id = None;
+    }
+    if live_tier.has_paid_pro_lock.is_some() {
+        next_quota.has_paid_pro_lock = live_tier.has_paid_pro_lock;
+    }
+
+    next_quota.last_updated = chrono::Utc::now().timestamp();
+    sync_model_caches_to_ls_summary(&mut next_quota);
+    next_quota
+}
+
+fn should_auto_downgrade_label_to_free(
+    existing_custom_label: Option<&str>,
+    quota: &crate::models::QuotaData,
+) -> bool {
+    let is_now_free = !crate::modules::quota::is_pro_quota(quota)
+        && !crate::modules::quota::is_ultra_quota(quota);
+    if !is_now_free {
+        return false;
+    }
+    existing_custom_label
+        .and_then(|raw| crate::modules::quota::normalize_custom_label(Some(raw)))
+        .is_some_and(|label| label != "Free")
+}
+
 fn build_quota_data_from_ls_summary_items(
     items: &[serde_json::Value],
+    user_status: Option<&serde_json::Value>,
 ) -> Option<crate::models::QuotaData> {
     let incoming = parse_ls_incoming_buckets(items);
     if incoming.is_empty() {
         return None;
     }
-    let mut quota = crate::models::QuotaData::new();
-    for (bucket_id, display_name, pct, reset_time) in incoming {
-        quota.add_model(bucket_id, display_name, pct, reset_time);
-    }
-    quota.last_updated = chrono::Utc::now().timestamp();
-    Some(quota)
+    let live_tier = extract_live_user_tier_info(user_status);
+    Some(merge_ls_summary_into_quota(None, incoming, &live_tier))
 }
 
 /// 通过 2B 本机 `daemon/hub_<port>.json` 直连探测当前官方客户端登录邮箱、显示名与初始配额（零 Google 云端请求）
@@ -1098,8 +1273,9 @@ pub async fn probe_local_live_account_snapshot() -> Option<LocalLiveAccountSnaps
     let display_name = ["userStatus", "localUserInfo", "authStatus"]
         .iter()
         .find_map(|k| bundle.get(*k).and_then(extract_display_name_recursive));
-    let quota = extract_quota_groups_array(bundle.get("quotaSummary"))
-        .and_then(|items| build_quota_data_from_ls_summary_items(items));
+    let quota = extract_quota_groups_array(bundle.get("quotaSummary")).and_then(|items| {
+        build_quota_data_from_ls_summary_items(items, bundle.get("userStatus"))
+    });
 
     if email.is_none() && quota.is_none() {
         return None;
@@ -1139,9 +1315,10 @@ pub async fn flush_current_hot_account_quota_before_switch() {
     let Some(items) = extract_quota_groups_array(bundle.get("quotaSummary")).cloned() else {
         return;
     };
+    let user_status = bundle.get("userStatus").cloned();
     let acc_id = cur.id.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        apply_ls_summary_items_to_account(&acc_id, &items);
+        apply_ls_summary_items_to_account(&acc_id, &items, user_status.as_ref());
     })
     .await;
 }
@@ -1211,6 +1388,7 @@ fn sync_model_caches_to_ls_summary(quota: &mut crate::models::QuotaData) {
 fn apply_ls_summary_items_to_account(
     account_id: &str,
     items: &[serde_json::Value],
+    user_status: Option<&serde_json::Value>,
 ) -> Option<(bool, crate::models::QuotaData)> {
     let target_acc = crate::modules::load_account(account_id).ok()?;
     let incoming_buckets = parse_ls_incoming_buckets(items);
@@ -1218,38 +1396,47 @@ fn apply_ls_summary_items_to_account(
         return None;
     }
 
-    let prev_snapshot = target_acc
-        .quota
-        .as_ref()
-        .map(summary_buckets_snapshot)
-        .unwrap_or_default();
-    let mut next_quota = target_acc.quota.clone().unwrap_or_default();
+    let prev_quota = target_acc.quota.as_ref();
+    let prev_snapshot = prev_quota.map(summary_buckets_snapshot).unwrap_or_default();
+    let prev_tier = prev_quota.and_then(|q| q.subscription_tier.clone());
+    let prev_tier_id = prev_quota.and_then(|q| q.tier_id.clone());
+    let prev_lock = prev_quota.and_then(|q| q.has_paid_pro_lock);
+    let prev_model_count = prev_quota.map(|q| q.models.len()).unwrap_or(0);
 
-    for (bucket_id, display_name, pct, reset_time) in incoming_buckets {
-        if let Some(existing) = next_quota
-            .models
-            .iter_mut()
-            .find(|m| m.name.eq_ignore_ascii_case(&bucket_id))
-        {
-            existing.percentage = pct;
-            if display_name.is_some() {
-                existing.display_name = display_name;
-            }
-            existing.reset_time = reset_time;
+    let live_tier = extract_live_user_tier_info(user_status);
+    let next_quota = merge_ls_summary_into_quota(prev_quota, incoming_buckets, &live_tier);
+    let next_snapshot = summary_buckets_snapshot(&next_quota);
+
+    let quota_changed = next_snapshot != prev_snapshot
+        || next_quota.subscription_tier != prev_tier
+        || next_quota.tier_id != prev_tier_id
+        || next_quota.has_paid_pro_lock != prev_lock
+        || next_quota.models.len() != prev_model_count;
+
+    if quota_changed {
+        let _ = crate::modules::update_account_quota(account_id, next_quota.clone());
+    }
+
+    let label_auto_updated =
+        should_auto_downgrade_label_to_free(target_acc.custom_label.as_deref(), &next_quota);
+    if label_auto_updated {
+        if let Err(err) = crate::modules::account::update_account_preferences(
+            account_id,
+            Some("Free".to_string()),
+        ) {
+            crate::modules::logger::log_warn(&format!(
+                "[HubTelemetry] 自动将降级账号 {} 标签更新为 Free 失败: {}",
+                target_acc.email, err
+            ));
         } else {
-            next_quota.add_model(bucket_id, display_name, pct, reset_time);
+            crate::modules::logger::log_info(&format!(
+                "[HubTelemetry] 检测到账号 {} 实际已降级为 Free，已自动将标签更新为 Free",
+                target_acc.email
+            ));
         }
     }
 
-    next_quota.last_updated = chrono::Utc::now().timestamp();
-    sync_model_caches_to_ls_summary(&mut next_quota);
-    let next_snapshot = summary_buckets_snapshot(&next_quota);
-    let changed = next_snapshot != prev_snapshot;
-
-    if changed {
-        let _ = crate::modules::update_account_quota(account_id, next_quota.clone());
-    }
-    Some((changed, next_quota))
+    Some((quota_changed || label_auto_updated, next_quota))
 }
 
 fn is_quota_all_5h_full(quota: &crate::models::QuotaData) -> bool {
@@ -1532,9 +1719,10 @@ async fn sync_hot_account_quota_via_hub(hub: &HubDaemonInfo, active_conv_fp: &st
 
     set_verified_ls_email(&target_email);
     if let Some(items) = extract_quota_groups_array(bundle.get("quotaSummary")).cloned() {
+        let user_status = bundle.get("userStatus").cloned();
         let acc_id = target_acc_id.clone();
         let synced = tokio::task::spawn_blocking(move || {
-            apply_ls_summary_items_to_account(&acc_id, &items)
+            apply_ls_summary_items_to_account(&acc_id, &items, user_status.as_ref())
         })
         .await
         .ok()
@@ -1881,14 +2069,88 @@ mod tests {
     }
 
     #[test]
-    fn format_four_part_status_covers_all_required_states() {
+    fn format_status_summary_covers_all_required_states() {
         assert_eq!(
-            format_four_part_status(true, true, true, Some("a@b.com")),
-            "AgyKit状态：运行中\n本地面板：已连接\nAntigravity状态：运行中\n当前账号：a@b.com"
+            format_status_summary(true, true, Some("a@b.com")),
+            "本地面板：已连接\nAntigravity状态：运行中\n当前账号：a@b.com"
         );
         assert_eq!(
-            format_four_part_status(false, false, false, None),
-            "AgyKit状态：未运行\n本地面板：未连接\nAntigravity状态：未运行\n当前账号：未选择"
+            format_status_summary(false, false, None),
+            "本地面板：未连接\nAntigravity状态：未运行\n当前账号：未选择"
         );
+    }
+
+    #[test]
+    fn downgrade_from_pro_to_free_prunes_stale_buckets_and_marks_label_for_free() {
+        // 模拟账号此前处于 Pro 阶段，本地残留 4 个汇总桶与历史 claude 单模型缓存
+        let mut prev = crate::models::QuotaData::new();
+        prev.subscription_tier = Some("g1-pro-tier".to_string());
+        prev.tier_id = Some("g1-pro-tier".to_string());
+        prev.has_paid_pro_lock = Some(false);
+        prev.add_model("gemini-weekly".into(), None, 80, "2026-12-01T00:00:00Z".into());
+        prev.add_model("gemini-5h".into(), None, 50, "2026-12-01T00:00:00Z".into());
+        prev.add_model("3p-weekly".into(), None, 60, "2026-12-01T00:00:00Z".into());
+        prev.add_model("3p-5h".into(), None, 100, String::new());
+        prev.add_model("claude-opus-5-5".into(), None, 90, String::new());
+
+        // 账号降级为 Free（Starter Quota）后，官方 Usage 仅返回 gemini-weekly 1 个桶
+        let incoming = vec![(
+            "gemini-weekly".to_string(),
+            Some("Weekly Limit Remaining".to_string()),
+            100,
+            "2026-12-10T06:00:00Z".to_string(),
+        )];
+        let user_status = serde_json::json!({
+            "userStatus": {
+                "userTier": { "id": "free-tier", "name": "Starter Quota" },
+                "planStatus": { "planInfo": { "teamsTier": "TEAMS_TIER_FREE", "planName": "Free" } },
+                "cascadeModelConfigData": {
+                    "clientModelConfigs": [
+                        { "label": "Gemini 4 Hydrogen (High)", "allowedTiers": ["TEAMS_TIER_FREE", "TEAMS_TIER_PRO"] },
+                        { "label": "Claude Opus 5.5 (High)", "disabled": true, "tagTitle": "Paid Pro", "allowedTiers": ["TEAMS_TIER_PRO"] }
+                    ]
+                }
+            }
+        });
+
+        let live_tier = extract_live_user_tier_info(Some(&user_status));
+        assert_eq!(live_tier.subscription_tier.as_deref(), Some("free-tier"));
+        assert_eq!(live_tier.has_paid_pro_lock, Some(true));
+
+        let merged = merge_ls_summary_into_quota(Some(&prev), incoming, &live_tier);
+        let dq = crate::modules::quota::extract_display_quotas(&merged);
+        assert!(dq.gemini_weekly.is_some());
+        assert_eq!(dq.gemini_weekly.as_ref().unwrap().percentage, 100);
+        // 历史僵尸 5h / Claude 汇总桶与 claude 单模型缓存必须全部清除
+        assert!(dq.gemini_5h.is_none());
+        assert!(dq.claude_weekly.is_none());
+        assert!(dq.claude_5h.is_none());
+        assert!(!crate::modules::quota::is_pro_quota(&merged));
+        assert!(!crate::modules::quota::is_ultra_quota(&merged));
+
+        // 原标签为 Pro/Pixel/Edu 时自动触发降级更新为 Free；已是 Free 或 None 不重复写入
+        assert!(should_auto_downgrade_label_to_free(Some("Pro"), &merged));
+        assert!(should_auto_downgrade_label_to_free(Some("Pixel"), &merged));
+        assert!(!should_auto_downgrade_label_to_free(Some("Free"), &merged));
+        assert!(!should_auto_downgrade_label_to_free(None, &merged));
+    }
+
+    #[test]
+    fn extract_live_user_tier_keeps_full_pro_unlocked() {
+        let user_status = serde_json::json!({
+            "userStatus": {
+                "userTier": { "id": "g1-pro-tier", "name": "Google AI Pro" },
+                "planStatus": { "planInfo": { "teamsTier": "TEAMS_TIER_PRO", "planName": "Pro" } },
+                "cascadeModelConfigData": {
+                    "clientModelConfigs": [
+                        { "label": "Gemini 4 Neon (High)", "allowedTiers": ["TEAMS_TIER_PRO", "TEAMS_TIER_PRO_ULTIMATE"] },
+                        { "label": "Claude Opus 5.5 (High)", "allowedTiers": ["TEAMS_TIER_PRO", "TEAMS_TIER_PRO_ULTIMATE"] }
+                    ]
+                }
+            }
+        });
+        let info = extract_live_user_tier_info(Some(&user_status));
+        assert_eq!(info.subscription_tier.as_deref(), Some("g1-pro-tier"));
+        assert_eq!(info.has_paid_pro_lock, Some(false));
     }
 }

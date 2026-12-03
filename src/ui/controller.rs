@@ -35,7 +35,23 @@ where
     });
 }
 
-/// 4 列网格中根据源卡片索引与拖动步长 `(delta_col, delta_row)` 精准计算目标卡片索引
+/// 响应式网格列数计算（1~4 列，与窗口逻辑宽度平滑联动）
+pub fn compute_responsive_grid_cols(width_px: f64) -> usize {
+    if !width_px.is_finite() || width_px <= 0.0 {
+        return 4;
+    }
+    if width_px < 520.0 {
+        1
+    } else if width_px < 760.0 {
+        2
+    } else if width_px < 980.0 {
+        3
+    } else {
+        4
+    }
+}
+
+/// 1~4 列网格中根据源卡片索引与拖动步长 `(delta_col, delta_row)` 精准计算目标卡片索引
 pub fn compute_grid_drag_target_index(
     source_idx: usize,
     total: usize,
@@ -214,6 +230,8 @@ pub struct AppController {
     current_account_id: Option<String>,
     /// 上一次真正提交到 Slint `account_rows` 的卡片视图缓存，避免无变化或拖拽中误重建列表
     last_rendered_cards: Vec<AccountCardView>,
+    grid_cols: usize,
+    last_rendered_grid_cols: usize,
     settings: UserConfig,
     capsule_status: CapsuleRuntimeStatus,
     initial_load_error: Option<String>,
@@ -256,6 +274,9 @@ impl AppController {
         };
         let current_account_id = service::get_current_account_id_sync().ok().flatten();
 
+        let saved_win_state = window_state::load_main_window_state().unwrap_or_default();
+        let initial_grid_cols = compute_responsive_grid_cols(saved_win_state.width);
+
         Rc::new(RefCell::new(Self {
             window: None,
             window_generation: 0,
@@ -285,6 +306,8 @@ impl AppController {
             accounts,
             current_account_id,
             last_rendered_cards: Vec::new(),
+            grid_cols: initial_grid_cols,
+            last_rendered_grid_cols: 0,
             settings,
             capsule_status,
             initial_load_error,
@@ -305,9 +328,7 @@ impl AppController {
             last_export_summary: String::new(),
             last_export_path: String::new(),
             pending_backup_restore: None,
-            is_maximized: window_state::load_main_window_state()
-                .map(|s| s.maximized)
-                .unwrap_or(false),
+            is_maximized: saved_win_state.maximized,
         }))
     }
 
@@ -836,6 +857,7 @@ impl AppController {
         win.set_launching_client(self.launching_client);
         win.set_any_switching(self.switching_account_id.is_some());
         win.set_account_count(self.accounts.len() as i32);
+        win.set_grid_cols(self.grid_cols as i32);
 
         let cards = presenter::build_account_cards(
             &self.accounts,
@@ -843,23 +865,28 @@ impl AppController {
             self.switching_account_id.as_deref(),
         );
 
-        // 拖拽进行中或卡片内容未发生任何变化时不重建 `account_rows`，避免打断指针抓取与抖动
+        // 拖拽进行中或卡片内容与列数均未变化时不重建 `account_rows`，避免打断指针抓取与抖动
         let is_dragging = !win.get_dragging_account_id().is_empty();
-        if !is_dragging && self.last_rendered_cards != cards {
-            let rows = pack_rows(&cards);
+        let cards_changed = self.last_rendered_cards != cards;
+        let cols_changed = self.last_rendered_grid_cols != self.grid_cols;
+        if !is_dragging && (cards_changed || cols_changed) {
+            let rows = pack_rows(&cards, self.grid_cols);
             win.set_account_rows(ModelRc::new(VecModel::from(rows)));
-            let managed: Vec<ManagedAccountItem> = cards
-                .iter()
-                .map(|c| ManagedAccountItem {
-                    id: SharedString::from(c.id.as_str()),
-                    email: SharedString::from(c.email.as_str()),
-                    display_label: SharedString::from(c.display_label.as_str()),
-                    label_verified: c.label_verified,
-                    is_current: c.is_current,
-                })
-                .collect();
-            win.set_managed_accounts(ModelRc::new(VecModel::from(managed)));
-            self.last_rendered_cards = cards.clone();
+            if cards_changed {
+                let managed: Vec<ManagedAccountItem> = cards
+                    .iter()
+                    .map(|c| ManagedAccountItem {
+                        id: SharedString::from(c.id.as_str()),
+                        email: SharedString::from(c.email.as_str()),
+                        display_label: SharedString::from(c.display_label.as_str()),
+                        label_verified: c.label_verified,
+                        is_current: c.is_current,
+                    })
+                    .collect();
+                win.set_managed_accounts(ModelRc::new(VecModel::from(managed)));
+                self.last_rendered_cards = cards.clone();
+            }
+            self.last_rendered_grid_cols = self.grid_cols;
         }
 
         // 实时派生顶层身份标签浮层状态（账号列表或核验状态后台刷新时自动同步）
@@ -1052,11 +1079,12 @@ impl AppController {
 
         let (gen, load_err) = {
             let mut st = ctrl.borrow_mut();
+            let saved_state = window_state::load_main_window_state().unwrap_or_default();
             st.window_generation = st.window_generation.wrapping_add(1);
             st.last_rendered_cards.clear();
-            st.is_maximized = window_state::load_main_window_state()
-                .map(|s| s.maximized)
-                .unwrap_or(false);
+            st.last_rendered_grid_cols = 0;
+            st.grid_cols = compute_responsive_grid_cols(saved_state.width);
+            st.is_maximized = saved_state.maximized;
             st.window = Some(win);
             st.sync_ui();
             (st.window_generation, st.initial_load_error.take())
@@ -1236,9 +1264,10 @@ fn to_slint_card(view: &AccountCardView) -> AccountCardData {
     }
 }
 
-fn pack_rows(cards: &[AccountCardView]) -> Vec<AccountRowData> {
-    let mut rows = Vec::with_capacity(cards.len().div_ceil(4));
-    for chunk in cards.chunks(4) {
+fn pack_rows(cards: &[AccountCardView], cols: usize) -> Vec<AccountRowData> {
+    let cols = cols.clamp(1, 4);
+    let mut rows = Vec::with_capacity(cards.len().div_ceil(cols));
+    for chunk in cards.chunks(cols) {
         rows.push(AccountRowData {
             count: chunk.len() as i32,
             c0: chunk.first().map(to_slint_card).unwrap_or_default(),
@@ -1332,6 +1361,31 @@ fn bind_window_callbacks(win: &AppWindow, ctrl: &Rc<RefCell<AppController>>) {
                 AppController::request_close_and_destroy(&rc);
             }
             CloseRequestResponse::HideWindow
+        });
+    }
+
+    // 窗口宽度变化：动态切换 1~4 列网格并同步 Win11 Aero Snap 最大化图标态
+    {
+        let weak = Rc::downgrade(ctrl);
+        win.on_viewport_width_changed(move |width_px| {
+            let Some(rc) = weak.upgrade() else { return };
+            let win_opt = {
+                let mut st = rc.borrow_mut();
+                let next_cols = compute_responsive_grid_cols(width_px as f64);
+                if st.grid_cols != next_cols {
+                    st.grid_cols = next_cols;
+                    st.sync_ui();
+                }
+                st.window.as_ref().map(|w| w.clone_strong())
+            };
+            if let Some(w) = win_opt {
+                let now_max = window_state::is_maximized(w.window());
+                let mut st = rc.borrow_mut();
+                if st.is_maximized != now_max {
+                    st.is_maximized = now_max;
+                    w.set_is_maximized(now_max);
+                }
+            }
         });
     }
 
@@ -1641,10 +1695,15 @@ fn bind_window_callbacks(win: &AppWindow, ctrl: &Rc<RefCell<AppController>>) {
             let delta_col = (dx_px / stride_x).round() as i32;
             let delta_row = (dy_px / stride_y).round() as i32;
             let source_idx = st.accounts.iter().position(|a| a.id == src);
-            let target_idx = source_idx
-                .and_then(|idx| {
-                    compute_grid_drag_target_index(idx, st.accounts.len(), 4, delta_col, delta_row)
-                });
+            let target_idx = source_idx.and_then(|idx| {
+                compute_grid_drag_target_index(
+                    idx,
+                    st.accounts.len(),
+                    st.grid_cols,
+                    delta_col,
+                    delta_row,
+                )
+            });
             let next_over_idx = target_idx
                 .map(|dst| dst as i32)
                 .or_else(|| source_idx.map(|i| i as i32))
@@ -2433,6 +2492,19 @@ mod tests {
         assert_eq!(format_short_version("1.0.0"), "1.0");
         assert_eq!(format_short_version("1.0.0-beta.1"), "1.0");
         assert_eq!(format_short_version("2.1.0"), "2.1");
+    }
+
+    #[test]
+    fn compute_responsive_grid_cols_matches_breakpoints() {
+        assert_eq!(compute_responsive_grid_cols(480.0), 1);
+        assert_eq!(compute_responsive_grid_cols(519.9), 1);
+        assert_eq!(compute_responsive_grid_cols(520.0), 2);
+        assert_eq!(compute_responsive_grid_cols(560.0), 2);
+        assert_eq!(compute_responsive_grid_cols(759.9), 2);
+        assert_eq!(compute_responsive_grid_cols(760.0), 3);
+        assert_eq!(compute_responsive_grid_cols(979.9), 3);
+        assert_eq!(compute_responsive_grid_cols(980.0), 4);
+        assert_eq!(compute_responsive_grid_cols(1600.0), 4);
     }
 
     #[test]

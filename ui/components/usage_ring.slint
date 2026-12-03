@@ -6,13 +6,13 @@ export component UsageRing inherits Rectangle {
     in property <bool> has-value: false;
     in property <int> percentage: 0;
     in property <bool> is-weekly: true;
+    in property <bool> depleted: false;
 
     width: 16px;
     height: 16px;
     background: transparent;
 
     property <int> clamped: has-value ? Math.max(0, Math.min(100, percentage)) : 0;
-    property <bool> depleted: has-value && clamped == 0;
     property <color> ring-color: clamped > 50
         ? (is-weekly ? Theme.ok-wk : Theme.ok-5h)
         : clamped >= 21
@@ -120,6 +120,7 @@ export component UsageRow inherits HorizontalLayout {
                 has-value: slot.present;
                 percentage: slot.percentage;
                 is-weekly: is-weekly;
+                depleted: slot.depleted;
             }
         }
     }

@@ -167,15 +167,49 @@ fn split_message_chunks(text: &str, max_chars: usize) -> Vec<String> {
     }
     let mut chunks = Vec::new();
     let mut current = String::new();
-    let mut count = 0usize;
-    for ch in text.chars() {
-        current.push(ch);
-        count += 1;
-        if count >= max_chars {
-            chunks.push(std::mem::take(&mut current));
-            count = 0;
+    let mut cur_len = 0usize;
+
+    for line in text.split('\n') {
+        let line_len = line.chars().count();
+        if line_len > max_chars {
+            if !current.is_empty() {
+                chunks.push(std::mem::take(&mut current));
+                cur_len = 0;
+            }
+            let mut part = String::new();
+            let mut part_len = 0usize;
+            for ch in line.chars() {
+                part.push(ch);
+                part_len += 1;
+                if part_len >= max_chars {
+                    chunks.push(std::mem::take(&mut part));
+                    part_len = 0;
+                }
+            }
+            if !part.is_empty() {
+                current = part;
+                cur_len = part_len;
+            }
+            continue;
         }
+
+        let added = if current.is_empty() {
+            line_len
+        } else {
+            line_len + 1
+        };
+        if !current.is_empty() && cur_len + added > max_chars {
+            chunks.push(std::mem::take(&mut current));
+            cur_len = 0;
+        }
+        if !current.is_empty() {
+            current.push('\n');
+            cur_len += 1;
+        }
+        current.push_str(line);
+        cur_len += line_len;
     }
+
     if !current.is_empty() {
         chunks.push(current);
     }
@@ -363,9 +397,9 @@ async fn handle_authorized_command(token: &str, chat_id: i64, raw_text: &str) {
                 "AgyKit v{} 远程控制面指令：\n\
                  /acc - 查看所有账号状态、5h/Week 额度与倒计时（0 Token，兼容 /account）\n\
                  /acc <序号|关键词> - 纯本地快照切换账号并等待 10~20s 启动健康检查\n\
-                 /status - 查看 AgyKit/本地面板/Antigravity/当前账号四维状态（兼容 /statue）\n\
+                 /status - 查看本地面板/Antigravity/当前账号运行状态（兼容 /statue）\n\
                  /restart - 优雅重启 Antigravity 客户端\n\
-                 /logs - 查看最近 40 行脱敏运行日志",
+                 /logs - 查看最近 30 条精简运行日志",
                 env!("CARGO_PKG_VERSION")
             );
             let _ = send_plain_message(token, chat_id, &help).await;
@@ -415,12 +449,15 @@ fn format_telegram_accounts_list() -> String {
                 let fmt_pair = |h5: Option<&crate::models::quota::ModelQuota>,
                                 wk: Option<&crate::models::quota::ModelQuota>|
                  -> String {
+                    let wk_proj = wk.map(|s| quota::project_bucket(quota::BucketKind::Weekly, s, now_ts));
                     let mut p = Vec::new();
                     if let Some(s) = h5 {
-                        p.push(quota::project_bucket(quota::BucketKind::FiveHour, s, now_ts).inline_summary);
+                        let (proj, _) =
+                            quota::project_five_hour_with_weekly_cap(s, wk_proj.as_ref(), now_ts);
+                        p.push(proj.inline_summary);
                     }
-                    if let Some(s) = wk {
-                        p.push(quota::project_bucket(quota::BucketKind::Weekly, s, now_ts).inline_summary);
+                    if let Some(proj) = wk_proj {
+                        p.push(proj.inline_summary);
                     }
                     if p.is_empty() {
                         "--".to_string()
@@ -541,7 +578,7 @@ async fn handle_account_cmd(token: &str, chat_id: i64, arg: &str) {
 }
 
 async fn handle_status_cmd(token: &str, chat_id: i64) {
-    let text = tokio::task::spawn_blocking(|| antigravity_capsule::collect_four_part_status(true))
+    let text = tokio::task::spawn_blocking(|| antigravity_capsule::collect_status_summary(true))
         .await
         .unwrap_or_else(|_| "采集运行状态失败".to_string());
 
@@ -567,9 +604,129 @@ async fn handle_restart_cmd(token: &str, chat_id: i64) {
     let _ = send_plain_message(token, chat_id, &reply).await;
 }
 
+fn extract_kv_field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{}=", key);
+    let idx = text.find(&needle)?;
+    let rest = &text[idx + needle.len()..];
+    let val = rest.split(',').next().unwrap_or(rest).trim();
+    (!val.is_empty()).then_some(val)
+}
+
+fn parse_log_line_parts(line: &str) -> Option<(&str, &str, &str)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let split_ws = trimmed.find(char::is_whitespace)?;
+    let ts = &trimmed[..split_ws];
+    let t_pos = ts.find('T')?;
+    let time_part = ts.get(t_pos + 1..t_pos + 9)?;
+    let after_ts = trimmed[split_ws..].trim_start();
+    let lvl_end = after_ts.find(char::is_whitespace)?;
+    let level = &after_ts[..lvl_end];
+    let msg = after_ts[lvl_end..].trim();
+    if msg.is_empty() {
+        return None;
+    }
+    Some((time_part, level, msg))
+}
+
+fn is_tg_log_noise_info(msg: &str) -> bool {
+    msg == "日志系统已完成初始化"
+        || msg.starts_with("日志清理完成：")
+        || msg.starts_with("[Telegram] 启动已排空离线积压消息")
+        || msg.starts_with("[Process] 正在关闭 Antigravity 客户端进程")
+        || msg.starts_with("[Switch] 已回存原热账号最新三端本地快照")
+        || msg.starts_with("[Antigravity 2.0] 原样恢复本地黑盒桌面凭据快照")
+        || msg.starts_with("[DB] 已原样事务还原 state.vscdb 黑盒认证快照")
+        || msg.starts_with("[Process] 已启动原版 Antigravity 客户端:")
+}
+
+fn compact_tg_info_message(msg: &str) -> String {
+    if let Some(rest) = msg.strip_prefix("[Switch] 开始纯本地快照切号:") {
+        let target = extract_kv_field(rest, "target").unwrap_or("--");
+        let source = extract_kv_field(rest, "source").unwrap_or("未知来源");
+        return format!("[切号] 开始 → {}（{}）", target, source);
+    }
+    if let Some(rest) = msg.strip_prefix("[Switch] 纯本地快照切号完成:") {
+        let target = extract_kv_field(rest, "target").unwrap_or("--");
+        let source = extract_kv_field(rest, "source").unwrap_or("未知来源");
+        let total_s = extract_kv_field(rest, "total_s").unwrap_or("?");
+        let health = match extract_kv_field(rest, "health").unwrap_or("") {
+            "进程存活且本地凭据身份已对齐" => "凭据已对齐",
+            other if !other.is_empty() => other,
+            _ => "已完成",
+        };
+        return format!("[切号] 完成 → {}（{}s，{}，{}）", target, total_s, source, health);
+    }
+    if msg.starts_with("AgyKit v") && msg.contains("启动") {
+        let ver = msg
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("v?");
+        return format!("[启动] AgyKit {}", ver);
+    }
+    if let Some(rest) = msg.strip_prefix("[Telegram] 启动内置控制面长轮询（白名单会话数=") {
+        let cnt = rest.trim_end_matches('）');
+        return format!("[TG] 控制面已启动（白名单 {}）", cnt);
+    }
+    if msg == "[Telegram] 已停止内置 Telegram 控制面协程并释放运行状态" {
+        return "[TG] 控制面已停止".to_string();
+    }
+    if let Some(rest) = msg.strip_prefix("[Process] 已同步桌面跟随启动快捷方式") {
+        let state = if rest.contains("mode=enable") {
+            "开启"
+        } else if rest.contains("mode=disable") {
+            "关闭"
+        } else {
+            "已同步"
+        };
+        return format!("[启动] 跟随启动快捷方式已同步（{}）", state);
+    }
+    if let Some(rest) = msg.strip_prefix("[AgyCommand] 已同步固定 Hook 转发脚本:") {
+        let exe_name = rest
+            .rsplit("->")
+            .next()
+            .map(str::trim)
+            .and_then(|p| p.rsplit(['\\', '/']).next())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("AgyKit.exe");
+        return format!("[Hook] 已更新转发脚本 → {}", exe_name);
+    }
+    msg.to_string()
+}
+
+/// 精简格式化 Telegram `/logs` 视图：仅保留 `HH:MM:SS`、过滤底层重复流水、始终保留 WARN/ERROR
+fn format_telegram_logs(raw: &str, max_entries: usize) -> String {
+    let mut entries = Vec::new();
+    for line in raw.lines() {
+        let Some((time_hms, level, msg)) = parse_log_line_parts(line) else {
+            continue;
+        };
+        match level {
+            "WARN" => entries.push(format!("{} ⚠ {}", time_hms, msg)),
+            "ERROR" => entries.push(format!("{} ✖ {}", time_hms, msg)),
+            "INFO" => {
+                if is_tg_log_noise_info(msg) {
+                    continue;
+                }
+                entries.push(format!("{} {}", time_hms, compact_tg_info_message(msg)));
+            }
+            _ => {}
+        }
+    }
+    if entries.is_empty() {
+        return "📄 最近日志\n\n暂无关键运行日志".to_string();
+    }
+    let keep = max_entries.max(1);
+    let start = entries.len().saturating_sub(keep);
+    let selected = &entries[start..];
+    format!("📄 最近日志（共 {} 条）\n\n{}", selected.len(), selected.join("\n"))
+}
+
 async fn handle_logs_cmd(token: &str, chat_id: i64) {
-    let text = tokio::task::spawn_blocking(|| match logger::read_recent_log_lines(40) {
-        Ok(lines) => format!("📄 最近 40 行本地日志（已脱敏）：\n\n{}", lines),
+    let text = tokio::task::spawn_blocking(|| match logger::read_recent_log_lines(200) {
+        Ok(raw) => format_telegram_logs(&raw, 30),
         Err(err) => format!("❌ 读取日志失败：{}", err),
     })
     .await
@@ -620,5 +777,33 @@ mod tests {
             r#"{"ok":false,"error_code":401,"description":"Unauthorized"}"#,
         );
         assert!(unauth.contains("Bot Token"));
+    }
+
+    #[test]
+    fn format_telegram_logs_compacts_time_filters_noise_and_keeps_warnings() {
+        let raw = "\
+2026-12-03T16:46:17.012895900+08:00  INFO [Switch] 开始纯本地快照切号: source=主窗口手动, target=li***9@g***l.com, client_running=true
+2026-12-03T16:46:17.035192500+08:00  INFO [Process] 正在关闭 Antigravity 客户端进程 (count=11)
+2026-12-03T16:46:17.613500600+08:00  INFO [Switch] 已回存原热账号最新三端本地快照: bl***0@g***l.com
+2026-12-03T16:46:31.966069600+08:00  INFO [Switch] 纯本地快照切号完成: source=主窗口手动, target=li***9@g***l.com, total_s=15.0, health=进程存活且本地凭据身份已对齐
+2026-12-03T18:19:22.100803600+08:00  INFO 日志系统已完成初始化
+2026-12-03T18:19:22.126571200+08:00  INFO AgyKit v1.2.0 (Slint 纯 Rust 原生版) 启动... (follow_launch=false, cli_switch=false)
+2026-12-03T18:19:22.187692600+08:00  INFO [Telegram] 启动内置控制面长轮询（白名单会话数=1）
+2026-12-03T18:19:23.681505+08:00  INFO [Telegram] 启动已排空离线积压消息，起始 offset=728061257
+2026-12-03T18:19:25.100000+08:00  WARN [Telegram] 长轮询失败（2s 后重试）: timeout
+2026-12-03T18:19:26.183117800+08:00  INFO";
+
+        let formatted = format_telegram_logs(raw, 30);
+        assert!(!formatted.contains("2026-12-03"));
+        assert!(!formatted.contains("+08:00"));
+        assert!(!formatted.contains("正在关闭 Antigravity"));
+        assert!(!formatted.contains("日志系统已完成初始化"));
+        assert!(!formatted.contains("offset="));
+        assert!(formatted.contains("16:46:17 [切号] 开始 → li***9@g***l.com（主窗口手动）"));
+        assert!(formatted.contains("16:46:31 [切号] 完成 → li***9@g***l.com（15.0s，主窗口手动，凭据已对齐）"));
+        assert!(formatted.contains("18:19:22 [启动] AgyKit v1.2.0"));
+        assert!(formatted.contains("18:19:22 [TG] 控制面已启动（白名单 1）"));
+        assert!(formatted.contains("18:19:25 ⚠ [Telegram] 长轮询失败（2s 后重试）: timeout"));
+        assert!(!formatted.ends_with("INFO"));
     }
 }

@@ -74,14 +74,64 @@ pub fn split_email(email: &str) -> (String, String) {
     }
 }
 
-/// 将单桶缓存按系统当前时间投影为展示槽位：
-/// - 跨过预计重置时间时零网络请求自动显示 ` (已重置)` 与 `100%`（且不再标红）
-/// - 未跨过重置时间时 5h 显示 ` (4h23min)`，Week `>=1d` 显示 ` (3d5h)`、`<1d` 显示 ` (15h53min)`
-fn to_quota_slot(kind: BucketKind, model: Option<&ModelQuota>, now_ts: i64) -> QuotaSlotView {
+/// 将周额度缓存按系统当前时间投影为展示槽位，并同步返回原始投影供同组 5h 联动压制复用
+fn to_weekly_slot(
+    model: Option<&ModelQuota>,
+    now_ts: i64,
+) -> (QuotaSlotView, Option<quota::BucketProjection>) {
+    let Some(m) = model else {
+        return (QuotaSlotView::default(), None);
+    };
+    let proj = quota::project_bucket(BucketKind::Weekly, m, now_ts);
+    let slot = if proj.is_reset {
+        QuotaSlotView {
+            present: true,
+            percentage: 100,
+            text: "已重置".to_string(),
+            reset_text: " (已重置)".to_string(),
+            depleted: false,
+        }
+    } else {
+        QuotaSlotView {
+            present: true,
+            percentage: proj.percentage,
+            text: format!("{}%", proj.percentage),
+            reset_text: if proj.countdown_text.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", proj.countdown_text)
+            },
+            depleted: proj.percentage == 0,
+        }
+    };
+    (slot, Some(proj))
+}
+
+/// 将 5h 额度投影为展示槽位：
+/// 当同组周额度归 0（且未跨过重置时间）时，5h 保留原有左文案（含“已重置”或倒计时），右文案强制显示普通灰字 `0%`，
+/// 圆环进度 `0` 且 `depleted: false`（渲染为灰色空圆圈，仅周额度行标红）。
+fn to_five_hour_slot(
+    model: Option<&ModelQuota>,
+    weekly_proj: Option<&quota::BucketProjection>,
+    now_ts: i64,
+) -> QuotaSlotView {
     let Some(m) = model else {
         return QuotaSlotView::default();
     };
-    let proj = quota::project_bucket(kind, m, now_ts);
+    let (proj, capped_by_weekly) = quota::project_five_hour_with_weekly_cap(m, weekly_proj, now_ts);
+    if capped_by_weekly {
+        return QuotaSlotView {
+            present: true,
+            percentage: 0,
+            text: "0%".to_string(),
+            reset_text: if proj.countdown_text.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", proj.countdown_text)
+            },
+            depleted: false,
+        };
+    }
     if proj.is_reset {
         return QuotaSlotView {
             present: true,
@@ -164,10 +214,14 @@ pub fn build_account_cards_at(
                 .map(quota::extract_display_quotas)
                 .unwrap_or_default();
 
-            let gemini_weekly = to_quota_slot(BucketKind::Weekly, dq.gemini_weekly.as_ref(), now_ts);
-            let gemini_5h = to_quota_slot(BucketKind::FiveHour, dq.gemini_5h.as_ref(), now_ts);
-            let claude_weekly = to_quota_slot(BucketKind::Weekly, dq.claude_weekly.as_ref(), now_ts);
-            let claude_5h = to_quota_slot(BucketKind::FiveHour, dq.claude_5h.as_ref(), now_ts);
+            let (gemini_weekly, gemini_wk_proj) =
+                to_weekly_slot(dq.gemini_weekly.as_ref(), now_ts);
+            let gemini_5h =
+                to_five_hour_slot(dq.gemini_5h.as_ref(), gemini_wk_proj.as_ref(), now_ts);
+            let (claude_weekly, claude_wk_proj) =
+                to_weekly_slot(dq.claude_weekly.as_ref(), now_ts);
+            let claude_5h =
+                to_five_hour_slot(dq.claude_5h.as_ref(), claude_wk_proj.as_ref(), now_ts);
 
             let any_depleted = gemini_weekly.depleted
                 || gemini_5h.depleted
@@ -299,5 +353,40 @@ mod tests {
         assert_eq!(cards[1].health_label, "已停用");
         assert_eq!(cards[1].health_code, "disabled");
         assert!(!cards[1].enabled);
+    }
+
+    #[test]
+    fn weekly_zero_forces_five_hour_to_zero_percent_with_grey_empty_ring() {
+        let base = 1_700_000_000i64;
+        let past = chrono::DateTime::from_timestamp(base - 60, 0)
+            .unwrap()
+            .to_rfc3339();
+        let wk_future = chrono::DateTime::from_timestamp(base + 5 * 86400 + 18 * 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        let mut acc = sample_account("a4", "capped@gmail.com");
+        let mut q = QuotaData::new();
+        q.add_model("gemini-weekly".to_string(), None, 0, wk_future.clone());
+        q.add_model("gemini-5h".to_string(), None, 100, past);
+        q.add_model("3p-weekly".to_string(), None, 0, wk_future);
+        q.add_model("3p-5h".to_string(), None, 88, String::new());
+        acc.quota = Some(q);
+
+        let cards = build_account_cards_at(&[acc], None, None, base);
+        let c = &cards[0];
+        // 周额度行标红；同组 5h 行保持 0% + 灰色空圆圈（depleted = false）
+        assert!(c.gemini_weekly.depleted);
+        assert_eq!(c.gemini_5h.percentage, 0);
+        assert_eq!(c.gemini_5h.text, "0%");
+        assert_eq!(c.gemini_5h.reset_text, " (已重置)");
+        assert!(!c.gemini_5h.depleted);
+
+        assert!(c.claude_weekly.depleted);
+        assert_eq!(c.claude_5h.percentage, 0);
+        assert_eq!(c.claude_5h.text, "0%");
+        assert_eq!(c.claude_5h.reset_text, "");
+        assert!(!c.claude_5h.depleted);
+        assert!(c.any_depleted);
     }
 }

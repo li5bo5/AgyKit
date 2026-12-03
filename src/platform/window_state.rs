@@ -5,12 +5,72 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 const STATE_FILE: &str = "main_window_state.json";
-pub const MIN_WIDTH: f64 = 900.0;
-pub const MIN_HEIGHT: f64 = 320.0;
+pub const MIN_WIDTH: f64 = 560.0;
+pub const MIN_HEIGHT: f64 = 440.0;
 pub const DEFAULT_WIDTH: f64 = 1280.0;
 pub const DEFAULT_HEIGHT: f64 = 620.0;
 const MIN_VISIBLE_WIDTH: f64 = 64.0;
 const MIN_VISIBLE_HEIGHT: f64 = 48.0;
+const RESIZE_EDGE_LOGICAL_PX: f64 = 6.0;
+const RESIZE_CORNER_LOGICAL_PX: f64 = 12.0;
+
+pub const HT_LEFT: isize = 10;
+pub const HT_RIGHT: isize = 11;
+pub const HT_TOP: isize = 12;
+pub const HT_TOPLEFT: isize = 13;
+pub const HT_TOPRIGHT: isize = 14;
+pub const HT_BOTTOM: isize = 15;
+pub const HT_BOTTOMLEFT: isize = 16;
+pub const HT_BOTTOMRIGHT: isize = 17;
+
+/// 纯函数：按窗口物理外框与 DPI 计算 8 向缩放热区命中（四周 6px 边宽 + 四角 12px 延伸角区）
+pub fn hit_test_resize_border(px: i32, py: i32, rect: PhysicalRect, dpi: u32) -> Option<isize> {
+    if px < rect.left || px >= rect.right || py < rect.top || py >= rect.bottom {
+        return None;
+    }
+    let scale = (dpi.max(96) as f64) / 96.0;
+    let edge = (RESIZE_EDGE_LOGICAL_PX * scale).round().max(4.0) as i32;
+    let corner = (RESIZE_CORNER_LOGICAL_PX * scale)
+        .round()
+        .max(edge as f64) as i32;
+
+    let dl = px - rect.left;
+    let dr = rect.right - 1 - px;
+    let dt = py - rect.top;
+    let db = rect.bottom - 1 - py;
+
+    let on_left = dl < edge;
+    let on_right = dr < edge;
+    let on_top = dt < edge;
+    let on_bottom = db < edge;
+
+    if !(on_left || on_right || on_top || on_bottom) {
+        return None;
+    }
+
+    if (on_left || on_top) && dl < corner && dt < corner {
+        return Some(HT_TOPLEFT);
+    }
+    if (on_right || on_top) && dr < corner && dt < corner {
+        return Some(HT_TOPRIGHT);
+    }
+    if (on_left || on_bottom) && dl < corner && db < corner {
+        return Some(HT_BOTTOMLEFT);
+    }
+    if (on_right || on_bottom) && dr < corner && db < corner {
+        return Some(HT_BOTTOMRIGHT);
+    }
+    if on_top {
+        return Some(HT_TOP);
+    }
+    if on_bottom {
+        return Some(HT_BOTTOM);
+    }
+    if on_left {
+        return Some(HT_LEFT);
+    }
+    Some(HT_RIGHT)
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Rect2D {
@@ -172,11 +232,13 @@ pub fn save_main_window_state(state: &MainWindowState) -> Result<(), String> {
 mod win {
     use super::*;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::collections::HashMap;
     use std::ffi::{c_void, OsStr};
     use std::mem;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, HDC, HMONITOR,
         MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
@@ -184,12 +246,100 @@ mod win {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
     };
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowRect, IsIconic, IsZoomed, SendMessageW, SetForegroundWindow, SetWindowPos,
-        ShowWindow, HTCAPTION, SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-        SW_SHOW, WM_NCLBUTTONDOWN,
+        CallWindowProcW, DefWindowProcW, GetWindowRect, IsIconic, IsZoomed, SendMessageW,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, HTCAPTION,
+        SWP_NOACTIVATE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_NCDESTROY,
+        WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETCURSOR, WNDPROC,
     };
+
+    static SUBCLASSED_WNDPROCS: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+
+    fn subclass_map() -> &'static Mutex<HashMap<isize, isize>> {
+        SUBCLASSED_WNDPROCS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    unsafe extern "system" fn main_window_resize_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let key = hwnd as isize;
+        let orig_proc_raw = if msg == WM_NCDESTROY {
+            subclass_map()
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&key))
+                .unwrap_or(0)
+        } else {
+            subclass_map()
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&key).copied())
+                .unwrap_or(0)
+        };
+
+        if msg == WM_NCHITTEST && IsZoomed(hwnd) == 0 {
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut rect) != 0 {
+                let px = (lparam as i32 & 0xFFFF) as i16 as i32;
+                let py = ((lparam as i32 >> 16) & 0xFFFF) as i16 as i32;
+                let dpi = GetDpiForWindow(hwnd);
+                let phys = PhysicalRect {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                };
+                if let Some(hit) = hit_test_resize_border(px, py, phys, dpi) {
+                    return hit;
+                }
+            }
+        } else if msg == WM_SETCURSOR {
+            let hit = lparam & 0xFFFF;
+            if (HT_LEFT..=HT_BOTTOMRIGHT).contains(&hit) {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+        }
+
+        if orig_proc_raw != 0 {
+            let orig_proc: WNDPROC = Some(mem::transmute::<
+                isize,
+                unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+            >(orig_proc_raw));
+            CallWindowProcW(orig_proc, hwnd, msg, wparam, lparam)
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+
+    fn install_resize_subclass(hwnd: HWND) {
+        let key = hwnd as isize;
+        let Ok(mut map) = subclass_map().lock() else {
+            return;
+        };
+        if map.contains_key(&key) {
+            return;
+        }
+        let prev = unsafe {
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_WNDPROC,
+                main_window_resize_wndproc as *const () as usize as isize,
+            )
+        };
+        if prev != 0 {
+            map.insert(key, prev);
+        }
+    }
 
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWA_BORDER_COLOR: u32 = 34;
@@ -459,6 +609,7 @@ mod win {
         let Some(hwnd) = extract_hwnd(window) else {
             return false;
         };
+        install_resize_subclass(hwnd);
         let scale = (window.scale_factor() as f64).max(0.1);
         let state = load_main_window_state().unwrap_or_default();
         let (w, h) = clamp_size(state.width, state.height);
@@ -718,5 +869,32 @@ mod tests {
             MIN_VISIBLE_WIDTH,
             MIN_VISIBLE_HEIGHT
         ));
+    }
+
+    #[test]
+    fn hit_test_resize_border_covers_all_eight_directions_and_dpi() {
+        let rect = PhysicalRect {
+            left: 100,
+            top: 200,
+            right: 900,
+            bottom: 700,
+        };
+        // 100% DPI (96): edge=6px, corner=12px
+        assert_eq!(hit_test_resize_border(100, 200, rect, 96), Some(HT_TOPLEFT));
+        assert_eq!(hit_test_resize_border(110, 202, rect, 96), Some(HT_TOPLEFT));
+        assert_eq!(hit_test_resize_border(899, 200, rect, 96), Some(HT_TOPRIGHT));
+        assert_eq!(hit_test_resize_border(100, 699, rect, 96), Some(HT_BOTTOMLEFT));
+        assert_eq!(hit_test_resize_border(899, 699, rect, 96), Some(HT_BOTTOMRIGHT));
+        assert_eq!(hit_test_resize_border(500, 202, rect, 96), Some(HT_TOP));
+        assert_eq!(hit_test_resize_border(500, 697, rect, 96), Some(HT_BOTTOM));
+        assert_eq!(hit_test_resize_border(102, 450, rect, 96), Some(HT_LEFT));
+        assert_eq!(hit_test_resize_border(897, 450, rect, 96), Some(HT_RIGHT));
+        // 内部点（含关闭按钮核心区域）绝不触发缩放
+        assert_eq!(hit_test_resize_border(500, 450, rect, 96), None);
+        assert_eq!(hit_test_resize_border(890, 210, rect, 96), None);
+        // 150% DPI (144): edge=9px, corner=18px
+        assert_eq!(hit_test_resize_border(108, 450, rect, 144), Some(HT_LEFT));
+        assert_eq!(hit_test_resize_border(115, 205, rect, 144), Some(HT_TOPLEFT));
+        assert_eq!(hit_test_resize_border(115, 450, rect, 144), None);
     }
 }

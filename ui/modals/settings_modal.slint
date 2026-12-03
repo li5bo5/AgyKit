@@ -185,7 +185,7 @@ export component SettingsModal inherits Rectangle {
         }
 
         Rectangle {
-            width: 588px;
+            width: Math.min(588px, root.width - 32px);
             height: Math.min(rows-col.preferred-height + 88px, root.height - 48px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
@@ -193,6 +193,7 @@ export component SettingsModal inherits Rectangle {
             border-width: 1px;
             border-color: Theme.border-strong;
             background: Theme.card;
+            clip: true;
             drop-shadow-blur: 24px;
             drop-shadow-color: #00000055;
             drop-shadow-offset-y: 8px;

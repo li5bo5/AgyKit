@@ -6,6 +6,7 @@ import { UsageRow } from "usage_ring.slint";
 export component AccountCard inherits Rectangle {
     in property <AccountCardData> account;
     in property <int> slot-index: -1;
+    in property <int> grid-cols: 4;
     in property <int> dragging-index: -1;
     in property <int> drag-over-index: -1;
     in property <length> grid-stride-x: 0px;
@@ -40,19 +41,19 @@ export component AccountCard inherits Rectangle {
         return slot-index;
     }
 
+    property <int> safe-cols: Math.max(1, root.grid-cols);
     property <int> shifted-index: compute-shifted-index();
     property <length> target-shift-x: slot-index >= 0 && shifted-index != slot-index
-        ? (Math.mod(shifted-index, 4) - Math.mod(slot-index, 4)) * grid-stride-x
+        ? (Math.mod(shifted-index, safe-cols) - Math.mod(slot-index, safe-cols)) * grid-stride-x
         : 0px;
     property <length> target-shift-y: slot-index >= 0 && shifted-index != slot-index
-        ? (Math.floor(shifted-index / 4) - Math.floor(slot-index / 4)) * grid-stride-y
+        ? (Math.floor(shifted-index / safe-cols) - Math.floor(slot-index / safe-cols)) * grid-stride-y
         : 0px;
 
     preferred-width: 0px;
     min-width: 0px;
     horizontal-stretch: 1;
-    min-height: body.preferred-height;
-    preferred-height: body.preferred-height;
+    height: body.preferred-height;
     background: transparent;
 
     // 底层 TouchArea 槽位在拖拽期间保持原地静止（防指针坐标正反馈抽搐），视觉层 `card-surface` 独立平滑位移动画
@@ -349,8 +350,7 @@ export component AccountCard inherits Rectangle {
 
             // ===== 额度面板 =====
             Rectangle {
-                min-height: 114px;
-                vertical-stretch: 1;
+                height: quota-col.preferred-height;
                 border-radius: 8px;
                 border-width: 1px;
                 border-color: account.any-depleted
@@ -365,11 +365,11 @@ export component AccountCard inherits Rectangle {
                         : Theme.subtle;
                 clip: true;
 
-                VerticalLayout {
+                quota-col := VerticalLayout {
                     padding: 10px;
                     spacing: 6px;
 
-                    VerticalLayout {
+                    if account.gemini-weekly.present || account.gemini-5h.present || (!account.claude-weekly.present && !account.claude-5h.present) : VerticalLayout {
                         spacing: 1px;
                         Text {
                             text: "Gemini Models";
@@ -379,7 +379,7 @@ export component AccountCard inherits Rectangle {
                             height: 17px;
                             vertical-alignment: center;
                         }
-                        UsageRow {
+                        if account.gemini-weekly.present || !account.gemini-5h.present : UsageRow {
                             label: "Week";
                             slot: account.gemini-weekly;
                             is-weekly: true;
@@ -391,7 +391,7 @@ export component AccountCard inherits Rectangle {
                         }
                     }
 
-                    VerticalLayout {
+                    if account.claude-weekly.present || account.claude-5h.present || (!account.gemini-weekly.present && !account.gemini-5h.present) : VerticalLayout {
                         spacing: 1px;
                         Text {
                             text: "Claude and GPT models";
@@ -401,7 +401,7 @@ export component AccountCard inherits Rectangle {
                             height: 17px;
                             vertical-alignment: center;
                         }
-                        UsageRow {
+                        if account.claude-weekly.present || !account.claude-5h.present : UsageRow {
                             label: "Week";
                             slot: account.claude-weekly;
                             is-weekly: true;

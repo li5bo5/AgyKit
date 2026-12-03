@@ -36,14 +36,15 @@ export component BackupConflictModal inherits Rectangle {
         }
 
         Rectangle {
-            width: 440px;
-            height: card-body.preferred-height;
+            width: Math.min(440px, root.width - 32px);
+            height: Math.min(card-body.preferred-height, root.height - 48px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-radius: 12px;
             border-width: 1px;
             border-color: Theme.border-strong;
             background: Theme.card;
+            clip: true;
             drop-shadow-blur: 24px;
             drop-shadow-color: #00000055;
             drop-shadow-offset-y: 8px;

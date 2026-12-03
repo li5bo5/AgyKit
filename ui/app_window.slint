@@ -22,6 +22,7 @@ component AccountCardSlot inherits VerticalLayout {
     in property <bool> present: false;
     in property <AccountCardData> account;
     in property <int> slot-index: -1;
+    in property <int> grid-cols: 4;
     in property <int> dragging-index: -1;
     in property <int> drag-over-index: -1;
     in property <length> grid-stride-x: 0px;
@@ -41,11 +42,12 @@ component AccountCardSlot inherits VerticalLayout {
     horizontal-stretch: 1;
     preferred-width: 0px;
     min-width: 0px;
+    alignment: start;
 
     if present : AccountCard {
-        vertical-stretch: 1;
         account: root.account;
         slot-index: root.slot-index;
+        grid-cols: root.grid-cols;
         dragging-index: root.dragging-index;
         drag-over-index: root.drag-over-index;
         grid-stride-x: root.grid-stride-x;
@@ -101,14 +103,15 @@ component LabelPickerModal inherits Rectangle {
         }
 
         Rectangle {
-            width: 348px;
-            height: card-body.preferred-height;
+            width: Math.min(348px, root.width - 32px);
+            height: Math.min(card-body.preferred-height, root.height - 48px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-radius: 12px;
             border-width: 1px;
             border-color: Theme.border-strong;
             background: Theme.card;
+            clip: true;
             drop-shadow-blur: 24px;
             drop-shadow-color: #00000055;
             drop-shadow-offset-y: 8px;
@@ -223,9 +226,9 @@ export component AppWindow inherits Window {
     title: "AgyKit " + root.app-version;
     icon: @image-url("../assets/128x128.png");
     no-frame: true;
-    resize-border-width: root.is-maximized ? 0px : 5px;
-    min-width: 900px;
-    min-height: 320px;
+    resize-border-width: 0px;
+    min-width: 560px;
+    min-height: 440px;
     preferred-width: 1280px;
     preferred-height: 620px;
     background: Theme.bg;
@@ -254,6 +257,7 @@ export component AppWindow inherits Window {
     in property <bool> launching-client: false;
     in property <bool> any-switching: false;
     in property <int> account-count: 0;
+    in-out property <int> grid-cols: 4;
     in property <[AccountRowData]> account-rows: [];
 
     // ===== 拖拽排序态 =====
@@ -311,6 +315,7 @@ export component AppWindow inherits Window {
     in property <string> backup-conflict-summary: "";
 
     // ===== 窗口与标题栏回调 =====
+    callback viewport-width-changed(float);
     callback titlebar-drag();
     callback minimize-clicked();
     callback toggle-maximize-clicked();
@@ -364,6 +369,9 @@ export component AppWindow inherits Window {
         background: Theme.bg;
         border-width: 1px;
         border-color: Theme.border;
+        changed width => {
+            root.viewport-width-changed(self.width / 1px);
+        }
 
         VerticalLayout {
             width: 100%;
@@ -461,7 +469,7 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             alignment: center;
                             Rectangle {
-                                width: 92px;
+                                width: 84px;
                                 height: 26px;
                                 border-radius: 13px;
                                 border-width: 1px;
@@ -495,7 +503,7 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             alignment: center;
                             Rectangle {
-                                width: 92px;
+                                width: 80px;
                                 height: 26px;
                                 border-radius: 13px;
                                 border-width: 1px;
@@ -521,7 +529,7 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             alignment: center;
                             Rectangle {
-                                width: 92px;
+                                width: 58px;
                                 height: 26px;
                                 border-radius: 13px;
                                 border-width: 1px;
@@ -737,7 +745,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // 4 列账号卡片滚动网格
+                // 1~4 列响应式账号卡片滚动网格
                 if account-count > 0 : ScrollView {
                     width: 100%;
                     height: 100%;
@@ -752,7 +760,7 @@ export component AppWindow inherits Window {
                         alignment: center;
 
                         grid-stage := Rectangle {
-                            width: Math.min(parent.width, 1280px);
+                            width: parent.width;
                             min-height: grid-rows.preferred-height;
                             preferred-height: grid-rows.preferred-height;
                             background: transparent;
@@ -769,7 +777,8 @@ export component AppWindow inherits Window {
                                     AccountCardSlot {
                                         present: row.count > 0;
                                         account: row.c0;
-                                        slot-index: row-idx * 4 + 0;
+                                        slot-index: row-idx * root.grid-cols + 0;
+                                        grid-cols: root.grid-cols;
                                         dragging-index: root.dragging-index;
                                         drag-over-index: root.drag-over-index;
                                         grid-stride-x: root.drag-card-width + 12px;
@@ -796,10 +805,11 @@ export component AppWindow inherits Window {
                                         drag-released() => { root.drag-finished(); }
                                     }
 
-                                    AccountCardSlot {
+                                    if root.grid-cols > 1 : AccountCardSlot {
                                         present: row.count > 1;
                                         account: row.c1;
-                                        slot-index: row-idx * 4 + 1;
+                                        slot-index: row-idx * root.grid-cols + 1;
+                                        grid-cols: root.grid-cols;
                                         dragging-index: root.dragging-index;
                                         drag-over-index: root.drag-over-index;
                                         grid-stride-x: root.drag-card-width + 12px;
@@ -826,10 +836,11 @@ export component AppWindow inherits Window {
                                         drag-released() => { root.drag-finished(); }
                                     }
 
-                                    AccountCardSlot {
+                                    if root.grid-cols > 2 : AccountCardSlot {
                                         present: row.count > 2;
                                         account: row.c2;
-                                        slot-index: row-idx * 4 + 2;
+                                        slot-index: row-idx * root.grid-cols + 2;
+                                        grid-cols: root.grid-cols;
                                         dragging-index: root.dragging-index;
                                         drag-over-index: root.drag-over-index;
                                         grid-stride-x: root.drag-card-width + 12px;
@@ -856,10 +867,11 @@ export component AppWindow inherits Window {
                                         drag-released() => { root.drag-finished(); }
                                     }
 
-                                    AccountCardSlot {
+                                    if root.grid-cols > 3 : AccountCardSlot {
                                         present: row.count > 3;
                                         account: row.c3;
-                                        slot-index: row-idx * 4 + 3;
+                                        slot-index: row-idx * root.grid-cols + 3;
+                                        grid-cols: root.grid-cols;
                                         dragging-index: root.dragging-index;
                                         drag-over-index: root.drag-over-index;
                                         grid-stride-x: root.drag-card-width + 12px;
@@ -978,7 +990,7 @@ export component AppWindow inherits Window {
 
         // ===== 右下角自适应折行 Toast 通知条（显式绑定内容宽高，彻底修复全屏遮挡缺陷）=====
         if toast-visible : Rectangle {
-            width: Math.min(Math.max(toast-layout.preferred-width, 180px), 460px);
+            width: Math.min(Math.max(toast-layout.preferred-width, 180px), Math.min(460px, parent.width - 32px));
             height: toast-layout.preferred-height;
             x: parent.width - self.width - 16px;
             y: parent.height - self.height - 16px;

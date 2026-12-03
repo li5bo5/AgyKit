@@ -31,11 +31,10 @@ mod win {
         PIPE_WAIT,
     };
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-    use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId, OpenMutexW};
+    use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
     use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
     const MUTEX_NAME: &str = "Local\\AgyKit_SingleInstance_Mutex";
-    const MUTEX_SYNCHRONIZE: u32 = 0x0010_0000;
     const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
     const MAX_CONCURRENT_PIPE_READERS: usize = 8;
     static ACTIVE_PIPE_READERS: AtomicUsize = AtomicUsize::new(0);
@@ -139,20 +138,6 @@ mod win {
             stop_flag,
             pipe_name,
         }))
-    }
-
-    /// 只读探测当前会话中 AgyKit 守护进程单实例互斥锁是否存活（进程崩溃或退出后内核立即释放）
-    pub fn is_daemon_instance_running() -> bool {
-        let wide = to_wide(MUTEX_NAME);
-        let handle = unsafe { OpenMutexW(MUTEX_SYNCHRONIZE, 0, wide.as_ptr()) };
-        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
-            unsafe {
-                CloseHandle(handle);
-            }
-            true
-        } else {
-            false
-        }
     }
 
     fn forward_args_to_existing(pipe_name: &str, args: &[String]) -> Result<(), String> {
@@ -315,12 +300,9 @@ mod win {
     pub fn acquire_or_forward(_args: &[String]) -> Result<Option<SingleInstanceGuard>, String> {
         Ok(Some(SingleInstanceGuard))
     }
-    pub fn is_daemon_instance_running() -> bool {
-        false
-    }
 }
 
-pub use win::{acquire_or_forward, is_daemon_instance_running};
+pub use win::acquire_or_forward;
 
 pub fn dispatch_forwarded_args(args: &[String]) {
     if let Some(account_id) = agy_command::parse_switch_account_arg(args) {

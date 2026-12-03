@@ -102,6 +102,27 @@ pub fn project_bucket(
     }
 }
 
+/// 结合同组周额度投影 5h 槽位：
+/// 当同组周额度处于未重置且归 0 时，5h 强制归 0（保留原有重置/倒计时文案），返回 `(projection, capped_by_weekly)`。
+pub fn project_five_hour_with_weekly_cap(
+    h5_slot: &crate::models::quota::ModelQuota,
+    weekly_proj: Option<&BucketProjection>,
+    now_ts: i64,
+) -> (BucketProjection, bool) {
+    let mut proj = project_bucket(BucketKind::FiveHour, h5_slot, now_ts);
+    let weekly_depleted = weekly_proj.is_some_and(|w| !w.is_reset && w.percentage <= 0);
+    if weekly_depleted {
+        proj.percentage = 0;
+        proj.inline_summary = if proj.countdown_text.is_empty() {
+            "5h 0%".to_string()
+        } else {
+            format!("5h 0% ({})", proj.countdown_text)
+        };
+        return (proj, true);
+    }
+    (proj, false)
+}
+
 /// 格式化剩余重置时间：
 /// - 5h：`4h23min`（不足 1 小时显示 `23min`）
 /// - Week：≥ 1 天显示 `3d5h`，< 1 天显示 `15h53min`（不足 1 小时显示 `53min`）
@@ -615,7 +636,10 @@ pub(crate) fn is_pro_quota(quota: &QuotaData) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if raw_tier.contains("free") {
+    if raw_tier.contains("free")
+        || raw_tier.contains("starter")
+        || raw_tier.contains("unspecified")
+    {
         return false;
     }
     let has_5h_bucket = quota.models.iter().any(|m| {
@@ -650,7 +674,7 @@ pub(crate) fn normalize_custom_label(raw: Option<&str>) -> Option<&'static str> 
     }
 }
 
-fn is_ultra_quota(quota: &QuotaData) -> bool {
+pub(crate) fn is_ultra_quota(quota: &QuotaData) -> bool {
     quota
         .subscription_tier
         .as_deref()
@@ -902,5 +926,80 @@ mod tests {
         )
         .expect("should pick pro_soon_wk");
         assert_eq!(picked.account_id, "pro_soon_wk");
+    }
+
+    #[test]
+    fn weekly_zero_caps_same_group_five_hour_to_zero_while_preserving_reset_label() {
+        let base = 1_700_000_000i64;
+        let past = chrono::DateTime::from_timestamp(base - 60, 0)
+            .unwrap()
+            .to_rfc3339();
+        let h5_future = chrono::DateTime::from_timestamp(base + 3 * 3600 + 4 * 60, 0)
+            .unwrap()
+            .to_rfc3339();
+        let wk_future = chrono::DateTime::from_timestamp(base + 5 * 86400 + 6 * 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        let wk_zero_slot = crate::models::quota::ModelQuota {
+            name: "3p-weekly".to_string(),
+            display_name: None,
+            percentage: 0,
+            reset_time: wk_future.clone(),
+        };
+        let wk_zero_proj = project_bucket(BucketKind::Weekly, &wk_zero_slot, base);
+
+        // 1. 5h 已过重置时间，但周额度仍为 0 -> 强制 0% 且保留“已重置”文案
+        let h5_reset = crate::models::quota::ModelQuota {
+            name: "3p-5h".to_string(),
+            display_name: None,
+            percentage: 100,
+            reset_time: past.clone(),
+        };
+        let (p1, capped1) = project_five_hour_with_weekly_cap(&h5_reset, Some(&wk_zero_proj), base);
+        assert!(capped1);
+        assert_eq!(p1.percentage, 0);
+        assert_eq!(p1.countdown_text, "已重置");
+        assert_eq!(p1.inline_summary, "5h 0% (已重置)");
+
+        // 2. 5h 仍有剩余倒计时与百分比，但周额度为 0 -> 强制 0% 且保留倒计时
+        let h5_active = crate::models::quota::ModelQuota {
+            name: "3p-5h".to_string(),
+            display_name: None,
+            percentage: 88,
+            reset_time: h5_future,
+        };
+        let (p2, capped2) =
+            project_five_hour_with_weekly_cap(&h5_active, Some(&wk_zero_proj), base);
+        assert!(capped2);
+        assert_eq!(p2.percentage, 0);
+        assert_eq!(p2.countdown_text, "3h4min");
+        assert_eq!(p2.inline_summary, "5h 0% (3h4min)");
+
+        // 3. 5h 无重置时间 -> 强制 0% 且简写 "5h 0%"
+        let h5_plain = crate::models::quota::ModelQuota {
+            name: "3p-5h".to_string(),
+            display_name: None,
+            percentage: 100,
+            reset_time: String::new(),
+        };
+        let (p3, capped3) = project_five_hour_with_weekly_cap(&h5_plain, Some(&wk_zero_proj), base);
+        assert!(capped3);
+        assert_eq!(p3.percentage, 0);
+        assert_eq!(p3.inline_summary, "5h 0%");
+
+        // 4. 周额度已过重置时间 -> 解除压制，5h 恢复正常展示
+        let wk_reset_slot = crate::models::quota::ModelQuota {
+            name: "3p-weekly".to_string(),
+            display_name: None,
+            percentage: 0,
+            reset_time: past,
+        };
+        let wk_reset_proj = project_bucket(BucketKind::Weekly, &wk_reset_slot, base);
+        let (p4, capped4) =
+            project_five_hour_with_weekly_cap(&h5_plain, Some(&wk_reset_proj), base);
+        assert!(!capped4);
+        assert_eq!(p4.percentage, 100);
+        assert_eq!(p4.inline_summary, "5h 100%");
     }
 }
