@@ -28,15 +28,52 @@ export struct AccountCardData {
     enabled: bool,
     is-current: bool,
     is-switching: bool,
-    health-label: string,
-    health-code: string,
     display-label: string,
     label-verified: bool,
-    label-hint: string,
     any-depleted: bool,
 
     gemini-weekly: QuotaSlotData,
     gemini-5h: QuotaSlotData,
     claude-weekly: QuotaSlotData,
     claude-5h: QuotaSlotData,
+}
+
+export struct UsageOverviewData {
+    has-data: bool,
+    baseline-ready: bool,
+    actual-compact: string,
+    actual-exact: string,
+    calls-text: string,
+    uncached-text: string,
+    cached-text: string,
+    think-text: string,
+    out-text: string,
+    cache-hit-text: string,
+    cache-hit-ratio: float,
+    think-share-text: string,
+    total-with-cache-text: string,
+    sync-status-text: string,
+    error-text: string,
+}
+
+export struct UsageModelItem {
+    model-name: string,
+    actual-text: string,
+    share-text: string,
+    detail-text: string,
+    is-unknown: bool,
+}
+
+export struct UsageAccountGroupItem {
+    account-key: string,
+    title: string,
+    badge: string,
+    is-current: bool,
+    is-unattributed: bool,
+    collapsed: bool,
+    actual-text: string,
+    share-text: string,
+    share-ratio: float,
+    summary-text: string,
+    models: [UsageModelItem],
 }

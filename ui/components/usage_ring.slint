@@ -1,126 +1,94 @@
 import { Theme } from "../theme.slint";
 import { QuotaSlotData } from "../types.slint";
 
-/// 还原 Antigravity View Usage 16px 圆环进度条
-export component UsageRing inherits Rectangle {
-    in property <bool> has-value: false;
-    in property <int> percentage: 0;
+/// 紧凑全宽横向配额进度条（上行标签/倒计时 + 百分比/耗尽告警图标，下行 4px 等宽轨道便于多卡横向比对）
+export component UsageRow inherits VerticalLayout {
+    in property <string> label;
+    in property <QuotaSlotData> slot;
     in property <bool> is-weekly: true;
-    in property <bool> depleted: false;
 
-    width: 16px;
-    height: 16px;
-    background: transparent;
-
-    property <int> clamped: has-value ? Math.max(0, Math.min(100, percentage)) : 0;
-    property <color> ring-color: clamped > 50
+    property <int> clamped: slot.present ? Math.max(0, Math.min(100, slot.percentage)) : 0;
+    property <color> bar-color: clamped > 50
         ? (is-weekly ? Theme.ok-wk : Theme.ok-5h)
         : clamped >= 21
             ? (is-weekly ? Theme.warn-wk : Theme.warn-5h)
             : (is-weekly ? Theme.danger-wk : Theme.danger-5h);
 
-    property <angle> end-angle: -90deg + clamped * 3.6deg;
-    property <float> end-x: 8.0 + 6.2 * Math.cos(end-angle);
-    property <float> end-y: 8.0 + 6.2 * Math.sin(end-angle);
-
-    // 底层轨道圆环
-    Path {
-        width: 100%;
-        height: 100%;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 16;
-        viewbox-height: 16;
-        fill: transparent;
-        stroke: depleted ? Theme.track-empty : Theme.track;
-        stroke-width: 2.2px;
-
-        MoveTo { x: 8; y: 1.8; }
-        ArcTo { radius-x: 6.2; radius-y: 6.2; x: 8; y: 14.2; sweep: true; }
-        ArcTo { radius-x: 6.2; radius-y: 6.2; x: 8; y: 1.8; sweep: true; }
-    }
-
-    // 100% 满圆
-    if clamped >= 100 : Path {
-        width: 100%;
-        height: 100%;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 16;
-        viewbox-height: 16;
-        fill: transparent;
-        stroke: ring-color;
-        stroke-width: 2.2px;
-
-        MoveTo { x: 8; y: 1.8; }
-        ArcTo { radius-x: 6.2; radius-y: 6.2; x: 8; y: 14.2; sweep: true; }
-        ArcTo { radius-x: 6.2; radius-y: 6.2; x: 8; y: 1.8; sweep: true; }
-    }
-
-    // 1% ~ 99% 动态弧长
-    if clamped > 0 && clamped < 100 : Path {
-        width: 100%;
-        height: 100%;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 16;
-        viewbox-height: 16;
-        fill: transparent;
-        stroke: ring-color;
-        stroke-width: 2.2px;
-        stroke-line-cap: round;
-
-        MoveTo { x: 8; y: 1.8; }
-        ArcTo {
-            radius-x: 6.2;
-            radius-y: 6.2;
-            x: end-x;
-            y: end-y;
-            large-arc: clamped > 50;
-            sweep: true;
-        }
-    }
-}
-
-/// 单行额度展示：左侧名称 + 重置时间，右侧剩余百分比 + 圆环
-export component UsageRow inherits HorizontalLayout {
-    in property <string> label;
-    in property <QuotaSlotData> slot;
-    in property <bool> is-weekly: true;
-
-    height: 19px;
-    spacing: 4px;
-    alignment: space-between;
-
-    Text {
-        horizontal-stretch: 1;
-        min-width: 0px;
-        text: slot.reset-text != "" ? (label + slot.reset-text) : label;
-        font-size: 11px;
-        color: Theme.text-sec;
-        vertical-alignment: center;
-        overflow: elide;
-    }
+    spacing: 3px;
 
     HorizontalLayout {
-        spacing: 5px;
-        alignment: end;
+        height: 15px;
+        spacing: 6px;
+        alignment: space-between;
 
-        Text {
-            text: slot.text;
-            font-size: 11px;
-            font-weight: slot.depleted ? 600 : 500;
-            color: slot.depleted ? Theme.danger-5h : Theme.text-sec;
-            vertical-alignment: center;
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            spacing: 0px;
+            alignment: start;
+
+            Text {
+                text: root.label;
+                font-size: Theme.fs-caption;
+                font-weight: 500;
+                color: Theme.text-sec;
+                vertical-alignment: center;
+            }
+
+            if slot.reset-text != "" : Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: slot.reset-text;
+                font-size: Theme.fs-caption;
+                font-weight: 400;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+                overflow: elide;
+            }
         }
 
-        VerticalLayout {
-            alignment: center;
-            UsageRing {
-                has-value: slot.present;
-                percentage: slot.percentage;
-                is-weekly: is-weekly;
-                depleted: slot.depleted;
+        HorizontalLayout {
+            spacing: 4px;
+            alignment: end;
+
+            if slot.depleted : VerticalLayout {
+                alignment: center;
+                Image {
+                    width: 11px;
+                    height: 11px;
+                    source: @image-url("../../assets/icons/alert.svg");
+                    colorize: Theme.danger-text;
+                    image-fit: contain;
+                }
+            }
+
+            Text {
+                text: slot.text;
+                font-size: Theme.fs-caption;
+                font-weight: 600;
+                color: slot.depleted ? Theme.danger-text : Theme.text;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    Rectangle {
+        height: 4px;
+        border-radius: Theme.r-bar;
+        background: slot.depleted ? Theme.track-empty : Theme.track;
+        clip: true;
+
+        if slot.present && clamped > 0 : Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width * clamped / 100;
+            height: 100%;
+            border-radius: Theme.r-bar;
+            background: root.bar-color;
+
+            animate width {
+                duration: Theme.t-move;
+                easing: cubic-bezier(0.2, 0.8, 0.2, 1.0);
             }
         }
     }

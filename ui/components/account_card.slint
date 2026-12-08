@@ -1,8 +1,14 @@
 import { Theme } from "../theme.slint";
 import { AccountCardData } from "../types.slint";
+import { KitButton, KitIconButton } from "controls.slint";
 import { UsageRow } from "usage_ring.slint";
 
-/// 单张账号卡片（左上角 6 圆点拖拽手柄、第 2 行「标签 / 状态 / 切换账号」严格三等分、极简紧凑间距）
+/// 单张账号卡片：
+/// - 当前活跃卡四周呈柔和浅蓝边框与轻微外发光，无左侧竖条；
+/// - 整张卡片非按钮区域均支持按住拖动排序（4px 位移阈值防误触）；
+/// - 第 1 行：邮箱 + 归属地紧凑图标按钮；
+/// - 第 2 行：状态/紧凑贴合文字的启用切换 + 原位身份标签下拉触发器 + 独立操作按钮；
+/// - 配额区：Gemini / Claude 分组 + Week / 5h 全宽紧凑横向进度条。
 export component AccountCard inherits Rectangle {
     in property <AccountCardData> account;
     in property <int> slot-index: -1;
@@ -15,16 +21,18 @@ export component AccountCard inherits Rectangle {
     in property <bool> is-dragging: false;
     in property <bool> is-drag-over: false;
     in property <bool> any-switching: false;
+    in property <bool> client-running: false;
+    in property <bool> refreshing-quota: false;
 
     callback switch-clicked(string);
+    callback refresh-quota-clicked(string);
     callback country-clicked(string);
     callback toggle-enabled-clicked(string, bool);
-    callback label-picker-clicked(string);
+    callback label-dropdown-clicked(string, string, length, length, length);
     callback drag-started(string, int, length, length, length, length);
     callback drag-pointer-moved(string, length, length);
     callback drag-released();
 
-    // 按当前拖拽源与悬停目标计算每张静止槽位在让位期间应偏移的目标网格索引
     pure function compute-shifted-index() -> int {
         if is-ghost || slot-index < 0 || dragging-index < 0 || drag-over-index < 0 || dragging-index == drag-over-index || slot-index == dragging-index {
             return slot-index;
@@ -50,6 +58,9 @@ export component AccountCard inherits Rectangle {
         ? (Math.floor(shifted-index / safe-cols) - Math.floor(slot-index / safe-cols)) * grid-stride-y
         : 0px;
 
+    property <bool> show-gemini: account.gemini-weekly.present || account.gemini-5h.present || (!account.claude-weekly.present && !account.claude-5h.present);
+    property <bool> show-claude: account.claude-weekly.present || account.claude-5h.present || (!account.gemini-weekly.present && !account.gemini-5h.present);
+
     preferred-width: 0px;
     min-width: 0px;
     horizontal-stretch: 1;
@@ -62,100 +73,86 @@ export component AccountCard inherits Rectangle {
         y: root.target-shift-y;
         width: root.width;
         height: root.height;
-        border-radius: 12px;
+        border-radius: Theme.r-card;
         border-width: is-ghost ? 1.5px : is-drag-over ? 2px : 1px;
         border-color: is-ghost || is-dragging || is-drag-over
             ? Theme.accent
             : account.is-current
                 ? Theme.selected-border
                 : Theme.border;
-        background: is-ghost || account.is-current
-            ? Theme.selected-bg
-            : Theme.card;
-        opacity: (!is-ghost && is-dragging) ? 0.22 : 1.0;
-        drop-shadow-blur: is-ghost ? 22px : 0px;
-        drop-shadow-offset-y: is-ghost ? 10px : 0px;
-        drop-shadow-color: is-ghost ? #00000038 : transparent;
+        background: is-ghost ? Theme.selected-bg : Theme.card;
+        opacity: (!is-ghost && is-dragging) ? 0.22 : (!account.is-current && !account.enabled ? 0.82 : 1.0);
+        drop-shadow-blur: is-ghost ? 18px : (account.is-current ? 8px : 0px);
+        drop-shadow-offset-y: is-ghost ? 8px : 0px;
+        drop-shadow-color: is-ghost
+            ? Theme.shadow-ghost
+            : account.is-current ? Theme.selected-glow : transparent;
 
-        animate x, y, opacity, border-color, background {
-            duration: 180ms;
+        animate x, y {
+            duration: Theme.t-move;
             easing: cubic-bezier(0.2, 0.8, 0.2, 1.0);
         }
 
-        body := VerticalLayout {
-            padding: 12px;
-            spacing: 8px;
+        // 全卡底层拖拽触发热区（位于 4 个交互按钮下方，平时保持常规箭头光标，按住移动超过 4px 启动拖拽排序并切换抓手）
+        card-drag-ta := TouchArea {
+            width: 100%;
+            height: 100%;
+            enabled: !root.is-ghost;
+            property <bool> drag-active: false;
+            mouse-cursor: (is-dragging || self.drag-active) ? grabbing : default;
 
-            // ===== 头部：第 1 行 拖拽手柄 + 邮箱 + 归属地；第 2 行 启用圆点 + 严格三等分（标签 / 状态 / 切换账号）=====
-            VerticalLayout {
-                spacing: 6px;
-
-                HorizontalLayout {
-                    spacing: 6px;
-                    height: 20px;
-
-                    drag-handle := Rectangle {
-                        width: 14px;
-                        height: 20px;
-                        background: transparent;
-
-                        property <color> dot-color: is-ghost || is-dragging || drag-ta.has-hover
-                            ? Theme.text-sec
-                            : Theme.text-muted;
-
-                        // 自绘 2 列 × 3 行 6 圆点拖拽移动标志
-                        VerticalLayout {
-                            alignment: center;
-                            spacing: 2.5px;
-
-                            for _row in [0, 1, 2] : HorizontalLayout {
-                                alignment: center;
-                                spacing: 2.5px;
-                                Rectangle {
-                                    width: 2.5px;
-                                    height: 2.5px;
-                                    border-radius: 1.25px;
-                                    background: drag-handle.dot-color;
-                                }
-                                Rectangle {
-                                    width: 2.5px;
-                                    height: 2.5px;
-                                    border-radius: 1.25px;
-                                    background: drag-handle.dot-color;
-                                }
-                            }
-                        }
-
-                        drag-ta := TouchArea {
-                            enabled: !root.is-ghost;
-                            mouse-cursor: is-dragging ? grabbing : move;
-                            pointer-event(ev) => {
-                                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
-                                    root.drag-started(
-                                        account.id,
-                                        root.slot-index,
-                                        root.width,
-                                        root.height,
-                                        root.absolute-position.x,
-                                        root.absolute-position.y
-                                    );
-                                } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left)
-                                    || ev.kind == PointerEventKind.cancel
-                                {
-                                    root.drag-released();
-                                }
-                            }
-                            moved => {
-                                if self.pressed {
-                                    root.drag-pointer-moved(
-                                        account.id,
-                                        self.mouse-x - self.pressed-x,
-                                        self.mouse-y - self.pressed-y
-                                    );
-                                }
-                            }
-                        }
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                    self.drag-active = false;
+                } else if (ev.kind == PointerEventKind.up && ev.button == PointerEventButton.left)
+                    || ev.kind == PointerEventKind.cancel
+                {
+                    if self.drag-active {
+                        self.drag-active = false;
+                        root.drag-released();
+                    } else {
+                        self.drag-active = false;
                     }
+                }
+            }
+            moved => {
+                if self.pressed {
+                    if !self.drag-active
+                        && (Math.abs(self.mouse-x - self.pressed-x) > 4px || Math.abs(self.mouse-y - self.pressed-y) > 4px)
+                    {
+                        self.drag-active = true;
+                        root.drag-started(
+                            account.id,
+                            root.slot-index,
+                            root.width,
+                            root.height,
+                            root.absolute-position.x,
+                            root.absolute-position.y
+                        );
+                    }
+                    if self.drag-active {
+                        root.drag-pointer-moved(
+                            account.id,
+                            self.mouse-x - self.pressed-x,
+                            self.mouse-y - self.pressed-y
+                        );
+                    }
+                }
+            }
+        }
+
+        body := VerticalLayout {
+            padding: Theme.sp-lg;
+            spacing: 10px;
+
+            // ===== 头部两行 =====
+            VerticalLayout {
+                spacing: Theme.sp-sm;
+
+                // 第 1 行：邮箱 + 归属地外链图标按钮
+                HorizontalLayout {
+                    spacing: Theme.sp-sm;
+                    height: Theme.h-ctrl-xs;
 
                     HorizontalLayout {
                         horizontal-stretch: 1;
@@ -165,7 +162,7 @@ export component AccountCard inherits Rectangle {
                         Text {
                             min-width: 0px;
                             text: account.email-prefix;
-                            font-size: 12px;
+                            font-size: Theme.fs-emph;
                             font-weight: 600;
                             color: Theme.text;
                             vertical-alignment: center;
@@ -176,7 +173,7 @@ export component AccountCard inherits Rectangle {
                             horizontal-stretch: 1;
                             min-width: 0px;
                             text: account.email-domain;
-                            font-size: 12px;
+                            font-size: Theme.fs-body;
                             font-weight: 400;
                             color: Theme.text-muted;
                             vertical-alignment: center;
@@ -184,52 +181,108 @@ export component AccountCard inherits Rectangle {
                         }
                     }
 
-                    Rectangle {
-                        height: 20px;
-                        border-radius: 4px;
-                        background: country-ta.has-hover ? Theme.hover : transparent;
-
-                        HorizontalLayout {
-                            padding-left: 5px;
-                            padding-right: 5px;
-
-                            Text {
-                                text: "归属地 ↗";
-                                font-size: 10px;
-                                font-weight: 500;
-                                color: country-ta.has-hover ? Theme.text : Theme.text-sec;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        country-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.country-clicked(account.email); }
-                        }
+                    KitIconButton {
+                        width: 22px;
+                        height: 22px;
+                        radius: Theme.r-badge;
+                        icon: @image-url("../../assets/icons/external.svg");
+                        icon-size: 12px;
+                        enabled: !root.is-ghost;
+                        idle-color: Theme.text-muted;
+                        hover-color: Theme.text;
+                        clicked => { root.country-clicked(account.email); }
                     }
                 }
 
-                // 第 2 行：左侧 14px 启用圆点开关 + 右侧严格三等分（身份标签 / 运行状态 / 切换账号）
+                // 第 2 行：左侧贴合文字的状态/启用切换 + 弹性空白 + 贴合文字的身份标签 + 唯一操作按钮
                 HorizontalLayout {
-                    spacing: 6px;
-                    height: 20px;
+                    spacing: Theme.sp-sm;
+                    height: Theme.h-ctrl-xs;
 
-                    enable-btn := Rectangle {
-                        width: 14px;
-                        height: 20px;
-                        background: transparent;
+                    // 当前活跃号：静态纯文本状态指示
+                    if account.is-current : HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 5px;
+                        padding-left: 2px;
+                        alignment: start;
 
-                        Rectangle {
-                            width: 7px;
-                            height: 7px;
-                            x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
-                            border-radius: 3.5px;
-                            border-width: account.enabled ? 0px : 1.5px;
-                            border-color: enable-ta.has-hover ? Theme.text-sec : Theme.text-muted;
-                            background: account.enabled
-                                ? (enable-ta.has-hover ? Theme.text : Theme.text-sec)
-                                : transparent;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.accent;
+                            }
+                        }
+
+                        Text {
+                            text: "正在使用";
+                            font-size: Theme.fs-body;
+                            font-weight: 600;
+                            color: Theme.accent-text;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // 非当前号：宽度严格贴合文字的启用/停用切换按钮
+                    if !account.is-current : Rectangle {
+                        horizontal-stretch: 0;
+                        width: enable-row.preferred-width;
+                        height: Theme.h-ctrl-xs;
+                        border-radius: Theme.r-badge;
+                        border-width: (enable-fs.has-focus && !root.is-ghost) ? 1.5px : 1px;
+                        border-color: (enable-fs.has-focus && !root.is-ghost)
+                            ? Theme.focus-ring
+                            : enable-ta.has-hover ? Theme.border-strong : transparent;
+                        background: enable-ta.pressed
+                            ? Theme.pressed
+                            : enable-ta.has-hover ? Theme.hover : transparent;
+
+                        animate background, border-color {
+                            duration: Theme.t-fast;
+                        }
+
+                        enable-fs := FocusScope {
+                            width: 100%;
+                            height: 100%;
+                            enabled: !root.is-ghost;
+                            key-pressed(ev) => {
+                                if !root.is-ghost && (ev.text == Key.Return || ev.text == " ") {
+                                    root.toggle-enabled-clicked(account.id, !account.enabled);
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+
+                        enable-row := HorizontalLayout {
+                            padding-left: 5px;
+                            padding-right: 6px;
+                            spacing: 5px;
+                            alignment: start;
+
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 7px;
+                                    height: 7px;
+                                    border-radius: 3.5px;
+                                    border-width: account.enabled ? 0px : 1.5px;
+                                    border-color: enable-ta.has-hover ? Theme.text-sec : Theme.text-muted;
+                                    background: account.enabled ? Theme.ok-5h : transparent;
+                                }
+                            }
+
+                            Text {
+                                text: account.enabled ? "已启用" : "已停用";
+                                font-size: Theme.fs-body;
+                                font-weight: 400;
+                                color: account.enabled
+                                    ? (enable-ta.has-hover ? Theme.text : Theme.text-sec)
+                                    : Theme.text-muted;
+                                vertical-alignment: center;
+                            }
                         }
 
                         enable-ta := TouchArea {
@@ -239,144 +292,138 @@ export component AccountCard inherits Rectangle {
                         }
                     }
 
-                    // 三等分胶囊容器（每格 horizontal-stretch: 1; preferred-width: 0px，严格平分宽度）
-                    HorizontalLayout {
+                    Rectangle {
                         horizontal-stretch: 1;
-                        min-width: 0px;
-                        spacing: 6px;
+                        background: transparent;
+                    }
 
-                        // 格 1：身份标签（可点击修改/核验）
-                        Rectangle {
-                            horizontal-stretch: 1;
-                            preferred-width: 0px;
-                            min-width: 0px;
-                            height: 20px;
-                            border-radius: 4px;
-                            border-width: 1px;
-                            border-color: account.label-verified ? Theme.ok-border : Theme.danger-border;
-                            background: account.label-verified ? Theme.ok-bg : Theme.danger-bg-strong;
+                    // 身份标签（严格贴合文字宽度 + 高对比度语义文字色 + 原位下拉菜单锚点）
+                    label-chip := Rectangle {
+                        horizontal-stretch: 0;
+                        width: label-row.preferred-width;
+                        height: Theme.h-ctrl-xs;
+                        border-radius: Theme.r-badge;
+                        border-width: (label-fs.has-focus && !root.is-ghost) ? 1.5px : 1px;
+                        border-color: (label-fs.has-focus && !root.is-ghost)
+                            ? Theme.focus-ring
+                            : account.label-verified ? Theme.ok-border : Theme.danger-border;
+                        background: account.label-verified ? Theme.ok-bg : Theme.danger-bg-strong;
+                        opacity: label-ta.pressed ? 0.8 : 1.0;
+
+                        animate border-color, opacity {
+                            duration: Theme.t-fast;
+                        }
+
+                        label-fs := FocusScope {
+                            width: 100%;
+                            height: 100%;
+                            enabled: !root.is-ghost;
+                            key-pressed(ev) => {
+                                if !root.is-ghost && (ev.text == Key.Return || ev.text == " ") {
+                                    root.label-dropdown-clicked(
+                                        account.id,
+                                        account.display-label,
+                                        label-chip.absolute-position.x,
+                                        label-chip.absolute-position.y,
+                                        label-chip.height
+                                    );
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+
+                        label-row := HorizontalLayout {
+                            padding-left: 6px;
+                            padding-right: 4px;
+                            spacing: 2px;
+                            alignment: center;
 
                             Text {
-                                text: account.display-label + " ▾";
-                                font-size: 10px;
+                                text: account.display-label;
+                                font-size: Theme.fs-caption;
                                 font-weight: 600;
-                                color: account.label-verified ? Theme.ok-5h : Theme.danger-5h;
-                                horizontal-alignment: center;
+                                color: account.label-verified ? Theme.ok-text : Theme.danger-text;
                                 vertical-alignment: center;
-                                overflow: elide;
                             }
 
-                            TouchArea {
-                                enabled: !root.is-ghost;
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    root.label-picker-clicked(account.id);
+                            VerticalLayout {
+                                alignment: center;
+                                Image {
+                                    width: 10px;
+                                    height: 10px;
+                                    source: @image-url("../../assets/icons/chevron-down.svg");
+                                    colorize: account.label-verified ? Theme.ok-text : Theme.danger-text;
+                                    image-fit: contain;
                                 }
                             }
                         }
 
-                        // 格 2：状态徽章（活跃中 / 休眠中 / 已停用）
-                        Rectangle {
-                            horizontal-stretch: 1;
-                            preferred-width: 0px;
-                            min-width: 0px;
-                            height: 20px;
-                            border-radius: 4px;
-                            border-width: 1px;
-                            border-color: account.health-code == "active"
-                                ? Theme.selected-border
-                                : Theme.border;
-                            background: account.health-code == "active"
-                                ? Theme.selected-cap-bg
-                                : Theme.subtle;
-                            opacity: account.health-code == "disabled" ? 0.72 : 1.0;
-
-                            Text {
-                                text: account.health-label;
-                                font-size: 10px;
-                                font-weight: 600;
-                                color: account.health-code == "active"
-                                    ? Theme.accent
-                                    : account.health-code == "disabled"
-                                        ? Theme.text-muted
-                                        : Theme.text-sec;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                                overflow: elide;
+                        label-ta := TouchArea {
+                            enabled: !root.is-ghost;
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.label-dropdown-clicked(
+                                    account.id,
+                                    account.display-label,
+                                    label-chip.absolute-position.x,
+                                    label-chip.absolute-position.y,
+                                    label-chip.height
+                                );
                             }
                         }
+                    }
 
-                        // 格 3：切换账号按钮（冷号可点击切换，当前号显示「当前账号」，停用号显示「未启用」）
-                        Rectangle {
-                            horizontal-stretch: 1;
-                            preferred-width: 0px;
-                            min-width: 0px;
-                            height: 20px;
-                            border-radius: 4px;
-                            border-width: 1px;
-                            border-color: (account.enabled && !account.is-current && !any-switching && switch-ta.has-hover)
-                                ? Theme.border-strong
-                                : Theme.border;
-                            background: (account.enabled && !account.is-current && !any-switching && switch-ta.has-hover)
-                                ? Theme.hover
-                                : Theme.subtle;
-                            opacity: account.is-current
-                                ? 0.75
-                                : (!account.enabled || any-switching) ? 0.55 : 1.0;
+                    // 唯一主操作按钮
+                    KitButton {
+                        property <bool> action-enabled: account.is-current
+                            ? (root.client-running && !root.any-switching && !root.refreshing-quota)
+                            : (account.enabled && !root.any-switching);
 
-                            Text {
-                                text: account.is-current
-                                    ? "当前账号"
-                                    : !account.enabled
-                                        ? "未启用"
-                                        : account.is-switching ? "切换中..." : "切换账号";
-                                font-size: 10px;
-                                font-weight: (account.enabled && !account.is-current) ? 600 : 500;
-                                color: (account.is-current || !account.enabled) ? Theme.text-muted : Theme.text;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-
-                            switch-ta := TouchArea {
-                                enabled: !root.is-ghost && account.enabled && !account.is-current && !any-switching;
-                                mouse-cursor: (!account.enabled || account.is-current || any-switching) ? not-allowed : pointer;
-                                clicked => { root.switch-clicked(account.id); }
+                        height: Theme.h-ctrl-xs;
+                        pad-x: 8px;
+                        compact: true;
+                        variant: "ghost";
+                        font-size: Theme.fs-body;
+                        font-weight: action-enabled ? 600 : 400;
+                        enabled: !root.is-ghost && action-enabled;
+                        text: account.is-current
+                            ? (root.refreshing-quota ? "刷新中..." : "刷新额度")
+                            : !account.enabled
+                                ? "已停用"
+                                : account.is-switching ? "切换中..." : "切换";
+                        clicked => {
+                            if account.is-current {
+                                root.refresh-quota-clicked(account.id);
+                            } else {
+                                root.switch-clicked(account.id);
                             }
                         }
                     }
                 }
             }
 
-            // ===== 额度面板 =====
+            // ===== 额度面板（Gemini / Claude 分组 + Week / 5h 紧凑全宽横向进度条）=====
             Rectangle {
                 height: quota-col.preferred-height;
-                border-radius: 8px;
+                border-radius: Theme.r-panel;
                 border-width: 1px;
-                border-color: account.any-depleted
-                    ? Theme.danger-border
-                    : account.is-current
-                        ? Theme.selected-border
-                        : Theme.border;
-                background: account.any-depleted
-                    ? Theme.danger-bg
-                    : account.is-current
-                        ? Theme.selected-cap-bg
-                        : Theme.subtle;
+                border-color: account.any-depleted ? Theme.danger-border : Theme.border;
+                background: account.any-depleted ? Theme.danger-bg : Theme.subtle;
                 clip: true;
 
                 quota-col := VerticalLayout {
                     padding: 10px;
-                    spacing: 6px;
+                    spacing: Theme.sp-md;
 
-                    if account.gemini-weekly.present || account.gemini-5h.present || (!account.claude-weekly.present && !account.claude-5h.present) : VerticalLayout {
-                        spacing: 1px;
+                    if root.show-gemini : VerticalLayout {
+                        spacing: 5px;
                         Text {
-                            text: "Gemini Models";
-                            font-size: 11px;
+                            text: "Gemini";
+                            font-size: Theme.fs-body;
                             font-weight: 600;
                             color: Theme.text;
-                            height: 17px;
+                            height: 16px;
                             vertical-alignment: center;
                         }
                         if account.gemini-weekly.present || !account.gemini-5h.present : UsageRow {
@@ -391,14 +438,19 @@ export component AccountCard inherits Rectangle {
                         }
                     }
 
-                    if account.claude-weekly.present || account.claude-5h.present || (!account.gemini-weekly.present && !account.gemini-5h.present) : VerticalLayout {
-                        spacing: 1px;
+                    if root.show-gemini && root.show-claude : Rectangle {
+                        height: 1px;
+                        background: account.any-depleted ? Theme.danger-border : Theme.border;
+                    }
+
+                    if root.show-claude : VerticalLayout {
+                        spacing: 5px;
                         Text {
-                            text: "Claude and GPT models";
-                            font-size: 11px;
+                            text: "Claude";
+                            font-size: Theme.fs-body;
                             font-weight: 600;
                             color: Theme.text;
-                            height: 17px;
+                            height: 16px;
                             vertical-alignment: center;
                         }
                         if account.claude-weekly.present || !account.claude-5h.present : UsageRow {

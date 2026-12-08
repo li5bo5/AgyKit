@@ -24,6 +24,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_quota_refresh_minutes() -> u32 {
+    3
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserConfig {
@@ -36,6 +40,9 @@ pub struct UserConfig {
     /// 余额归零自动切号模式："off" | "gemini" | "claude" | "both"
     #[serde(default = "default_auto_switch_mode")]
     pub auto_switch_mode: String,
+    /// 活跃热账号定时强刷间隔（分钟）：0(关闭) | 1 | 3 | 5 | 10
+    #[serde(default = "default_quota_refresh_minutes")]
+    pub quota_refresh_minutes: u32,
     /// 是否启用本地对话框 `/acc` 纯 PreInvocation Hook
     #[serde(default = "default_true")]
     pub hook_account_enabled: bool,
@@ -62,6 +69,7 @@ impl Default for UserConfig {
             theme: default_theme(),
             capsule_enabled: true,
             auto_switch_mode: default_auto_switch_mode(),
+            quota_refresh_minutes: default_quota_refresh_minutes(),
             hook_account_enabled: true,
             telegram_enabled: false,
             telegram_chat_id: String::new(),
@@ -83,6 +91,10 @@ fn sanitize_config(mut cfg: UserConfig) -> UserConfig {
         "claude" => "claude".to_string(),
         "both" => "both".to_string(),
         _ => "off".to_string(),
+    };
+    cfg.quota_refresh_minutes = match cfg.quota_refresh_minutes {
+        0 | 1 | 3 | 5 | 10 => cfg.quota_refresh_minutes,
+        _ => default_quota_refresh_minutes(),
     };
     cfg.telegram_chat_id = cfg.telegram_chat_id.trim().to_string();
     cfg.antigravity_app_path = cfg.antigravity_app_path.trim().to_string();
@@ -266,8 +278,27 @@ mod tests {
         assert_eq!(cfg.theme, "dark");
         assert!(!cfg.capsule_enabled);
         assert_eq!(cfg.auto_switch_mode, "off");
+        assert_eq!(cfg.quota_refresh_minutes, 3);
         assert!(cfg.hook_account_enabled);
         assert!(!cfg.telegram_enabled);
+    }
+
+    #[test]
+    fn quota_refresh_minutes_sanitizes_invalid_values_to_default() {
+        for valid in [0u32, 1, 3, 5, 10] {
+            let cfg = UserConfig {
+                quota_refresh_minutes: valid,
+                ..UserConfig::default()
+            };
+            assert_eq!(sanitize_config(cfg).quota_refresh_minutes, valid);
+        }
+        for invalid in [2u32, 4, 7, 15, 60] {
+            let cfg = UserConfig {
+                quota_refresh_minutes: invalid,
+                ..UserConfig::default()
+            };
+            assert_eq!(sanitize_config(cfg).quota_refresh_minutes, 3);
+        }
     }
 
     #[test]

@@ -1,0 +1,365 @@
+import { Theme } from "../theme.slint";
+
+/// 统一轻量原生按钮（严格贴合文字宽度，外部显式设 horizontal-stretch: 1 时支持等分拉伸；带焦点环与 120ms 过渡）
+export component KitButton inherits Rectangle {
+    in property <string> text: "";
+    /// "ghost" | "primary" | "danger" | "danger-solid"
+    in property <string> variant: "ghost";
+    in property <bool> compact: false;
+    in property <bool> pill: false;
+    in property <bool> enabled: true;
+    in property <bool> has-icon: false;
+    in property <image> icon;
+    in property <length> icon-size: 12px;
+    in property <bool> icon-right: false;
+    in property <length> pad-x: compact ? 9px : 12px;
+    in property <length> font-size: Theme.fs-body;
+    in property <int> font-weight: (variant == "primary" || variant == "danger-solid") ? 600 : 500;
+
+    callback clicked();
+
+    property <bool> is-primary: variant == "primary";
+    property <bool> is-danger: variant == "danger";
+    property <bool> is-danger-solid: variant == "danger-solid";
+    property <color> fg-color: !enabled
+        ? Theme.text-muted
+        : is-primary
+            ? Theme.primary-text
+            : is-danger-solid
+                ? Theme.on-danger
+                : is-danger
+                    ? Theme.danger-text
+                    : Theme.text;
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    min-width: btn-row.preferred-width;
+    preferred-width: btn-row.preferred-width;
+    height: compact ? Theme.h-ctrl-sm : Theme.h-ctrl;
+    border-radius: pill ? self.height / 2 : Theme.r-ctrl;
+    border-width: (fs.has-focus && enabled)
+        ? 2px
+        : (is-primary || is-danger-solid) ? 0px : 1px;
+    border-color: (fs.has-focus && enabled)
+        ? Theme.focus-ring
+        : !enabled
+            ? Theme.border
+            : is-danger
+                ? ((ta.has-hover || ta.pressed) ? Theme.danger-border : Theme.border)
+                : ta.has-hover ? Theme.border-strong : Theme.border;
+    background: !enabled
+        ? Theme.subtle
+        : is-primary
+            ? (ta.has-hover ? Theme.primary-hover : Theme.primary-bg)
+            : is-danger-solid
+                ? ((ta.has-hover || ta.pressed) ? Theme.red-btn-hover : Theme.red-btn)
+                : is-danger
+                    ? ((ta.has-hover || ta.pressed) ? Theme.danger-bg-strong : Theme.danger-bg)
+                    : ta.pressed
+                        ? Theme.pressed
+                        : ta.has-hover ? Theme.hover : Theme.btn-surface;
+    opacity: !enabled ? 0.55 : ((is-primary || is-danger-solid) && ta.pressed ? 0.85 : 1.0);
+
+    animate background, border-color, opacity {
+        duration: Theme.t-fast;
+    }
+
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+
+        key-pressed(ev) => {
+            if root.enabled && (ev.text == Key.Return || ev.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    btn-row := HorizontalLayout {
+        padding-left: root.pad-x;
+        padding-right: root.pad-x;
+        spacing: 5px;
+        alignment: center;
+
+        if has-icon && !icon-right : VerticalLayout {
+            alignment: center;
+            Image {
+                width: root.icon-size;
+                height: root.icon-size;
+                source: root.icon;
+                colorize: root.fg-color;
+                image-fit: contain;
+            }
+        }
+
+        if root.text != "" : Text {
+            text: root.text;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+            color: root.fg-color;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if has-icon && icon-right : VerticalLayout {
+            alignment: center;
+            Image {
+                width: root.icon-size;
+                height: root.icon-size;
+                source: root.icon;
+                colorize: root.fg-color;
+                image-fit: contain;
+            }
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : not-allowed;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// 统一单色 SVG 图标按钮（用于关闭、窗口控制、归属地外链等）
+export component KitIconButton inherits Rectangle {
+    in property <image> icon;
+    in property <length> icon-size: 12px;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <length> radius: Theme.r-ctrl;
+    in property <color> idle-color: Theme.text-muted;
+    in property <color> hover-color: Theme.text;
+
+    callback clicked();
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    width: 24px;
+    height: 24px;
+    border-radius: root.radius;
+    border-width: (fs.has-focus && enabled) ? 2px : 0px;
+    border-color: Theme.focus-ring;
+    background: !enabled
+        ? transparent
+        : danger
+            ? (ta.pressed ? Theme.red-btn-hover : ta.has-hover ? Theme.red-btn : transparent)
+            : ta.pressed
+                ? Theme.pressed
+                : ta.has-hover ? Theme.hover : transparent;
+    opacity: enabled ? 1.0 : 0.45;
+
+    animate background {
+        duration: Theme.t-fast;
+    }
+
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+
+        key-pressed(ev) => {
+            if root.enabled && (ev.text == Key.Return || ev.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    Image {
+        width: root.icon-size;
+        height: root.icon-size;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.icon;
+        colorize: (danger && (ta.has-hover || ta.pressed) && enabled)
+            ? Theme.on-danger
+            : (ta.has-hover && enabled) ? root.hover-color : root.idle-color;
+        image-fit: contain;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// 分段选择容器（严格贴合内部选项宽度）
+export component KitSegmented inherits Rectangle {
+    in property <bool> pill: false;
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    width: seg-row.preferred-width;
+    height: seg-row.preferred-height;
+    border-radius: pill ? self.height / 2 : Theme.r-ctrl;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.subtle;
+
+    seg-row := HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        @children
+    }
+}
+
+/// 分段选择单项（带键盘焦点环、严格贴合文字宽度与平滑过渡）
+export component KitSegmentOption inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected: false;
+    in property <bool> disabled: false;
+    in property <bool> pill: false;
+    in property <bool> subtle-active: false;
+    in property <length> item-height: 22px;
+    in property <length> pad-x: 10px;
+    in property <length> font-size: Theme.fs-body;
+
+    callback clicked();
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    width: opt-row.preferred-width;
+    height: item-height;
+    border-radius: pill ? self.height / 2 : Theme.r-badge;
+    border-width: (fs.has-focus && !disabled)
+        ? 1.5px
+        : (selected && subtle-active) ? 1px : 0px;
+    border-color: (fs.has-focus && !disabled)
+        ? Theme.focus-ring
+        : (selected && subtle-active) ? Theme.border-strong : transparent;
+    background: selected
+        ? (subtle-active ? Theme.card : Theme.primary-bg)
+        : !disabled && ta.pressed
+            ? Theme.pressed
+            : ta.has-hover && !disabled ? Theme.hover : transparent;
+    opacity: disabled ? 0.55 : (selected && ta.pressed ? 0.85 : 1.0);
+
+    animate background, border-color {
+        duration: Theme.t-fast;
+    }
+
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: !root.disabled;
+
+        key-pressed(ev) => {
+            if !root.disabled && (ev.text == Key.Return || ev.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    opt-row := HorizontalLayout {
+        padding-left: root.pad-x;
+        padding-right: root.pad-x;
+        Text {
+            text: root.text;
+            font-size: root.font-size;
+            font-weight: selected ? 600 : 500;
+            color: selected
+                ? (subtle-active ? Theme.text : Theme.primary-text)
+                : (ta.has-hover && !disabled ? Theme.text : Theme.text-sec);
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: !disabled;
+        mouse-cursor: disabled ? not-allowed : pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+/// 统一二选一开关（严格左关右开、宽度贴合开关与文字、支持键盘 Space/Enter）
+export component KitSwitch inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> disabled: false;
+    in property <bool> show-label: true;
+    in property <string> on-text: "已开启";
+    in property <string> off-text: "已关闭";
+
+    callback toggled(bool);
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    width: sw-row.preferred-width;
+    height: 24px;
+    background: transparent;
+    border-radius: Theme.r-ctrl;
+    border-width: (fs.has-focus && !disabled) ? 1.5px : 0px;
+    border-color: Theme.focus-ring;
+    opacity: disabled ? 0.55 : 1.0;
+
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        enabled: !root.disabled;
+
+        key-pressed(ev) => {
+            if !root.disabled && (ev.text == Key.Return || ev.text == " ") {
+                root.toggled(!root.checked);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    sw-row := HorizontalLayout {
+        padding-left: 2px;
+        padding-right: 4px;
+        spacing: 8px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 34px;
+                height: 18px;
+                border-radius: 9px;
+                background: checked ? Theme.switch-on : Theme.switch-off;
+
+                animate background {
+                    duration: Theme.t-fast;
+                }
+
+                Rectangle {
+                    width: 12px;
+                    height: 12px;
+                    y: 3px;
+                    x: checked ? 19px : 3px;
+                    border-radius: 6px;
+                    background: checked ? Theme.switch-knob : Theme.card;
+
+                    animate x {
+                        duration: Theme.t-fast;
+                        easing: cubic-bezier(0.2, 0.8, 0.2, 1.0);
+                    }
+                }
+            }
+        }
+
+        if show-label : Text {
+            text: checked ? on-text : off-text;
+            font-size: Theme.fs-body;
+            font-weight: checked ? 500 : 400;
+            color: checked ? Theme.text : Theme.text-muted;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: !disabled;
+        mouse-cursor: disabled ? not-allowed : pointer;
+        clicked => { root.toggled(!root.checked); }
+    }
+}

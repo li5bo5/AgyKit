@@ -1,0 +1,767 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { UsageAccountGroupItem, UsageModelItem, UsageOverviewData } from "../types.slint";
+import { KitButton, KitSegmented, KitSegmentOption } from "controls.slint";
+
+component InlineMetric inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <string> hint: "";
+    in property <color> value-color: Theme.text;
+
+    horizontal-stretch: 0;
+    spacing: 4px;
+    alignment: start;
+
+    Text {
+        text: root.label;
+        font-size: Theme.fs-caption;
+        font-weight: 400;
+        color: Theme.text-muted;
+        vertical-alignment: center;
+    }
+
+    Text {
+        text: root.value;
+        font-size: Theme.fs-body;
+        font-weight: 600;
+        color: root.value-color;
+        vertical-alignment: center;
+    }
+
+    if root.hint != "" : Text {
+        text: root.hint;
+        font-size: Theme.fs-caption;
+        font-weight: 400;
+        color: Theme.text-muted;
+        vertical-alignment: center;
+    }
+}
+
+component MetricDivider inherits VerticalLayout {
+    horizontal-stretch: 0;
+    alignment: center;
+    Rectangle {
+        width: 1px;
+        height: 10px;
+        background: Theme.border-strong;
+    }
+}
+
+component AccountModelRow inherits Rectangle {
+    in property <UsageModelItem> item;
+    in property <bool> narrow: false;
+
+    vertical-stretch: 0;
+    height: narrow ? 38px : 24px;
+    background: transparent;
+
+    if !narrow : HorizontalLayout {
+        height: 24px;
+        spacing: 8px;
+        alignment: space-between;
+
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            spacing: 6px;
+            alignment: start;
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 5px;
+                    height: 5px;
+                    border-radius: 2.5px;
+                    background: item.is-unknown ? Theme.text-muted : Theme.accent;
+                }
+            }
+
+            Text {
+                text: item.model-name;
+                font-size: Theme.fs-body;
+                font-weight: 500;
+                color: item.is-unknown ? Theme.text-sec : Theme.text;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: item.detail-text;
+            font-size: Theme.fs-caption;
+            font-weight: 400;
+            color: Theme.text-muted;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        HorizontalLayout {
+            horizontal-stretch: 0;
+            spacing: 5px;
+            alignment: end;
+
+            Text {
+                text: item.actual-text;
+                font-size: Theme.fs-body;
+                font-weight: 600;
+                color: Theme.text;
+                vertical-alignment: center;
+            }
+
+            Text {
+                width: 40px;
+                text: item.share-text;
+                font-size: Theme.fs-caption;
+                font-weight: 400;
+                color: Theme.text-muted;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    if narrow : VerticalLayout {
+        padding-top: 3px;
+        padding-bottom: 3px;
+        spacing: 2px;
+
+        HorizontalLayout {
+            height: 17px;
+            spacing: 6px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 6px;
+                alignment: start;
+
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 5px;
+                        height: 5px;
+                        border-radius: 2.5px;
+                        background: item.is-unknown ? Theme.text-muted : Theme.accent;
+                    }
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: item.model-name;
+                    font-size: Theme.fs-body;
+                    font-weight: 500;
+                    color: item.is-unknown ? Theme.text-sec : Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 5px;
+
+                Text {
+                    text: item.actual-text;
+                    font-size: Theme.fs-body;
+                    font-weight: 600;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: item.share-text;
+                    font-size: Theme.fs-caption;
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Text {
+            text: item.detail-text;
+            font-size: Theme.fs-caption;
+            color: Theme.text-muted;
+            overflow: elide;
+        }
+    }
+}
+
+component AccountUsageCard inherits Rectangle {
+    in property <UsageAccountGroupItem> group;
+    in property <bool> narrow: false;
+
+    callback toggle-collapsed(string);
+
+    property <bool> has-models: group.models.length > 0;
+    property <bool> expanded: !group.collapsed && has-models;
+
+    vertical-stretch: 0;
+    height: card-col.preferred-height;
+    border-radius: Theme.r-card;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.card;
+    clip: true;
+
+    card-col := VerticalLayout {
+        // ===== 账号头部汇总（点击折叠/展开下方模型明细）=====
+        Rectangle {
+            height: header-col.preferred-height;
+            background: !root.has-models
+                ? transparent
+                : header-ta.pressed
+                    ? Theme.pressed
+                    : header-ta.has-hover ? Theme.hover : transparent;
+
+            animate background {
+                duration: Theme.t-fast;
+            }
+
+            header-fs := FocusScope {
+                width: 100%;
+                height: 100%;
+                enabled: root.has-models;
+                key-pressed(ev) => {
+                    if root.has-models && (ev.text == Key.Return || ev.text == " ") {
+                        root.toggle-collapsed(group.account-key);
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+
+            header-col := VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 9px;
+                padding-bottom: 8px;
+                spacing: 4px;
+
+                HorizontalLayout {
+                    height: 20px;
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        spacing: 6px;
+                        alignment: start;
+
+                        Text {
+                            min-width: 0px;
+                            text: group.title;
+                            font-size: Theme.fs-emph;
+                            font-weight: group.is-unattributed ? 500 : 600;
+                            color: group.is-unattributed ? Theme.text-sec : Theme.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if group.badge != "" : VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            Rectangle {
+                                horizontal-stretch: 0;
+                                width: badge-row.preferred-width;
+                                height: 17px;
+                                border-radius: Theme.r-badge;
+                                border-width: 1px;
+                                border-color: Theme.border;
+                                background: Theme.subtle;
+                                badge-row := HorizontalLayout {
+                                    padding-left: 5px;
+                                    padding-right: 5px;
+                                    Text {
+                                        text: group.badge;
+                                        font-size: Theme.fs-caption;
+                                        font-weight: 500;
+                                        color: Theme.text-sec;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        if group.is-current : Text {
+                            text: "使用中";
+                            font-size: Theme.fs-caption;
+                            font-weight: 600;
+                            color: Theme.accent-text;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 8px;
+                        alignment: end;
+
+                        Text {
+                            text: group.actual-text;
+                            font-size: 14px;
+                            font-weight: 600;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            text: group.share-text;
+                            font-size: Theme.fs-caption;
+                            font-weight: 500;
+                            color: Theme.text-sec;
+                            vertical-alignment: center;
+                        }
+
+                        if !narrow : VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 64px;
+                                height: 4px;
+                                border-radius: Theme.r-bar;
+                                background: Theme.track;
+                                clip: true;
+                                if group.share-ratio > 0.0 : Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: Math.max(2px, parent.width * Math.max(0.0, Math.min(1.0, group.share-ratio)));
+                                    height: 100%;
+                                    border-radius: Theme.r-bar;
+                                    background: group.is-unattributed ? Theme.text-muted : Theme.accent;
+                                }
+                            }
+                        }
+
+                        if root.has-models : VerticalLayout {
+                            alignment: center;
+                            Image {
+                                width: 12px;
+                                height: 12px;
+                                source: root.expanded
+                                    ? @image-url("../../assets/icons/chevron-up.svg")
+                                    : @image-url("../../assets/icons/chevron-down.svg");
+                                colorize: header-ta.has-hover ? Theme.text : Theme.text-muted;
+                                image-fit: contain;
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: group.summary-text;
+                    font-size: Theme.fs-caption;
+                    font-weight: 400;
+                    color: Theme.text-muted;
+                    overflow: elide;
+                }
+            }
+
+            header-ta := TouchArea {
+                enabled: root.has-models;
+                mouse-cursor: root.has-models ? pointer : default;
+                clicked => {
+                    if root.has-models {
+                        root.toggle-collapsed(group.account-key);
+                    }
+                }
+            }
+        }
+
+        // ===== 该账号下的基础模型明细（展开时按需条件挂载）=====
+        if root.expanded : Rectangle {
+            height: 1px;
+            background: Theme.border;
+        }
+
+        if root.expanded : Rectangle {
+            height: models-col.preferred-height;
+            background: Theme.subtle;
+
+            models-col := VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 5px;
+                padding-bottom: 5px;
+                spacing: 2px;
+
+                for m in group.models : AccountModelRow {
+                    item: m;
+                    narrow: root.narrow;
+                }
+            }
+        }
+    }
+}
+
+/// Token 用量统计主视图：顶部紧凑总计卡（锁定自然高度）+ 下方可折叠账号卡片列表（总计框与账号框左右严格等宽）
+export component UsageStatsView inherits Rectangle {
+    /// 0=今日 / 1=近7天 / 2=近30天 / 3=累计
+    in property <int> selected-range: 0;
+    in property <bool> refreshing: false;
+    in property <UsageOverviewData> overview;
+    in property <[UsageAccountGroupItem]> account-groups: [];
+
+    callback range-changed(int);
+    callback refresh-clicked();
+    callback toggle-account-collapsed(string);
+
+    property <bool> compact-layout: root.width < 680px;
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        padding-top: Theme.sp-xl;
+        padding-bottom: Theme.sp-md;
+        spacing: 10px;
+
+        // 顶部固定区（左右 16px 边距，内部宽度严格为 root.width - 32px）
+        VerticalLayout {
+            vertical-stretch: 0;
+            padding-left: Theme.sp-xl;
+            padding-right: Theme.sp-xl;
+            spacing: 10px;
+
+        // ===== 顶部工具栏 =====
+        if !compact-layout : HorizontalLayout {
+            vertical-stretch: 0;
+            height: 28px;
+            spacing: Theme.sp-md;
+            alignment: space-between;
+
+            KitSegmented {
+                KitSegmentOption { text: "今日"; selected: selected-range == 0; clicked => { root.range-changed(0); } }
+                KitSegmentOption { text: "近 7 天"; selected: selected-range == 1; clicked => { root.range-changed(1); } }
+                KitSegmentOption { text: "近 30 天"; selected: selected-range == 2; clicked => { root.range-changed(2); } }
+                KitSegmentOption { text: "累计"; selected: selected-range == 3; clicked => { root.range-changed(3); } }
+            }
+
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 10px;
+                alignment: end;
+
+                Text {
+                    text: overview.sync-status-text;
+                    font-size: Theme.fs-caption;
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                }
+
+                KitButton {
+                    compact: true;
+                    has-icon: true;
+                    icon: @image-url("../../assets/icons/refresh.svg");
+                    icon-size: 12px;
+                    text: refreshing ? "同步中..." : "刷新";
+                    enabled: !refreshing;
+                    clicked => { root.refresh-clicked(); }
+                }
+            }
+        }
+
+        if compact-layout : VerticalLayout {
+            vertical-stretch: 0;
+            spacing: Theme.sp-sm;
+
+            HorizontalLayout {
+                alignment: start;
+                KitSegmented {
+                    KitSegmentOption { text: "今日"; pad-x: 9px; selected: selected-range == 0; clicked => { root.range-changed(0); } }
+                    KitSegmentOption { text: "近 7 天"; pad-x: 9px; selected: selected-range == 1; clicked => { root.range-changed(1); } }
+                    KitSegmentOption { text: "近 30 天"; pad-x: 9px; selected: selected-range == 2; clicked => { root.range-changed(2); } }
+                    KitSegmentOption { text: "累计"; pad-x: 9px; selected: selected-range == 3; clicked => { root.range-changed(3); } }
+                }
+            }
+
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: Theme.sp-md;
+
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: overview.sync-status-text;
+                    font-size: Theme.fs-caption;
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                KitButton {
+                    compact: true;
+                    has-icon: true;
+                    icon: @image-url("../../assets/icons/refresh.svg");
+                    icon-size: 12px;
+                    text: refreshing ? "同步中..." : "刷新";
+                    enabled: !refreshing;
+                    clicked => { root.refresh-clicked(); }
+                }
+            }
+        }
+
+        // ===== 熔断错误提示条 =====
+        if overview.error-text != "" : Rectangle {
+            vertical-stretch: 0;
+            height: err-row.preferred-height;
+            border-radius: Theme.r-panel;
+            border-width: 1px;
+            border-color: Theme.danger-border;
+            background: Theme.danger-bg;
+
+            err-row := HorizontalLayout {
+                padding: 9px;
+                spacing: 8px;
+
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        width: 14px;
+                        height: 14px;
+                        source: @image-url("../../assets/icons/alert.svg");
+                        colorize: Theme.danger-text;
+                        image-fit: contain;
+                    }
+                }
+
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: overview.error-text;
+                    font-size: Theme.fs-body;
+                    font-weight: 500;
+                    color: Theme.danger-text;
+                    wrap: word-wrap;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // ===== 顶部紧凑「总计」卡片（锁定自然高度 + 四周柔和浅蓝微光）=====
+        Rectangle {
+            vertical-stretch: 0;
+            height: total-col.preferred-height;
+            border-radius: Theme.r-card;
+            border-width: 1px;
+            border-color: Theme.selected-border;
+            background: Theme.card;
+            drop-shadow-blur: 8px;
+            drop-shadow-offset-y: 0px;
+            drop-shadow-color: Theme.selected-glow;
+
+            total-col := VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 8px;
+
+                // 行 1：总计实际消耗 + 缓存命中率紧凑对照
+                HorizontalLayout {
+                    height: 24px;
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        spacing: 7px;
+                        alignment: start;
+
+                        Text {
+                            text: "总计";
+                            font-size: Theme.fs-body;
+                            font-weight: 600;
+                            color: Theme.text-sec;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            text: overview.actual-compact;
+                            font-size: 18px;
+                            font-weight: 600;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: overview.has-data
+                                ? ("tokens (" + overview.actual-exact + ") · " + overview.calls-text)
+                                : overview.calls-text;
+                            font-size: Theme.fs-caption;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        horizontal-stretch: 0;
+                        spacing: 8px;
+                        alignment: end;
+
+                        Text {
+                            text: "缓存命中率";
+                            font-size: Theme.fs-caption;
+                            color: Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            text: overview.cache-hit-text;
+                            font-size: Theme.fs-emph;
+                            font-weight: 600;
+                            color: overview.cache-hit-ratio > 0.0 ? Theme.ok-text : Theme.text-muted;
+                            vertical-alignment: center;
+                        }
+
+                        if !compact-layout : VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 92px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: overview.has-data ? Theme.accent : Theme.track;
+                                clip: true;
+
+                                if overview.has-data && overview.cache-hit-ratio > 0.0 : Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width * Math.max(0.0, Math.min(1.0, overview.cache-hit-ratio));
+                                    height: 100%;
+                                    border-radius: 3px;
+                                    background: Theme.ok-5h;
+
+                                    animate width {
+                                        duration: Theme.t-move;
+                                        easing: cubic-bezier(0.2, 0.8, 0.2, 1.0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.border;
+                }
+
+                // 行 2：单行紧凑横向细项（窄窗自动分两行）
+                if !compact-layout : HorizontalLayout {
+                    height: 18px;
+                    spacing: 12px;
+                    alignment: start;
+
+                    InlineMetric { label: "未缓存输入"; value: overview.uncached-text; }
+                    MetricDivider {}
+                    InlineMetric {
+                        label: "缓存命中";
+                        value: overview.cached-text;
+                        value-color: overview.cache-hit-ratio > 0.0 ? Theme.ok-text : Theme.text;
+                    }
+                    MetricDivider {}
+                    InlineMetric { label: "思考"; value: overview.think-text; hint: overview.think-share-text; }
+                    MetricDivider {}
+                    InlineMetric { label: "输出"; value: overview.out-text; }
+                    MetricDivider {}
+                    InlineMetric { label: "含缓存总计"; value: overview.total-with-cache-text; value-color: Theme.text-sec; }
+                }
+
+                if compact-layout : VerticalLayout {
+                    spacing: 4px;
+                    HorizontalLayout {
+                        height: 18px;
+                        spacing: 12px;
+                        alignment: start;
+                        InlineMetric { label: "未缓存输入"; value: overview.uncached-text; }
+                        MetricDivider {}
+                        InlineMetric {
+                            label: "缓存命中";
+                            value: overview.cached-text;
+                            value-color: overview.cache-hit-ratio > 0.0 ? Theme.ok-text : Theme.text;
+                        }
+                    }
+                    HorizontalLayout {
+                        height: 18px;
+                        spacing: 12px;
+                        alignment: start;
+                        InlineMetric { label: "思考"; value: overview.think-text; hint: overview.think-share-text; }
+                        MetricDivider {}
+                        InlineMetric { label: "输出"; value: overview.out-text; }
+                        MetricDivider {}
+                        InlineMetric { label: "含缓存"; value: overview.total-with-cache-text; value-color: Theme.text-sec; }
+                    }
+                }
+            }
+        }
+        }
+
+        // ===== 下方按账号及账号内基础模型统计列表（与总计框严格等宽：均为 root.width - 32px）=====
+        if account-groups.length == 0 : HorizontalLayout {
+            vertical-stretch: 1;
+            padding-left: Theme.sp-xl;
+            padding-right: Theme.sp-xl;
+            padding-bottom: Theme.sp-xs;
+
+            Rectangle {
+                horizontal-stretch: 1;
+                border-radius: Theme.r-card;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Theme.card;
+
+                VerticalLayout {
+                    alignment: center;
+                    padding: Theme.sp-xl;
+                    Text {
+                        text: overview.baseline-ready ? "当前周期暂无 Token 消耗记录" : "正在后台只读扫描本地会话…";
+                        font-size: Theme.fs-body;
+                        color: Theme.text-muted;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // ScrollView 占据 [0 .. root.width - 2px]，纵向滚动条落在右侧 16px 外边距槽位内；
+        // groups-col 宽 root.width - 16px 且左内边距 16px，使每个账号框与总计框左右边缘完全齐平。
+        if account-groups.length > 0 : HorizontalLayout {
+            vertical-stretch: 1;
+            padding-right: 2px;
+
+            ScrollView {
+                horizontal-stretch: 1;
+                content-width: Math.max(1px, root.width - 16px);
+                content-height: groups-col.preferred-height;
+
+                groups-col := VerticalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: Math.max(1px, root.width - 16px);
+                    padding-left: Theme.sp-xl;
+                    padding-right: 0px;
+                    padding-bottom: Theme.sp-xs;
+                    spacing: 10px;
+                    alignment: start;
+
+                    for group in root.account-groups : AccountUsageCard {
+                        group: group;
+                        narrow: root.compact-layout;
+                        toggle-collapsed(key) => { root.toggle-account-collapsed(key); }
+                    }
+                }
+            }
+        }
+    }
+}

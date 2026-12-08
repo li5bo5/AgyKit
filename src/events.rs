@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub enum AppEvent {
     /// 账号列表、当前账号或额度已变更，通知界面增量刷新
     AccountsChanged,
+    /// Token 用量本地账本已同步更新（仅当主窗口位于「用量统计」页时触发刷新）
+    TokenUsageUpdated,
     /// 后台本地服务状态或客户端运行态更新（直接携带后台采集结果，主线程零重复扫描）
     CapsuleStatusChanged(CapsuleRuntimeStatus),
     /// 顶栏悬浮窗实时指标更新（压缩次数、上下文%、Token 速率、当前账号缩写与类别）

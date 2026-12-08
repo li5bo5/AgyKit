@@ -4,36 +4,75 @@ export global Theme {
     // 优先西文 Segoe UI（与 Antigravity 官方客户端一致），汉字由 DirectWrite 自动回退至 Microsoft YaHei UI
     out property <string> font-family: "Segoe UI";
 
-    // Antigravity 官方 Zinc 中性灰体系（日间 #FAFAFA/#FFFFFF/#ECECEC，夜间 #121214/#18181B/#27272A）
+    // ===== 字号阶梯（中文正文/按钮 ≥ 12px；11px 仅用于纯数字、百分比与拉丁短词）=====
+    out property <length> fs-caption: 11px;
+    out property <length> fs-body: 12px;
+    out property <length> fs-emph: 13px;
+    out property <length> fs-title: 15px;
+
+    // ===== 间距阶梯（4px/8px 基准，6px 仅用于紧凑行内间距）=====
+    out property <length> sp-xs: 4px;
+    out property <length> sp-sm: 6px;
+    out property <length> sp-md: 8px;
+    out property <length> sp-lg: 12px;
+    out property <length> sp-xl: 16px;
+    out property <length> sp-2xl: 20px;
+
+    // ===== 5 级圆角（胶囊取高度一半）=====
+    out property <length> r-bar: 2px;
+    out property <length> r-badge: 4px;
+    out property <length> r-ctrl: 6px;
+    out property <length> r-panel: 8px;
+    out property <length> r-card: 10px;
+
+    // ===== 控件高度 =====
+    out property <length> h-ctrl-xs: 22px;
+    out property <length> h-ctrl-sm: 26px;
+    out property <length> h-ctrl: 30px;
+
+    // ===== 交互动效时长（仅响应状态变化，零常驻循环动画）=====
+    out property <duration> t-fast: 120ms;
+    out property <duration> t-move: 180ms;
+
+    // ===== Antigravity 官方 Zinc 中性灰体系 =====
     out property <color> bg: dark ? #121214 : #FAFAFA;
     out property <color> header: dark ? #121214 : #FAFAFA;
     out property <color> card: dark ? #18181B : #FFFFFF;
     out property <color> subtle: dark ? #1F1F23 : #F4F4F5;
+    out property <color> btn-surface: dark ? #232329 : #FFFFFF;
     out property <color> hover: dark ? #27272A : #ECECEC;
+    out property <color> pressed: dark ? #323238 : #E2E2E6;
     out property <color> border: dark ? #27272A : #E4E4E7;
     out property <color> border-strong: dark ? #3F3F46 : #D4D4D8;
     out property <color> text: dark ? #F4F4F5 : #18181B;
     out property <color> text-sec: dark ? #A1A1AA : #3F3F46;
-    out property <color> text-muted: dark ? #71717A : #71717A;
+    out property <color> text-muted: dark ? #94949E : #5C5C64;
 
     out property <color> selected-bg: dark ? #172133 : #EFF6FF;
     out property <color> selected-border: dark ? #2E4D7B : #BFDBFE;
-    out property <color> selected-cap-bg: dark ? #18181B : #FFFFFF;
+    out property <color> selected-glow: dark ? #60A5FA28 : #2B75E124;
     out property <color> accent: dark ? #60A5FA : #2B75E1;
+    out property <color> accent-text: dark ? #60A5FA : #1D58B2;
+    out property <color> focus-ring: dark ? #60A5FA : #2B75E1;
 
     out property <color> track: dark ? #27272A : #E4E4E7;
     out property <color> track-empty: dark ? #422627 : #FCE8E6;
 
-    out property <color> ok-wk: dark ? #5C8D58 : #9BC396;
+    // 进度条/边框/徽章语义色
+    out property <color> ok-wk: dark ? #5C8D58 : #7FB179;
     out property <color> ok-5h: dark ? #81C995 : #4D8B46;
+    out property <color> ok-text: dark ? #81C995 : #2B6226;
     out property <color> ok-bg: dark ? #1F3125 : #ECFDF5;
     out property <color> ok-border: dark ? #345C42 : #BBF7D0;
 
-    out property <color> warn-wk: dark ? #9E7843 : #E6B87A;
+    out property <color> warn-wk: dark ? #9E7843 : #E0A960;
     out property <color> warn-5h: dark ? #F5B041 : #D98218;
+    out property <color> warn-bg: dark ? #452E12 : #FDE68A;
+    out property <color> warn-hover-bg: dark ? #573A17 : #FCD34D;
 
-    out property <color> danger-wk: dark ? #A54B46 : #EA8D86;
+    out property <color> danger-wk: dark ? #A54B46 : #E0756D;
     out property <color> danger-5h: dark ? #F28B82 : #DC2626;
+    out property <color> danger-text: dark ? #F28B82 : #B91C1C;
     out property <color> danger-bg: dark ? #2A1D1F : #FEF2F2;
     out property <color> danger-bg-strong: dark ? #3D2326 : #FEE2E2;
     out property <color> danger-border: dark ? #7E3C39 : #FECACA;
@@ -42,7 +81,20 @@ export global Theme {
     out property <color> primary-hover: dark ? #FFFFFF : #27272A;
     out property <color> primary-text: dark ? #18181B : #FFFFFF;
 
+    out property <color> switch-off: dark ? #3F3F46 : #D4D4D8;
+    out property <color> switch-on: dark ? #60A5FA : #18181B;
+    out property <color> switch-knob: dark ? #121214 : #FFFFFF;
+
+    out property <color> float-text-sec: dark ? #A1A1AA : #52525B;
+    out property <color> tooltip-bg: dark ? #27272A : #FFFFFF;
+    out property <color> tooltip-border: dark ? #3F3F46 : #E4E4E7;
+    out property <color> tooltip-text: dark ? #F4F4F5 : #3F3F46;
+
     out property <color> red-btn: #DC2626;
     out property <color> red-btn-hover: #B91C1C;
-    out property <color> overlay-backdrop: #00000073;
+    out property <color> on-danger: #FFFFFF;
+    out property <color> shadow-modal: dark ? #00000066 : #00000033;
+    out property <color> shadow-toast: dark ? #00000055 : #00000024;
+    out property <color> shadow-ghost: dark ? #00000066 : #00000034;
+    out property <color> overlay-backdrop: dark ? #0000008C : #00000066;
 }

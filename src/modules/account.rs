@@ -412,6 +412,25 @@ pub fn set_account_enabled(account_id: &str, enabled: bool) -> Result<Account, S
     Ok(account)
 }
 
+/// 一键启用全部停用账号，返回 `(本次新启用数, 总账号数)`
+pub fn enable_all_accounts() -> Result<(usize, usize), String> {
+    let _lock = ACCOUNT_INDEX_LOCK
+        .lock()
+        .map_err(|e| format!("获取锁失败: {}", e))?;
+    let index = load_account_index_unlocked()?;
+    let total = index.accounts.len();
+    let mut newly_enabled = 0usize;
+    for summary in &index.accounts {
+        let mut account = load_account(&summary.id)?;
+        if !account.enabled {
+            account.enabled = true;
+            save_account(&account)?;
+            newly_enabled += 1;
+        }
+    }
+    Ok((newly_enabled, total))
+}
+
 /// 列出所有账号
 pub fn list_accounts() -> Result<Vec<Account>, String> {
     if let Some(accounts) = read_list_accounts_cache() {
@@ -790,6 +809,9 @@ pub(crate) fn commit_switched_account(account_id: &str) -> Result<Account, Strin
     account.update_last_used();
     account.last_switched_at = Some(account.last_used);
     save_account(&account)?;
+    if let Some(summary) = index.accounts.iter_mut().find(|item| item.id == account.id) {
+        summary.last_used = account.last_used;
+    }
     index.current_account_id = Some(account_id.to_string());
     save_account_index(&index)?;
     Ok(account)

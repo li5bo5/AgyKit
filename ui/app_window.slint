@@ -1,13 +1,33 @@
 import { Palette, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { AccountCardData, ManagedAccountItem, QuotaSlotData, ToastKind } from "types.slint";
+import {
+    AccountCardData,
+    ManagedAccountItem,
+    QuotaSlotData,
+    ToastKind,
+    UsageAccountGroupItem,
+    UsageModelItem,
+    UsageOverviewData,
+} from "types.slint";
+import { KitButton, KitIconButton, KitSegmented, KitSegmentOption } from "components/controls.slint";
 import { AccountCard } from "components/account_card.slint";
+import { UsageStatsView } from "components/usage_stats.slint";
 import { AccountManagerModal } from "modals/account_manager_modal.slint";
 import { SettingsModal } from "modals/settings_modal.slint";
-import { BackupConflictModal } from "modals/backup_conflict_modal.slint";
 import { FloatingBarWindow, FloatingTooltipWindow } from "floating_bar.slint";
 
-export { Theme, AccountCardData, ManagedAccountItem, QuotaSlotData, ToastKind, FloatingBarWindow, FloatingTooltipWindow }
+export {
+    Theme,
+    AccountCardData,
+    ManagedAccountItem,
+    QuotaSlotData,
+    ToastKind,
+    UsageOverviewData,
+    UsageModelItem,
+    UsageAccountGroupItem,
+    FloatingBarWindow,
+    FloatingTooltipWindow,
+}
 
 export struct AccountRowData {
     count: int,
@@ -30,11 +50,14 @@ component AccountCardSlot inherits VerticalLayout {
     in property <string> dragging-id: "";
     in property <string> drag-over-id: "";
     in property <bool> any-switching: false;
+    in property <bool> client-running: false;
+    in property <bool> refreshing-quota: false;
 
     callback switch-clicked(string);
+    callback refresh-quota-clicked(string);
     callback country-clicked(string);
     callback toggle-enabled-clicked(string, bool);
-    callback label-picker-clicked(string);
+    callback label-dropdown-clicked(string, string, length, length, length);
     callback drag-started(string, int, length, length, length, length);
     callback drag-pointer-moved(string, length, length);
     callback drag-released();
@@ -55,36 +78,41 @@ component AccountCardSlot inherits VerticalLayout {
         is-dragging: root.dragging-id == root.account.id;
         is-drag-over: root.dragging-id != "" && root.drag-over-id == root.account.id && root.dragging-id != root.account.id;
         any-switching: root.any-switching;
+        client-running: root.client-running;
+        refreshing-quota: root.refreshing-quota;
         switch-clicked(id) => { root.switch-clicked(id); }
+        refresh-quota-clicked(id) => { root.refresh-quota-clicked(id); }
         country-clicked(email) => { root.country-clicked(email); }
         toggle-enabled-clicked(id, en) => { root.toggle-enabled-clicked(id, en); }
-        label-picker-clicked(id) => { root.label-picker-clicked(id); }
+        label-dropdown-clicked(id, cur, ax, ay, ah) => {
+            root.label-dropdown-clicked(id, cur, ax, ay, ah);
+        }
         drag-started(id, idx, w, h, ax, ay) => { root.drag-started(id, idx, w, h, ax, ay); }
         drag-pointer-moved(id, dx, dy) => { root.drag-pointer-moved(id, dx, dy); }
         drag-released() => { root.drag-released(); }
     }
 }
 
-/// 顶层身份标签选择与权益核验说明浮层（自然内容高度居中，支持 Esc 关闭与防滚轮穿透）
-component LabelPickerModal inherits Rectangle {
+/// 原位锚定身份标签下拉菜单（纯净 5 项，靠近窗口底边自动向上翻转，点击外部/滚轮/Esc 即收起）
+component LabelDropdownMenu inherits Rectangle {
     in property <string> account-id: "";
-    in property <string> account-email: "";
     in property <string> current-label: "";
-    in property <string> label-hint: "";
-    in property <bool> label-verified: true;
+    in property <length> anchor-x: 0px;
+    in property <length> anchor-y: 0px;
+    in property <length> anchor-h: 0px;
 
     callback close-clicked();
     callback label-selected(string, string);
 
-    public function activate-focus() {
-        modal-focus.focus();
+    init => {
+        menu-focus.focus();
     }
 
     width: 100%;
     height: 100%;
-    background: Theme.overlay-backdrop;
+    background: transparent;
 
-    modal-focus := FocusScope {
+    menu-focus := FocusScope {
         width: 100%;
         height: 100%;
         key-pressed(ev) => {
@@ -99,22 +127,29 @@ component LabelPickerModal inherits Rectangle {
             width: 100%;
             height: 100%;
             clicked => { root.close-clicked(); }
-            scroll-event(_) => { accept }
+            scroll-event(_) => {
+                root.close-clicked();
+                return accept;
+            }
         }
 
-        Rectangle {
-            width: Math.min(348px, root.width - 32px);
-            height: Math.min(card-body.preferred-height, root.height - 48px);
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            border-radius: 12px;
+        menu-panel := Rectangle {
+            property <bool> flip-up: (root.anchor-y + root.anchor-h + 4px + self.height) > (root.height - 8px);
+
+            width: 96px;
+            height: menu-col.preferred-height;
+            x: Math.max(8px, Math.min(root.anchor-x, root.width - self.width - 8px));
+            y: flip-up
+                ? Math.max(8px, root.anchor-y - self.height - 4px)
+                : (root.anchor-y + root.anchor-h + 4px);
+            border-radius: Theme.r-panel;
             border-width: 1px;
             border-color: Theme.border-strong;
             background: Theme.card;
             clip: true;
-            drop-shadow-blur: 24px;
-            drop-shadow-color: #00000055;
-            drop-shadow-offset-y: 8px;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: Theme.shadow-toast;
+            drop-shadow-offset-y: 4px;
 
             TouchArea {
                 width: 100%;
@@ -122,96 +157,58 @@ component LabelPickerModal inherits Rectangle {
                 scroll-event(_) => { accept }
             }
 
-            card-body := VerticalLayout {
-                padding: 16px;
-                spacing: 12px;
+            menu-col := VerticalLayout {
+                padding: 4px;
+                spacing: 2px;
 
-                HorizontalLayout {
-                    alignment: space-between;
-                    spacing: 8px;
+                for opt in ["Ultra", "Pro", "Pixel", "Edu", "Free"] : Rectangle {
+                    property <bool> is-active: opt == root.current-label;
 
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        min-width: 0px;
-                        spacing: 2px;
-                        Text {
-                            text: "身份标签与权益核验";
-                            font-size: 13px;
-                            font-weight: 600;
-                            color: Theme.text;
-                        }
-                        Text {
-                            text: account-email;
-                            font-size: 11px;
-                            color: Theme.text-muted;
-                            overflow: elide;
-                        }
+                    height: 26px;
+                    border-radius: Theme.r-badge;
+                    background: is-active
+                        ? Theme.selected-bg
+                        : opt-ta.pressed
+                            ? Theme.pressed
+                            : opt-ta.has-hover ? Theme.hover : transparent;
+
+                    animate background {
+                        duration: Theme.t-fast;
                     }
 
-                    Rectangle {
-                        width: 24px;
-                        height: 24px;
-                        border-radius: 12px;
-                        background: lp-close-ta.has-hover ? Theme.hover : transparent;
-                        Text {
-                            text: "×";
-                            font-size: 16px;
-                            color: lp-close-ta.has-hover ? Theme.text : Theme.text-muted;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        lp-close-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.close-clicked(); }
-                        }
-                    }
-                }
-
-                Rectangle {
-                    border-radius: 8px;
-                    border-width: 1px;
-                    border-color: label-verified ? Theme.ok-border : Theme.danger-border;
-                    background: label-verified ? Theme.ok-bg : Theme.danger-bg;
-
-                    VerticalLayout {
-                        padding: 10px;
-                        Text {
-                            text: label-hint;
-                            font-size: 11px;
-                            font-weight: 500;
-                            color: label-verified ? Theme.ok-5h : Theme.danger-5h;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 6px;
-                    for opt in ["Ultra", "Pro", "Pixel", "Edu", "Free"] : Rectangle {
-                        horizontal-stretch: 1;
-                        height: 30px;
-                        border-radius: 6px;
-                        border-width: 1px;
-                        border-color: opt == current-label ? Theme.primary-bg : Theme.border;
-                        background: opt == current-label
-                            ? Theme.primary-bg
-                            : opt-ta.has-hover ? Theme.hover : Theme.subtle;
+                    HorizontalLayout {
+                        padding-left: 9px;
+                        padding-right: 8px;
+                        spacing: 6px;
+                        alignment: space-between;
 
                         Text {
                             text: opt;
-                            font-size: 12px;
-                            font-weight: opt == current-label ? 600 : 500;
-                            color: opt == current-label ? Theme.primary-text : Theme.text;
-                            horizontal-alignment: center;
+                            font-size: Theme.fs-body;
+                            font-weight: is-active ? 600 : 500;
+                            color: is-active ? Theme.accent-text : Theme.text;
                             vertical-alignment: center;
                         }
 
-                        opt-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                root.label-selected(root.account-id, opt);
-                                root.close-clicked();
+                        if is-active : VerticalLayout {
+                            alignment: center;
+                            Image {
+                                width: 11px;
+                                height: 11px;
+                                source: @image-url("../assets/icons/check.svg");
+                                colorize: Theme.accent-text;
+                                image-fit: contain;
                             }
+                        }
+                    }
+
+                    opt-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            if opt != root.current-label {
+                                root.label-selected(root.account-id, opt);
+                            }
+                            root.close-clicked();
                         }
                     }
                 }
@@ -228,9 +225,9 @@ export component AppWindow inherits Window {
     no-frame: true;
     resize-border-width: 0px;
     min-width: 560px;
-    min-height: 440px;
+    min-height: 290px;
     preferred-width: 1280px;
-    preferred-height: 620px;
+    preferred-height: 520px;
     background: Theme.bg;
     default-font-family: Theme.font-family;
 
@@ -239,26 +236,23 @@ export component AppWindow inherits Window {
         Palette.color-scheme = is-dark ? ColorScheme.dark : ColorScheme.light;
     }
 
-    public function focus-active-modal() {
-        if backup-conflict-dup-count > 0 {
-            backup-conflict-modal.activate-focus();
-        } else if show-settings-modal {
-            set-modal.activate-focus();
-        } else if show-account-manager-modal {
-            mgr-modal.activate-focus();
-        } else if label-picker-id != "" {
-            lp-modal.activate-focus();
-        }
-    }
-
-    // ===== 顶栏与运行状态 =====
+    // ===== 顶栏导航与运行状态 =====
+    /// 0 = 账号列表, 1 = 用量统计
+    in-out property <int> active-tab: 0;
     in property <bool> is-maximized: false;
     in property <bool> client-running: false;
     in property <bool> launching-client: false;
     in property <bool> any-switching: false;
+    in property <bool> refreshing-quota: false;
     in property <int> account-count: 0;
     in-out property <int> grid-cols: 4;
     in property <[AccountRowData]> account-rows: [];
+
+    // ===== Token 用量统计页状态（仅 active-tab == 1 时挂载视图）=====
+    in property <int> usage-range: 0;
+    in property <bool> usage-refreshing: false;
+    in property <UsageOverviewData> usage-overview;
+    in property <[UsageAccountGroupItem]> usage-account-groups: [];
 
     // ===== 拖拽排序态 =====
     in-out property <string> dragging-account-id: "";
@@ -273,12 +267,24 @@ export component AppWindow inherits Window {
     in-out property <length> drag-pointer-dx: 0px;
     in-out property <length> drag-pointer-dy: 0px;
 
-    // ===== 顶层标签选择浮层态 =====
-    in-out property <string> label-picker-id: "";
-    in-out property <string> label-picker-email: "";
-    in-out property <string> label-picker-current: "";
-    in-out property <string> label-picker-hint: "";
-    in-out property <bool> label-picker-verified: true;
+    // ===== 原位身份标签下拉菜单态（纯 UI 坐标锚定）=====
+    in-out property <string> label-dropdown-id: "";
+    in-out property <string> label-dropdown-current: "";
+    in-out property <length> label-dropdown-x: 0px;
+    in-out property <length> label-dropdown-y: 0px;
+    in-out property <length> label-dropdown-h: 0px;
+
+    function open-label-dropdown(id: string, cur: string, ax: length, ay: length, ah: length) {
+        root.label-dropdown-id = id;
+        root.label-dropdown-current = cur;
+        root.label-dropdown-x = ax;
+        root.label-dropdown-y = ay;
+        root.label-dropdown-h = ah;
+    }
+
+    public function close-label-dropdown() {
+        root.label-dropdown-id = "";
+    }
 
     // ===== Toast =====
     in property <bool> toast-visible: false;
@@ -295,6 +301,7 @@ export component AppWindow inherits Window {
     // ===== 设置弹窗状态 =====
     in-out property <bool> show-settings-modal: false;
     in property <string> setting-theme-mode: "system";
+    in property <int> setting-quota-refresh-minutes: 3;
     in property <string> setting-auto-switch-mode: "off";
     in property <bool> setting-capsule-enabled: true;
     in property <bool> setting-hook-account-enabled: true;
@@ -305,14 +312,6 @@ export component AppWindow inherits Window {
     in property <bool> setting-hide-tray: false;
     in property <bool> setting-launch-with-antigravity: false;
     in property <bool> saving-settings: false;
-    in property <bool> file-dialog-open: false;
-    in property <string> last-export-summary: "";
-    in property <string> last-export-path: "";
-
-    // ===== 备份恢复冲突确认弹窗状态 =====
-    in property <int> backup-conflict-total: 0;
-    in property <int> backup-conflict-dup-count: 0;
-    in property <string> backup-conflict-summary: "";
 
     // ===== 窗口与标题栏回调 =====
     callback viewport-width-changed(float);
@@ -320,17 +319,22 @@ export component AppWindow inherits Window {
     callback minimize-clicked();
     callback toggle-maximize-clicked();
     callback close-clicked();
+    callback tab-changed(int);
     callback launch-client-clicked();
     callback open-account-manager-clicked();
     callback open-settings-clicked();
     callback dismiss-toast-clicked();
 
+    // ===== Token 用量统计页回调 =====
+    callback usage-range-changed(int);
+    callback usage-refresh-clicked();
+    callback toggle-usage-account-collapsed(string);
+
     // ===== 账号卡片回调 =====
     callback switch-account-clicked(string);
+    callback refresh-quota-clicked(string);
     callback open-country-url(string);
     callback toggle-account-enabled(string, bool);
-    callback open-label-picker(string);
-    callback close-label-picker();
     callback change-account-label(string, string);
     callback drag-started(string, int);
     callback drag-pointer-moved(string, float, float);
@@ -346,6 +350,7 @@ export component AppWindow inherits Window {
     // ===== 设置弹窗回调 =====
     callback close-settings-modal();
     callback change-theme(string);
+    callback change-quota-refresh-minutes(int);
     callback change-auto-switch-mode(string);
     callback toggle-capsule(bool);
     callback toggle-hook-account(bool);
@@ -354,388 +359,421 @@ export component AppWindow inherits Window {
     callback toggle-hide-tray(bool);
     callback quit-app();
     callback toggle-launch-with-antigravity(bool);
-    callback import-json-file();
-    callback export-accounts();
-    callback open-export-folder(string);
     callback open-author-url();
 
-    // ===== 备份恢复冲突弹窗回调 =====
-    callback resolve-backup-conflict(bool);
-    callback cancel-backup-conflict();
+    property <bool> narrow-header: root.width < 740px;
 
-    Rectangle {
+    root-focus := FocusScope {
         width: 100%;
         height: 100%;
-        background: Theme.bg;
-        border-width: 1px;
-        border-color: Theme.border;
-        changed width => {
-            root.viewport-width-changed(self.width / 1px);
+        key-pressed(ev) => {
+            if ev.text == Key.Escape {
+                if root.show-settings-modal {
+                    root.close-settings-modal();
+                    return accept;
+                }
+                if root.show-account-manager-modal {
+                    if root.manager-pending-delete-id != "" {
+                        root.manager-pending-delete-id = "";
+                    } else {
+                        root.close-account-manager-modal();
+                    }
+                    return accept;
+                }
+                if root.label-dropdown-id != "" {
+                    root.close-label-dropdown();
+                    return accept;
+                }
+            }
+            return reject;
         }
 
-        VerticalLayout {
+        Rectangle {
             width: 100%;
             height: 100%;
+            background: Theme.bg;
+            border-radius: root.is-maximized ? 0px : 8px;
+            clip: !root.is-maximized;
+            changed width => {
+                root.viewport-width-changed(self.width / 1px);
+            }
 
-            // ===== 一体式无边框标题栏 =====
-            Rectangle {
-                height: 40px;
-                background: Theme.header;
+            VerticalLayout {
+                x: root.is-maximized ? 0px : 1px;
+                y: root.is-maximized ? 0px : 1px;
+                width: root.is-maximized ? parent.width : parent.width - 2px;
+                height: root.is-maximized ? parent.height : parent.height - 2px;
 
-                title-drag-ta := TouchArea {
-                    width: 100%;
-                    height: 100%;
-                    property <bool> drag-dispatched: false;
+                // ===== 一体式无边框标题栏 =====
+                Rectangle {
+                    height: 40px;
+                    background: Theme.header;
 
-                    pointer-event(ev) => {
-                        if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
-                            self.drag-dispatched = false;
-                        } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
-                            self.drag-dispatched = false;
-                        }
-                    }
-                    moved => {
-                        if self.pressed && !self.drag-dispatched
-                            && (Math.abs(self.mouse-x - self.pressed-x) > 4px || Math.abs(self.mouse-y - self.pressed-y) > 4px)
-                        {
-                            self.drag-dispatched = true;
-                            root.titlebar-drag();
-                        }
-                    }
-                    double-clicked => {
-                        root.toggle-maximize-clicked();
-                    }
-                }
+                    title-drag-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        property <bool> drag-dispatched: false;
 
-                HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 0px;
-                    spacing: 8px;
-
-                    HorizontalLayout {
-                        spacing: 8px;
-                        alignment: start;
-
-                        VerticalLayout {
-                            alignment: center;
-                            Image {
-                                width: 20px;
-                                height: 20px;
-                                source: @image-url("../assets/logo.svg");
-                                image-fit: contain;
+                        pointer-event(ev) => {
+                            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                                self.drag-dispatched = false;
+                            } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                                self.drag-dispatched = false;
                             }
                         }
-
-                        Text {
-                            text: "AgyKit";
-                            font-size: 13px;
-                            font-weight: 600;
-                            color: Theme.text;
-                            vertical-alignment: center;
+                        moved => {
+                            if self.pressed && !self.drag-dispatched
+                                && (Math.abs(self.mouse-x - self.pressed-x) > 4px || Math.abs(self.mouse-y - self.pressed-y) > 4px)
+                            {
+                                self.drag-dispatched = true;
+                                root.titlebar-drag();
+                            }
                         }
+                        double-clicked => {
+                            root.toggle-maximize-clicked();
+                        }
+                    }
 
-                        VerticalLayout {
-                            alignment: center;
-                            Rectangle {
-                                height: 18px;
-                                border-radius: 9px;
-                                border-width: 1px;
-                                border-color: Theme.border;
-                                background: Theme.subtle;
-                                HorizontalLayout {
-                                    padding-left: 7px;
-                                    padding-right: 7px;
-                                    Text {
-                                        text: root.app-version;
-                                        font-size: 10px;
-                                        font-weight: 400;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
+                    HorizontalLayout {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        padding-left: 14px;
+                        padding-right: 0px;
+
+                        // 左区（固定贴左）：品牌（Logo / 标题 / 版本号）+ 运行状态
+                        HorizontalLayout {
+                            horizontal-stretch: 0;
+                            spacing: 10px;
+                            alignment: start;
+
+                            HorizontalLayout {
+                                horizontal-stretch: 0;
+                                spacing: Theme.sp-md;
+                                alignment: start;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Image {
+                                        width: 20px;
+                                        height: 20px;
+                                        source: @image-url("../assets/logo.svg");
+                                        image-fit: contain;
                                     }
                                 }
-                            }
-                        }
-                    }
-
-                    Rectangle {
-                        horizontal-stretch: 1;
-                        background: transparent;
-                    }
-
-                    HorizontalLayout {
-                        spacing: 6px;
-                        alignment: end;
-
-                        VerticalLayout {
-                            alignment: center;
-                            Rectangle {
-                                width: 84px;
-                                height: 26px;
-                                border-radius: 13px;
-                                border-width: 1px;
-                                border-color: (!client-running && !launching-client && launch-ta.has-hover)
-                                    ? Theme.border-strong
-                                    : Theme.border;
-                                background: (!client-running && !launching-client && launch-ta.has-hover)
-                                    ? Theme.hover
-                                    : Theme.card;
-                                opacity: launching-client ? 0.65 : 1.0;
 
                                 Text {
-                                    text: launching-client
-                                        ? "启动中..."
-                                        : client-running ? "运行中" : "启动客户端";
-                                    font-size: 12px;
-                                    font-weight: 400;
-                                    color: client-running ? Theme.text-muted : Theme.text;
-                                    horizontal-alignment: center;
+                                    text: "AgyKit";
+                                    font-size: Theme.fs-emph;
+                                    font-weight: 600;
+                                    color: Theme.text;
                                     vertical-alignment: center;
                                 }
 
-                                launch-ta := TouchArea {
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        horizontal-stretch: 0;
+                                        width: ver-row.preferred-width;
+                                        height: 18px;
+                                        border-radius: 9px;
+                                        border-width: 1px;
+                                        border-color: Theme.border;
+                                        background: Theme.subtle;
+                                        ver-row := HorizontalLayout {
+                                            padding-left: 7px;
+                                            padding-right: 7px;
+                                            Text {
+                                                text: root.app-version;
+                                                font-size: Theme.fs-caption;
+                                                font-weight: 400;
+                                                color: Theme.text-muted;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 客户端运行态指示 / 启动按钮
+                            if client-running && !launching-client : VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                Rectangle {
+                                    horizontal-stretch: 0;
+                                    width: run-row.preferred-width;
+                                    height: Theme.h-ctrl-sm;
+                                    border-radius: 13px;
+                                    border-width: 1px;
+                                    border-color: Theme.border;
+                                    background: Theme.subtle;
+
+                                    run-row := HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        spacing: 5px;
+                                        alignment: center;
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 6px;
+                                                height: 6px;
+                                                border-radius: 3px;
+                                                background: Theme.ok-5h;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "运行中";
+                                            font-size: Theme.fs-body;
+                                            font-weight: 500;
+                                            color: Theme.text-sec;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !client-running || launching-client : VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                KitButton {
+                                    compact: true;
+                                    pill: true;
+                                    pad-x: 11px;
+                                    text: launching-client ? "启动中..." : "启动客户端";
                                     enabled: !client-running && !launching-client;
-                                    mouse-cursor: client-running ? not-allowed : pointer;
                                     clicked => { root.launch-client-clicked(); }
                                 }
                             }
                         }
 
-                        VerticalLayout {
-                            alignment: center;
-                            Rectangle {
-                                width: 80px;
-                                height: 26px;
-                                border-radius: 13px;
-                                border-width: 1px;
-                                border-color: add-ta.has-hover ? Theme.border-strong : Theme.border;
-                                background: add-ta.has-hover ? Theme.hover : Theme.card;
-
-                                Text {
-                                    text: "账号管理";
-                                    font-size: 12px;
-                                    font-weight: 400;
-                                    color: Theme.text;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-
-                                add-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.open-account-manager-clicked(); }
-                                }
-                            }
+                        // 中部弹性留白（事件穿透到底层 title-drag-ta 供拖拽与双击最大化）
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            background: transparent;
                         }
 
-                        VerticalLayout {
-                            alignment: center;
-                            Rectangle {
-                                width: 58px;
-                                height: 26px;
-                                border-radius: 13px;
-                                border-width: 1px;
-                                border-color: set-ta.has-hover ? Theme.border-strong : Theme.border;
-                                background: set-ta.has-hover ? Theme.hover : Theme.card;
-
-                                Text {
-                                    text: "设置";
-                                    font-size: 12px;
-                                    font-weight: 400;
-                                    color: Theme.text;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-
-                                set-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.open-settings-clicked(); }
-                                }
-                            }
-                        }
-
-                        VerticalLayout {
-                            alignment: center;
-                            padding-left: 2px;
-                            padding-right: 2px;
-                            Rectangle {
-                                width: 1px;
-                                height: 16px;
-                                background: Theme.border-strong;
-                            }
-                        }
-
+                        // 右区（固定贴右）：账号管理 + 设置 + 窗口控制图标按钮
                         HorizontalLayout {
-                            spacing: 0px;
+                            horizontal-stretch: 0;
+                            spacing: Theme.sp-sm;
+                            alignment: end;
 
-                            Rectangle {
-                                width: 42px;
-                                height: 40px;
-                                background: min-ta.has-hover ? Theme.hover : transparent;
-
-                                Rectangle {
-                                    width: 10px;
-                                    height: 1px;
-                                    x: (parent.width - self.width) / 2;
-                                    y: (parent.height - self.height) / 2;
-                                    background: min-ta.has-hover ? Theme.text : Theme.text-sec;
+                            VerticalLayout {
+                                alignment: center;
+                                KitButton {
+                                    compact: true;
+                                    pill: true;
+                                    pad-x: 11px;
+                                    text: "账号管理";
+                                    clicked => {
+                                        root.close-label-dropdown();
+                                        root.open-account-manager-clicked();
+                                    }
                                 }
+                            }
 
-                                min-ta := TouchArea {
-                                    mouse-cursor: pointer;
+                            VerticalLayout {
+                                alignment: center;
+                                KitButton {
+                                    compact: true;
+                                    pill: true;
+                                    pad-x: 11px;
+                                    text: "设置";
+                                    clicked => {
+                                        root.close-label-dropdown();
+                                        root.open-settings-clicked();
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                padding-left: 2px;
+                                padding-right: 2px;
+                                Rectangle {
+                                    width: 1px;
+                                    height: 16px;
+                                    background: Theme.border-strong;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 0px;
+
+                                KitIconButton {
+                                    width: 42px;
+                                    height: 40px;
+                                    radius: 0px;
+                                    icon: @image-url("../assets/icons/minimize.svg");
+                                    icon-size: 12px;
+                                    idle-color: Theme.text-sec;
+                                    hover-color: Theme.text;
                                     clicked => { root.minimize-clicked(); }
                                 }
-                            }
 
-                            Rectangle {
-                                width: 42px;
-                                height: 40px;
-                                background: max-ta.has-hover ? Theme.hover : transparent;
-
-                                if !root.is-maximized : Rectangle {
-                                    width: 9px;
-                                    height: 9px;
-                                    x: (parent.width - self.width) / 2;
-                                    y: (parent.height - self.height) / 2;
-                                    border-width: 1px;
-                                    border-color: max-ta.has-hover ? Theme.text : Theme.text-sec;
-                                    background: transparent;
-                                }
-
-                                if root.is-maximized : Rectangle {
-                                    width: 10px;
-                                    height: 10px;
-                                    x: (parent.width - self.width) / 2;
-                                    y: (parent.height - self.height) / 2;
-                                    background: transparent;
-
-                                    // 后层偏移框
-                                    Rectangle {
-                                        x: 2.5px;
-                                        y: 0px;
-                                        width: 7.5px;
-                                        height: 7.5px;
-                                        border-width: 1px;
-                                        border-color: max-ta.has-hover ? Theme.text : Theme.text-sec;
-                                        background: transparent;
-                                    }
-                                    // 前层框（背景色对齐底色遮挡交界线）
-                                    Rectangle {
-                                        x: 0px;
-                                        y: 2.5px;
-                                        width: 7.5px;
-                                        height: 7.5px;
-                                        border-width: 1px;
-                                        border-color: max-ta.has-hover ? Theme.text : Theme.text-sec;
-                                        background: max-ta.has-hover ? Theme.hover : Theme.header;
-                                    }
-                                }
-
-                                max-ta := TouchArea {
-                                    mouse-cursor: pointer;
+                                KitIconButton {
+                                    width: 42px;
+                                    height: 40px;
+                                    radius: 0px;
+                                    icon: root.is-maximized
+                                        ? @image-url("../assets/icons/restore.svg")
+                                        : @image-url("../assets/icons/maximize.svg");
+                                    icon-size: 11px;
+                                    idle-color: Theme.text-sec;
+                                    hover-color: Theme.text;
                                     clicked => { root.toggle-maximize-clicked(); }
                                 }
-                            }
 
-                            Rectangle {
-                                width: 42px;
-                                height: 40px;
-                                background: cls-ta.has-hover ? Theme.red-btn : transparent;
-
-                                Path {
-                                    width: 9px;
-                                    height: 9px;
-                                    x: (parent.width - self.width) / 2;
-                                    y: (parent.height - self.height) / 2;
-                                    viewbox-width: 10;
-                                    viewbox-height: 10;
-                                    stroke: cls-ta.has-hover ? #FFFFFF : Theme.text-sec;
-                                    stroke-width: 1.2px;
-                                    MoveTo { x: 1; y: 1; }
-                                    LineTo { x: 9; y: 9; }
-                                    MoveTo { x: 9; y: 1; }
-                                    LineTo { x: 1; y: 9; }
-                                }
-
-                                cls-ta := TouchArea {
-                                    mouse-cursor: pointer;
+                                KitIconButton {
+                                    width: 42px;
+                                    height: 40px;
+                                    radius: 0px;
+                                    danger: true;
+                                    icon: @image-url("../assets/icons/close.svg");
+                                    icon-size: 11px;
+                                    idle-color: Theme.text-sec;
+                                    hover-color: Theme.on-danger;
                                     clicked => { root.close-clicked(); }
                                 }
                             }
                         }
                     }
+
+                    // 中区（宽窗 ≥ 740px）：严格锚定窗口几何正中央的分段导航
+                    if !root.narrow-header : KitSegmented {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        pill: true;
+
+                        KitSegmentOption {
+                            text: "账号列表";
+                            pill: true;
+                            subtle-active: true;
+                            pad-x: 12px;
+                            selected: root.active-tab == 0;
+                            clicked => {
+                                root.close-label-dropdown();
+                                root.tab-changed(0);
+                            }
+                        }
+                        KitSegmentOption {
+                            text: "用量统计";
+                            pill: true;
+                            subtle-active: true;
+                            pad-x: 12px;
+                            selected: root.active-tab == 1;
+                            clicked => {
+                                root.close-label-dropdown();
+                                root.tab-changed(1);
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        width: 100%;
+                        height: 1px;
+                        background: Theme.border;
+                    }
                 }
 
+                // ===== 窄窗口二级导航栏（< 740px 自动下移，防窄窗拥挤）=====
+                if root.narrow-header : Rectangle {
+                    height: 36px;
+                    background: Theme.header;
+
+                    KitSegmented {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        pill: true;
+                        KitSegmentOption {
+                            text: "账号列表";
+                            pill: true;
+                            subtle-active: true;
+                            pad-x: 16px;
+                            selected: root.active-tab == 0;
+                            clicked => {
+                                root.close-label-dropdown();
+                                root.tab-changed(0);
+                            }
+                        }
+                        KitSegmentOption {
+                            text: "用量统计";
+                            pill: true;
+                            subtle-active: true;
+                            pad-x: 16px;
+                            selected: root.active-tab == 1;
+                            clicked => {
+                                root.close-label-dropdown();
+                                root.tab-changed(1);
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - 1px;
+                        width: 100%;
+                        height: 1px;
+                        background: Theme.border;
+                    }
+                }
+
+                // ===== 主内容区（双标签页按需条件挂载释放闲置内存）=====
                 Rectangle {
-                    y: parent.height - 1px;
-                    width: 100%;
-                    height: 1px;
-                    background: Theme.border;
-                }
-            }
+                    vertical-stretch: 1;
+                    background: Theme.bg;
 
-            // ===== 主内容滚动区 =====
-            Rectangle {
-                vertical-stretch: 1;
-                background: Theme.bg;
-
-                // 空状态（水平 + 垂直双居中）
-                if account-count == 0 : VerticalLayout {
-                    padding: 24px;
-                    alignment: center;
-
-                    HorizontalLayout {
+                    // Tab 0 空状态（水平 + 垂直双居中）
+                    if root.active-tab == 0 && account-count == 0 : VerticalLayout {
+                        padding: 24px;
                         alignment: center;
 
-                        Rectangle {
-                            width: Math.min(parent.width - 48px, 680px);
-                            height: 180px;
-                            border-radius: 12px;
-                            border-width: 1px;
-                            border-color: Theme.border-strong;
-                            background: Theme.card;
+                        HorizontalLayout {
+                            alignment: center;
 
-                            VerticalLayout {
-                                padding: 24px;
-                                alignment: center;
-                                spacing: 10px;
+                            Rectangle {
+                                width: Math.min(parent.width - 48px, 640px);
+                                height: 180px;
+                                border-radius: Theme.r-card;
+                                border-width: 1px;
+                                border-color: Theme.border-strong;
+                                background: Theme.card;
 
-                                Text {
-                                    text: "暂无 Antigravity 账号";
-                                    font-size: 14px;
-                                    font-weight: 600;
-                                    color: Theme.text;
-                                    horizontal-alignment: center;
-                                }
-
-                                Text {
-                                    text: "点击下方按钮或右上角「账号管理」，通过官方客户端登录或从本机导入账号";
-                                    font-size: 12px;
-                                    color: Theme.text-muted;
-                                    horizontal-alignment: center;
-                                }
-
-                                HorizontalLayout {
+                                VerticalLayout {
+                                    padding: 24px;
                                     alignment: center;
-                                    padding-top: 4px;
+                                    spacing: 10px;
 
-                                    Rectangle {
-                                        height: 32px;
-                                        border-radius: 16px;
-                                        background: empty-mgr-ta.has-hover ? Theme.primary-hover : Theme.primary-bg;
+                                    Text {
+                                        text: "暂无 Antigravity 账号";
+                                        font-size: Theme.fs-title;
+                                        font-weight: 600;
+                                        color: Theme.text;
+                                        horizontal-alignment: center;
+                                    }
 
-                                        HorizontalLayout {
-                                            padding-left: 18px;
-                                            padding-right: 18px;
-                                            Text {
-                                                text: "打开账号管理";
-                                                font-size: 12px;
-                                                font-weight: 500;
-                                                color: Theme.primary-text;
-                                                vertical-alignment: center;
-                                            }
-                                        }
+                                    Text {
+                                        text: "点击下方按钮或右上角「账号管理」，通过官方客户端登录或从本机导入账号";
+                                        font-size: Theme.fs-body;
+                                        color: Theme.text-muted;
+                                        horizontal-alignment: center;
+                                        wrap: word-wrap;
+                                    }
 
-                                        empty-mgr-ta := TouchArea {
-                                            mouse-cursor: pointer;
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        padding-top: 4px;
+
+                                        KitButton {
+                                            text: "打开账号管理";
+                                            variant: "primary";
+                                            pill: true;
+                                            height: 32px;
+                                            pad-x: 18px;
                                             clicked => { root.open-account-manager-clicked(); }
                                         }
                                     }
@@ -743,296 +781,335 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                }
 
-                // 1~4 列响应式账号卡片滚动网格
-                if account-count > 0 : ScrollView {
-                    width: 100%;
-                    height: 100%;
-                    content-width: Math.max(1px, self.width - 14px);
-                    content-height: grid-rows.preferred-height;
+                    // Tab 0：1~4 列响应式账号卡片滚动网格
+                    if root.active-tab == 0 && account-count > 0 : ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        content-width: Math.max(1px, self.width - 14px);
+                        content-height: grid-rows.preferred-height;
 
-                    grid-body := HorizontalLayout {
-                        x: 0px;
-                        y: 0px;
-                        width: Math.max(1px, parent.width - 14px);
-                        height: grid-rows.preferred-height;
-                        alignment: center;
+                        grid-body := HorizontalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: Math.max(1px, parent.width - 14px);
+                            height: grid-rows.preferred-height;
+                            alignment: center;
 
-                        grid-stage := Rectangle {
-                            width: parent.width;
-                            min-height: grid-rows.preferred-height;
-                            preferred-height: grid-rows.preferred-height;
-                            background: transparent;
+                            grid-stage := Rectangle {
+                                width: parent.width;
+                                min-height: grid-rows.preferred-height;
+                                preferred-height: grid-rows.preferred-height;
+                                background: transparent;
 
-                            grid-rows := VerticalLayout {
-                                width: 100%;
-                                padding: 16px;
-                                spacing: 12px;
-                                alignment: start;
+                                grid-rows := VerticalLayout {
+                                    width: 100%;
+                                    padding: Theme.sp-xl;
+                                    spacing: Theme.sp-lg;
+                                    alignment: start;
 
-                                for row[row-idx] in root.account-rows : HorizontalLayout {
-                                    spacing: 12px;
+                                    for row[row-idx] in root.account-rows : HorizontalLayout {
+                                        spacing: Theme.sp-lg;
 
-                                    AccountCardSlot {
-                                        present: row.count > 0;
-                                        account: row.c0;
-                                        slot-index: row-idx * root.grid-cols + 0;
-                                        grid-cols: root.grid-cols;
-                                        dragging-index: root.dragging-index;
-                                        drag-over-index: root.drag-over-index;
-                                        grid-stride-x: root.drag-card-width + 12px;
-                                        grid-stride-y: root.drag-card-height + 12px;
-                                        dragging-id: root.dragging-account-id;
-                                        drag-over-id: root.drag-over-account-id;
-                                        any-switching: root.any-switching;
-                                        switch-clicked(id) => { root.switch-account-clicked(id); }
-                                        country-clicked(email) => { root.open-country-url(email); }
-                                        toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
-                                        label-picker-clicked(id) => { root.open-label-picker(id); }
-                                        drag-started(id, idx, w, h, ax, ay) => {
-                                            root.drag-origin-x = ax - grid-stage.absolute-position.x;
-                                            root.drag-origin-y = ay - grid-stage.absolute-position.y;
-                                            root.drag-card-width = w;
-                                            root.drag-card-height = h;
-                                            root.drag-started(id, idx);
+                                        AccountCardSlot {
+                                            present: row.count > 0;
+                                            account: row.c0;
+                                            slot-index: row-idx * root.grid-cols + 0;
+                                            grid-cols: root.grid-cols;
+                                            dragging-index: root.dragging-index;
+                                            drag-over-index: root.drag-over-index;
+                                            grid-stride-x: root.drag-card-width + Theme.sp-lg;
+                                            grid-stride-y: root.drag-card-height + Theme.sp-lg;
+                                            dragging-id: root.dragging-account-id;
+                                            drag-over-id: root.drag-over-account-id;
+                                            any-switching: root.any-switching;
+                                            client-running: root.client-running;
+                                            refreshing-quota: root.refreshing-quota;
+                                            switch-clicked(id) => { root.switch-account-clicked(id); }
+                                            refresh-quota-clicked(id) => { root.refresh-quota-clicked(id); }
+                                            country-clicked(email) => { root.open-country-url(email); }
+                                            toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
+                                            label-dropdown-clicked(id, cur, ax, ay, ah) => {
+                                                root.open-label-dropdown(id, cur, ax, ay, ah);
+                                            }
+                                            drag-started(id, idx, w, h, ax, ay) => {
+                                                root.close-label-dropdown();
+                                                root.drag-origin-x = ax - grid-stage.absolute-position.x;
+                                                root.drag-origin-y = ay - grid-stage.absolute-position.y;
+                                                root.drag-card-width = w;
+                                                root.drag-card-height = h;
+                                                root.drag-started(id, idx);
+                                            }
+                                            drag-pointer-moved(id, dx, dy) => {
+                                                root.drag-pointer-dx = dx;
+                                                root.drag-pointer-dy = dy;
+                                                root.drag-pointer-moved(id, dx / 1px, dy / 1px);
+                                            }
+                                            drag-released() => { root.drag-finished(); }
                                         }
-                                        drag-pointer-moved(id, dx, dy) => {
-                                            root.drag-pointer-dx = dx;
-                                            root.drag-pointer-dy = dy;
-                                            root.drag-pointer-moved(id, dx / 1px, dy / 1px);
-                                        }
-                                        drag-released() => { root.drag-finished(); }
-                                    }
 
-                                    if root.grid-cols > 1 : AccountCardSlot {
-                                        present: row.count > 1;
-                                        account: row.c1;
-                                        slot-index: row-idx * root.grid-cols + 1;
-                                        grid-cols: root.grid-cols;
-                                        dragging-index: root.dragging-index;
-                                        drag-over-index: root.drag-over-index;
-                                        grid-stride-x: root.drag-card-width + 12px;
-                                        grid-stride-y: root.drag-card-height + 12px;
-                                        dragging-id: root.dragging-account-id;
-                                        drag-over-id: root.drag-over-account-id;
-                                        any-switching: root.any-switching;
-                                        switch-clicked(id) => { root.switch-account-clicked(id); }
-                                        country-clicked(email) => { root.open-country-url(email); }
-                                        toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
-                                        label-picker-clicked(id) => { root.open-label-picker(id); }
-                                        drag-started(id, idx, w, h, ax, ay) => {
-                                            root.drag-origin-x = ax - grid-stage.absolute-position.x;
-                                            root.drag-origin-y = ay - grid-stage.absolute-position.y;
-                                            root.drag-card-width = w;
-                                            root.drag-card-height = h;
-                                            root.drag-started(id, idx);
+                                        if root.grid-cols > 1 : AccountCardSlot {
+                                            present: row.count > 1;
+                                            account: row.c1;
+                                            slot-index: row-idx * root.grid-cols + 1;
+                                            grid-cols: root.grid-cols;
+                                            dragging-index: root.dragging-index;
+                                            drag-over-index: root.drag-over-index;
+                                            grid-stride-x: root.drag-card-width + Theme.sp-lg;
+                                            grid-stride-y: root.drag-card-height + Theme.sp-lg;
+                                            dragging-id: root.dragging-account-id;
+                                            drag-over-id: root.drag-over-account-id;
+                                            any-switching: root.any-switching;
+                                            client-running: root.client-running;
+                                            refreshing-quota: root.refreshing-quota;
+                                            switch-clicked(id) => { root.switch-account-clicked(id); }
+                                            refresh-quota-clicked(id) => { root.refresh-quota-clicked(id); }
+                                            country-clicked(email) => { root.open-country-url(email); }
+                                            toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
+                                            label-dropdown-clicked(id, cur, ax, ay, ah) => {
+                                                root.open-label-dropdown(id, cur, ax, ay, ah);
+                                            }
+                                            drag-started(id, idx, w, h, ax, ay) => {
+                                                root.close-label-dropdown();
+                                                root.drag-origin-x = ax - grid-stage.absolute-position.x;
+                                                root.drag-origin-y = ay - grid-stage.absolute-position.y;
+                                                root.drag-card-width = w;
+                                                root.drag-card-height = h;
+                                                root.drag-started(id, idx);
+                                            }
+                                            drag-pointer-moved(id, dx, dy) => {
+                                                root.drag-pointer-dx = dx;
+                                                root.drag-pointer-dy = dy;
+                                                root.drag-pointer-moved(id, dx / 1px, dy / 1px);
+                                            }
+                                            drag-released() => { root.drag-finished(); }
                                         }
-                                        drag-pointer-moved(id, dx, dy) => {
-                                            root.drag-pointer-dx = dx;
-                                            root.drag-pointer-dy = dy;
-                                            root.drag-pointer-moved(id, dx / 1px, dy / 1px);
-                                        }
-                                        drag-released() => { root.drag-finished(); }
-                                    }
 
-                                    if root.grid-cols > 2 : AccountCardSlot {
-                                        present: row.count > 2;
-                                        account: row.c2;
-                                        slot-index: row-idx * root.grid-cols + 2;
-                                        grid-cols: root.grid-cols;
-                                        dragging-index: root.dragging-index;
-                                        drag-over-index: root.drag-over-index;
-                                        grid-stride-x: root.drag-card-width + 12px;
-                                        grid-stride-y: root.drag-card-height + 12px;
-                                        dragging-id: root.dragging-account-id;
-                                        drag-over-id: root.drag-over-account-id;
-                                        any-switching: root.any-switching;
-                                        switch-clicked(id) => { root.switch-account-clicked(id); }
-                                        country-clicked(email) => { root.open-country-url(email); }
-                                        toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
-                                        label-picker-clicked(id) => { root.open-label-picker(id); }
-                                        drag-started(id, idx, w, h, ax, ay) => {
-                                            root.drag-origin-x = ax - grid-stage.absolute-position.x;
-                                            root.drag-origin-y = ay - grid-stage.absolute-position.y;
-                                            root.drag-card-width = w;
-                                            root.drag-card-height = h;
-                                            root.drag-started(id, idx);
+                                        if root.grid-cols > 2 : AccountCardSlot {
+                                            present: row.count > 2;
+                                            account: row.c2;
+                                            slot-index: row-idx * root.grid-cols + 2;
+                                            grid-cols: root.grid-cols;
+                                            dragging-index: root.dragging-index;
+                                            drag-over-index: root.drag-over-index;
+                                            grid-stride-x: root.drag-card-width + Theme.sp-lg;
+                                            grid-stride-y: root.drag-card-height + Theme.sp-lg;
+                                            dragging-id: root.dragging-account-id;
+                                            drag-over-id: root.drag-over-account-id;
+                                            any-switching: root.any-switching;
+                                            client-running: root.client-running;
+                                            refreshing-quota: root.refreshing-quota;
+                                            switch-clicked(id) => { root.switch-account-clicked(id); }
+                                            refresh-quota-clicked(id) => { root.refresh-quota-clicked(id); }
+                                            country-clicked(email) => { root.open-country-url(email); }
+                                            toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
+                                            label-dropdown-clicked(id, cur, ax, ay, ah) => {
+                                                root.open-label-dropdown(id, cur, ax, ay, ah);
+                                            }
+                                            drag-started(id, idx, w, h, ax, ay) => {
+                                                root.close-label-dropdown();
+                                                root.drag-origin-x = ax - grid-stage.absolute-position.x;
+                                                root.drag-origin-y = ay - grid-stage.absolute-position.y;
+                                                root.drag-card-width = w;
+                                                root.drag-card-height = h;
+                                                root.drag-started(id, idx);
+                                            }
+                                            drag-pointer-moved(id, dx, dy) => {
+                                                root.drag-pointer-dx = dx;
+                                                root.drag-pointer-dy = dy;
+                                                root.drag-pointer-moved(id, dx / 1px, dy / 1px);
+                                            }
+                                            drag-released() => { root.drag-finished(); }
                                         }
-                                        drag-pointer-moved(id, dx, dy) => {
-                                            root.drag-pointer-dx = dx;
-                                            root.drag-pointer-dy = dy;
-                                            root.drag-pointer-moved(id, dx / 1px, dy / 1px);
-                                        }
-                                        drag-released() => { root.drag-finished(); }
-                                    }
 
-                                    if root.grid-cols > 3 : AccountCardSlot {
-                                        present: row.count > 3;
-                                        account: row.c3;
-                                        slot-index: row-idx * root.grid-cols + 3;
-                                        grid-cols: root.grid-cols;
-                                        dragging-index: root.dragging-index;
-                                        drag-over-index: root.drag-over-index;
-                                        grid-stride-x: root.drag-card-width + 12px;
-                                        grid-stride-y: root.drag-card-height + 12px;
-                                        dragging-id: root.dragging-account-id;
-                                        drag-over-id: root.drag-over-account-id;
-                                        any-switching: root.any-switching;
-                                        switch-clicked(id) => { root.switch-account-clicked(id); }
-                                        country-clicked(email) => { root.open-country-url(email); }
-                                        toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
-                                        label-picker-clicked(id) => { root.open-label-picker(id); }
-                                        drag-started(id, idx, w, h, ax, ay) => {
-                                            root.drag-origin-x = ax - grid-stage.absolute-position.x;
-                                            root.drag-origin-y = ay - grid-stage.absolute-position.y;
-                                            root.drag-card-width = w;
-                                            root.drag-card-height = h;
-                                            root.drag-started(id, idx);
+                                        if root.grid-cols > 3 : AccountCardSlot {
+                                            present: row.count > 3;
+                                            account: row.c3;
+                                            slot-index: row-idx * root.grid-cols + 3;
+                                            grid-cols: root.grid-cols;
+                                            dragging-index: root.dragging-index;
+                                            drag-over-index: root.drag-over-index;
+                                            grid-stride-x: root.drag-card-width + Theme.sp-lg;
+                                            grid-stride-y: root.drag-card-height + Theme.sp-lg;
+                                            dragging-id: root.dragging-account-id;
+                                            drag-over-id: root.drag-over-account-id;
+                                            any-switching: root.any-switching;
+                                            client-running: root.client-running;
+                                            refreshing-quota: root.refreshing-quota;
+                                            switch-clicked(id) => { root.switch-account-clicked(id); }
+                                            refresh-quota-clicked(id) => { root.refresh-quota-clicked(id); }
+                                            country-clicked(email) => { root.open-country-url(email); }
+                                            toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
+                                            label-dropdown-clicked(id, cur, ax, ay, ah) => {
+                                                root.open-label-dropdown(id, cur, ax, ay, ah);
+                                            }
+                                            drag-started(id, idx, w, h, ax, ay) => {
+                                                root.close-label-dropdown();
+                                                root.drag-origin-x = ax - grid-stage.absolute-position.x;
+                                                root.drag-origin-y = ay - grid-stage.absolute-position.y;
+                                                root.drag-card-width = w;
+                                                root.drag-card-height = h;
+                                                root.drag-started(id, idx);
+                                            }
+                                            drag-pointer-moved(id, dx, dy) => {
+                                                root.drag-pointer-dx = dx;
+                                                root.drag-pointer-dy = dy;
+                                                root.drag-pointer-moved(id, dx / 1px, dy / 1px);
+                                            }
+                                            drag-released() => { root.drag-finished(); }
                                         }
-                                        drag-pointer-moved(id, dx, dy) => {
-                                            root.drag-pointer-dx = dx;
-                                            root.drag-pointer-dy = dy;
-                                            root.drag-pointer-moved(id, dx / 1px, dy / 1px);
-                                        }
-                                        drag-released() => { root.drag-finished(); }
                                     }
                                 }
-                            }
 
-                            // 60fps 悬浮跟手预览卡（Drag Ghost）
-                            if root.dragging-index >= 0 && root.drag-card-width > 0px : AccountCard {
-                                is-ghost: true;
-                                account: root.dragging-account;
-                                any-switching: root.any-switching;
-                                width: root.drag-card-width;
-                                height: root.drag-card-height;
-                                x: root.drag-origin-x + root.drag-pointer-dx;
-                                y: root.drag-origin-y + root.drag-pointer-dy;
+                                // 60fps 悬浮跟手预览卡（Drag Ghost）
+                                if root.dragging-index >= 0 && root.drag-card-width > 0px : AccountCard {
+                                    is-ghost: true;
+                                    account: root.dragging-account;
+                                    any-switching: root.any-switching;
+                                    client-running: root.client-running;
+                                    refreshing-quota: root.refreshing-quota;
+                                    width: root.drag-card-width;
+                                    height: root.drag-card-height;
+                                    x: root.drag-origin-x + root.drag-pointer-dx;
+                                    y: root.drag-origin-y + root.drag-pointer-dy;
+                                }
                             }
                         }
                     }
-                }
-            }
-        }
 
-        // ===== 顶层身份标签与权益核验浮层 =====
-        lp-modal := LabelPickerModal {
-            visible: label-picker-id != "";
-            account-id: root.label-picker-id;
-            account-email: root.label-picker-email;
-            current-label: root.label-picker-current;
-            label-hint: root.label-picker-hint;
-            label-verified: root.label-picker-verified;
-            close-clicked => { root.close-label-picker(); }
-            label-selected(id, lbl) => { root.change-account-label(id, lbl); }
-        }
-
-        // ===== 账号管理弹窗 =====
-        mgr-modal := AccountManagerModal {
-            visible: show-account-manager-modal;
-            accounts: root.managed-accounts;
-            any-switching: root.any-switching;
-            native-login-pending: root.native-login-pending;
-            adding-account: root.adding-account;
-            pending-delete-id <=> root.manager-pending-delete-id;
-            close-clicked => { root.close-account-manager-modal(); }
-            delete-confirmed(id, email) => { root.delete-managed-account(id, email); }
-            start-native-login-clicked => { root.start-native-login(); }
-            cancel-native-login-clicked => { root.cancel-native-login(); }
-            import-local-clicked => { root.import-local(); }
-        }
-
-        // ===== 设置弹窗 =====
-        set-modal := SettingsModal {
-            visible: show-settings-modal;
-            theme-mode: root.setting-theme-mode;
-            auto-switch-mode: root.setting-auto-switch-mode;
-            capsule-enabled: root.setting-capsule-enabled;
-            hook-account-enabled: root.setting-hook-account-enabled;
-            telegram-enabled: root.setting-telegram-enabled;
-            telegram-bot-token <=> root.setting-telegram-bot-token;
-            telegram-chat-id <=> root.setting-telegram-chat-id;
-            testing-telegram: root.testing-telegram;
-            hide-tray: root.setting-hide-tray;
-            launch-with-antigravity: root.setting-launch-with-antigravity;
-            saving: root.saving-settings;
-            file-dialog-open: root.file-dialog-open;
-            account-count: root.account-count;
-            last-export-summary: root.last-export-summary;
-            last-export-path: root.last-export-path;
-            close-clicked => { root.close-settings-modal(); }
-            change-theme(m) => { root.change-theme(m); }
-            change-auto-switch-mode(m) => { root.change-auto-switch-mode(m); }
-            toggle-capsule(en) => { root.toggle-capsule(en); }
-            toggle-hook-account(en) => { root.toggle-hook-account(en); }
-            save-telegram-clicked(en, tok, cid) => { root.save-telegram-config(en, tok, cid); }
-            test-telegram-clicked(tok, cid) => { root.test-telegram-config(tok, cid); }
-            toggle-hide-tray(h) => { root.toggle-hide-tray(h); }
-            quit-app-clicked => { root.quit-app(); }
-            toggle-launch-with-antigravity(f) => { root.toggle-launch-with-antigravity(f); }
-            import-json-file-clicked => { root.import-json-file(); }
-            export-accounts-clicked => { root.export-accounts(); }
-            open-export-folder-clicked(p) => { root.open-export-folder(p); }
-            open-author-url-clicked => { root.open-author-url(); }
-        }
-
-        // ===== 备份恢复冲突确认弹窗 =====
-        backup-conflict-modal := BackupConflictModal {
-            visible: backup-conflict-dup-count > 0;
-            total-count: root.backup-conflict-total;
-            duplicate-count: root.backup-conflict-dup-count;
-            duplicate-summary: root.backup-conflict-summary;
-            keep-local-clicked => { root.resolve-backup-conflict(false); }
-            overwrite-clicked => { root.resolve-backup-conflict(true); }
-            cancel-clicked => { root.cancel-backup-conflict(); }
-        }
-
-        // ===== 右下角自适应折行 Toast 通知条（显式绑定内容宽高，彻底修复全屏遮挡缺陷）=====
-        if toast-visible : Rectangle {
-            width: Math.min(Math.max(toast-layout.preferred-width, 180px), Math.min(460px, parent.width - 32px));
-            height: toast-layout.preferred-height;
-            x: parent.width - self.width - 16px;
-            y: parent.height - self.height - 16px;
-            border-radius: 12px;
-            border-width: 1px;
-            border-color: Theme.border;
-            background: Theme.card;
-            drop-shadow-blur: 16px;
-            drop-shadow-color: #00000028;
-            drop-shadow-offset-y: 4px;
-
-            toast-layout := HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                padding-top: 9px;
-                padding-bottom: 9px;
-                spacing: 8px;
-
-                Text {
-                    text: toast-kind == ToastKind.success ? "✓" : toast-kind == ToastKind.error ? "✕" : "✦";
-                    font-size: 13px;
-                    font-weight: 600;
-                    color: toast-kind == ToastKind.success
-                        ? Theme.ok-5h
-                        : toast-kind == ToastKind.error ? Theme.danger-5h : Theme.accent;
-                    vertical-alignment: center;
-                }
-
-                Text {
-                    horizontal-stretch: 1;
-                    text: root.toast-text;
-                    font-size: 12px;
-                    font-weight: 400;
-                    color: Theme.text;
-                    wrap: word-wrap;
-                    vertical-alignment: center;
+                    // Tab 1：Token 用量统计页（按需条件挂载）
+                    if root.active-tab == 1 : UsageStatsView {
+                        width: 100%;
+                        height: 100%;
+                        selected-range: root.usage-range;
+                        refreshing: root.usage-refreshing;
+                        overview: root.usage-overview;
+                        account-groups: root.usage-account-groups;
+                        range-changed(r) => { root.usage-range-changed(r); }
+                        refresh-clicked() => { root.usage-refresh-clicked(); }
+                        toggle-account-collapsed(key) => { root.toggle-usage-account-collapsed(key); }
+                    }
                 }
             }
 
-            TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.dismiss-toast-clicked(); }
+            // ===== 原位身份标签下拉菜单（按需条件挂载，无暗色全屏遮罩）=====
+            if label-dropdown-id != "" : LabelDropdownMenu {
+                account-id: root.label-dropdown-id;
+                current-label: root.label-dropdown-current;
+                anchor-x: root.label-dropdown-x;
+                anchor-y: root.label-dropdown-y;
+                anchor-h: root.label-dropdown-h;
+                close-clicked => { root.close-label-dropdown(); }
+                label-selected(id, lbl) => { root.change-account-label(id, lbl); }
+            }
+
+            // ===== 账号管理弹窗（按需条件挂载）=====
+            if show-account-manager-modal : AccountManagerModal {
+                accounts: root.managed-accounts;
+                any-switching: root.any-switching;
+                native-login-pending: root.native-login-pending;
+                adding-account: root.adding-account;
+                pending-delete-id <=> root.manager-pending-delete-id;
+                close-clicked => { root.close-account-manager-modal(); }
+                delete-confirmed(id, email) => { root.delete-managed-account(id, email); }
+                start-native-login-clicked => { root.start-native-login(); }
+                cancel-native-login-clicked => { root.cancel-native-login(); }
+                import-local-clicked => { root.import-local(); }
+            }
+
+            // ===== 设置弹窗（按需条件挂载）=====
+            if show-settings-modal : SettingsModal {
+                theme-mode: root.setting-theme-mode;
+                quota-refresh-minutes: root.setting-quota-refresh-minutes;
+                auto-switch-mode: root.setting-auto-switch-mode;
+                capsule-enabled: root.setting-capsule-enabled;
+                hook-account-enabled: root.setting-hook-account-enabled;
+                telegram-enabled: root.setting-telegram-enabled;
+                telegram-bot-token <=> root.setting-telegram-bot-token;
+                telegram-chat-id <=> root.setting-telegram-chat-id;
+                testing-telegram: root.testing-telegram;
+                hide-tray: root.setting-hide-tray;
+                launch-with-antigravity: root.setting-launch-with-antigravity;
+                saving: root.saving-settings;
+                close-clicked => { root.close-settings-modal(); }
+                change-theme(m) => { root.change-theme(m); }
+                change-quota-refresh-minutes(mins) => { root.change-quota-refresh-minutes(mins); }
+                change-auto-switch-mode(m) => { root.change-auto-switch-mode(m); }
+                toggle-capsule(en) => { root.toggle-capsule(en); }
+                toggle-hook-account(en) => { root.toggle-hook-account(en); }
+                save-telegram-clicked(en, tok, cid) => { root.save-telegram-config(en, tok, cid); }
+                test-telegram-clicked(tok, cid) => { root.test-telegram-config(tok, cid); }
+                toggle-hide-tray(h) => { root.toggle-hide-tray(h); }
+                quit-app-clicked => { root.quit-app(); }
+                toggle-launch-with-antigravity(f) => { root.toggle-launch-with-antigravity(f); }
+                open-author-url-clicked => { root.open-author-url(); }
+            }
+
+            // ===== 右下角自适应折行 Toast 通知条（单色 SVG 图标 + Theme 令牌阴影）=====
+            if toast-visible : Rectangle {
+                width: Math.min(Math.max(toast-layout.preferred-width, 180px), Math.min(460px, parent.width - 32px));
+                height: toast-layout.preferred-height;
+                x: parent.width - self.width - Theme.sp-xl;
+                y: parent.height - self.height - Theme.sp-xl;
+                border-radius: Theme.r-card;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                background: Theme.card;
+                drop-shadow-blur: 14px;
+                drop-shadow-color: Theme.shadow-toast;
+                drop-shadow-offset-y: 4px;
+
+                toast-layout := HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    padding-top: 9px;
+                    padding-bottom: 9px;
+                    spacing: Theme.sp-md;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            width: 14px;
+                            height: 14px;
+                            source: toast-kind == ToastKind.success
+                                ? @image-url("../assets/icons/check.svg")
+                                : toast-kind == ToastKind.error
+                                    ? @image-url("../assets/icons/alert.svg")
+                                    : @image-url("../assets/icons/info.svg");
+                            colorize: toast-kind == ToastKind.success
+                                ? Theme.ok-text
+                                : toast-kind == ToastKind.error ? Theme.danger-text : Theme.accent-text;
+                            image-fit: contain;
+                        }
+                    }
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.toast-text;
+                        font-size: Theme.fs-body;
+                        font-weight: 400;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                    }
+                }
+
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.dismiss-toast-clicked(); }
+                }
+            }
+
+            // ===== 主窗口 1px 清晰外边框（非最大化时贴合 Win11 8px 圆角，置顶绘制且鼠标穿透）=====
+            if !root.is-maximized : Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 100%;
+                height: 100%;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.border-strong;
+                background: transparent;
             }
         }
     }

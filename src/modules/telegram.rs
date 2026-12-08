@@ -4,7 +4,7 @@
 //! - 关闭开关（或未配置 Token / Chat ID）时不启动任何后台协程、不分配轮询缓冲，零常驻运行内存；
 //! - 首次启动长轮询先以 `offset=-1&timeout=0` 排空离线积压的历史指令，严禁一开开关误执行旧命令；
 //! - 严格校验 `Chat ID` 白名单；所有通知与回执采用纯文本按 3800 字符安全分片，规避 MarkdownV2 转义报错丢消息；
-//! - 支持 `/acc`（兼容 `/account`）、`/acc <序号|关键词>`、`/status`（兼容 `/statue`）、`/restart`、`/logs`。
+//! - 支持 `/acc`（兼容 `/account`）、`/acc <序号|关键词>`、`/refresh`、`/enable_all`、`/status`（兼容 `/statue`）、`/restart`、`/logs`。
 
 use crate::modules::{agy_command, antigravity_capsule, config, logger, process, quota};
 use serde::Deserialize;
@@ -397,6 +397,8 @@ async fn handle_authorized_command(token: &str, chat_id: i64, raw_text: &str) {
                 "AgyKit v{} 远程控制面指令：\n\
                  /acc - 查看所有账号状态、5h/Week 额度与倒计时（0 Token，兼容 /account）\n\
                  /acc <序号|关键词> - 纯本地快照切换账号并等待 10~20s 启动健康检查\n\
+                 /refresh - 强刷当前活跃账号额度并回报账号列表\n\
+                 /enable_all - 一键启用全部已停用账号\n\
                  /status - 查看本地面板/Antigravity/当前账号运行状态（兼容 /statue）\n\
                  /restart - 优雅重启 Antigravity 客户端\n\
                  /logs - 查看最近 30 条精简运行日志",
@@ -405,6 +407,8 @@ async fn handle_authorized_command(token: &str, chat_id: i64, raw_text: &str) {
             let _ = send_plain_message(token, chat_id, &help).await;
         }
         "acc" | "account" => handle_account_cmd(token, chat_id, &arg).await,
+        "refresh" => handle_refresh_cmd(token, chat_id).await,
+        "enable_all" => handle_enable_all_cmd(token, chat_id).await,
         "status" | "statue" => handle_status_cmd(token, chat_id).await,
         "restart" => handle_restart_cmd(token, chat_id).await,
         "logs" => handle_logs_cmd(token, chat_id).await,
@@ -417,18 +421,25 @@ fn format_telegram_accounts_list() -> String {
         Ok(list) => list,
         Err(err) => return format!("❌ 读取本地账号库失败：{}", err),
     };
+    let current_id = crate::modules::get_current_account_id().ok().flatten();
+    format_telegram_accounts_list_from(&accounts, current_id.as_deref(), chrono::Utc::now().timestamp())
+}
+
+fn format_telegram_accounts_list_from(
+    accounts: &[crate::models::Account],
+    current_id: Option<&str>,
+    now_ts: i64,
+) -> String {
     if accounts.is_empty() {
         return "暂无已保存账号，请先在桌面端 AgyKit 添加账号。".to_string();
     }
-    let current_id = crate::modules::get_current_account_id().ok().flatten();
-    let label_states = quota::resolve_account_label_states(&accounts);
-    let now_ts = chrono::Utc::now().timestamp();
+    let label_states = quota::resolve_account_label_states(accounts);
 
     let mut lines = Vec::with_capacity(accounts.len() + 2);
     lines.push(format!("📋 AgyKit 账号状态（共 {} 个）", accounts.len()));
 
     for (idx, acc) in accounts.iter().enumerate() {
-        let is_cur = current_id.as_deref() == Some(acc.id.as_str());
+        let is_cur = current_id == Some(acc.id.as_str());
         let badge = label_states
             .get(&acc.id)
             .map(|st| st.display_label.as_str())
@@ -451,10 +462,13 @@ fn format_telegram_accounts_list() -> String {
                  -> String {
                     let wk_proj = wk.map(|s| quota::project_bucket(quota::BucketKind::Weekly, s, now_ts));
                     let mut p = Vec::new();
-                    if let Some(s) = h5 {
-                        let (proj, _) =
-                            quota::project_five_hour_with_weekly_cap(s, wk_proj.as_ref(), now_ts);
-                        p.push(proj.inline_summary);
+                    if quota::should_display_five_hour_bucket(wk_proj.as_ref()) {
+                        if let Some(s) = h5 {
+                            p.push(
+                                quota::project_bucket(quota::BucketKind::FiveHour, s, now_ts)
+                                    .inline_summary,
+                            );
+                        }
                     }
                     if let Some(proj) = wk_proj {
                         p.push(proj.inline_summary);
@@ -476,7 +490,7 @@ fn format_telegram_accounts_list() -> String {
         let status_label = health.label();
 
         lines.push(format!(
-            "\n[{}] {} {}{} ({} | {})\n  Gemini: {}\n  Claude: {}",
+            "\n[{}] {} {}{} ({} | {})\n  G: {}\n  C: {}",
             idx + 1,
             mark,
             acc.email,
@@ -487,7 +501,10 @@ fn format_telegram_accounts_list() -> String {
             c_text
         ));
     }
-    lines.push("\n指令：/acc <序号|关键词> 切号 | /status 查看状态".to_string());
+    lines.push(
+        "\n指令：/acc <序号|关键词> 切号 | /refresh 刷新额度 | /enable_all 全部启用 | /status 查看状态"
+            .to_string(),
+    );
     lines.join("\n")
 }
 
@@ -514,7 +531,7 @@ async fn handle_account_cmd(token: &str, chat_id: i64, arg: &str) {
                 }
                 if !acc.enabled {
                     return Err(format!(
-                        "账号 {} 当前已停用，请先在桌面端主面板开启启用圆点后再切换。",
+                        "账号 {} 当前已停用，可发送 /enable_all 启用全部账号，或在桌面端主面板开启启用圆点后再切换。",
                         acc.email
                     ));
                 }
@@ -575,6 +592,49 @@ async fn handle_account_cmd(token: &str, chat_id: i64, arg: &str) {
     } else {
         crate::events::emit(crate::events::AppEvent::AccountsChanged);
     }
+}
+
+async fn handle_refresh_cmd(token: &str, chat_id: i64) {
+    let reply = match antigravity_capsule::request_force_quota_refresh().await {
+        Ok(msg) => {
+            let list_text = tokio::task::spawn_blocking(format_telegram_accounts_list)
+                .await
+                .unwrap_or_else(|_| "读取账号列表失败".to_string());
+            let prefix = if msg.contains("稍后") {
+                format!("⏳ {}", msg)
+            } else {
+                format!("✅ {}", msg)
+            };
+            format!("{}\n\n{}", prefix, list_text)
+        }
+        Err(err) => format!("❌ 刷新额度失败：{}", err),
+    };
+    let _ = send_plain_message(token, chat_id, &reply).await;
+}
+
+async fn handle_enable_all_cmd(token: &str, chat_id: i64) {
+    let res = tokio::task::spawn_blocking(crate::modules::account::enable_all_accounts)
+        .await
+        .map_err(|e| format!("启用账号任务失败: {}", e))
+        .and_then(|inner| inner);
+    let reply = match res {
+        Ok((_, 0)) => "暂无已保存账号，请先在桌面端 AgyKit 添加账号。".to_string(),
+        Ok((newly_enabled, total)) => {
+            antigravity_capsule::reset_auto_rotate_circuit_breaker();
+            antigravity_capsule::wake_capsule_now();
+            crate::events::emit(crate::events::AppEvent::AccountsChanged);
+            if newly_enabled > 0 {
+                format!(
+                    "✅ 已启用 {} 个停用账号（当前共 {} 个账号全部启用）。",
+                    newly_enabled, total
+                )
+            } else {
+                format!("ℹ️ 全部 {} 个账号均已处于启用状态。", total)
+            }
+        }
+        Err(err) => format!("❌ 启用全部账号失败：{}", err),
+    };
+    let _ = send_plain_message(token, chat_id, &reply).await;
 }
 
 async fn handle_status_cmd(token: &str, chat_id: i64) {
@@ -752,6 +812,14 @@ mod tests {
             parse_bot_command("  /status  "),
             Some(("status".to_string(), String::new()))
         );
+        assert_eq!(
+            parse_bot_command("/refresh"),
+            Some(("refresh".to_string(), String::new()))
+        );
+        assert_eq!(
+            parse_bot_command("/enable_all@AgyHelperBot"),
+            Some(("enable_all".to_string(), String::new()))
+        );
         assert_eq!(parse_bot_command("普通聊天消息"), None);
     }
 
@@ -805,5 +873,46 @@ mod tests {
         assert!(formatted.contains("18:19:22 [TG] 控制面已启动（白名单 1）"));
         assert!(formatted.contains("18:19:25 ⚠ [Telegram] 长轮询失败（2s 后重试）: timeout"));
         assert!(!formatted.ends_with("INFO"));
+    }
+
+    #[test]
+    fn format_telegram_accounts_list_uses_compact_g_c_and_hides_five_hour_on_weekly_zero_or_reset() {
+        let base = 1_700_000_000i64;
+        let past = chrono::DateTime::from_timestamp(base - 60, 0)
+            .unwrap()
+            .to_rfc3339();
+        let wk_future = chrono::DateTime::from_timestamp(base + 30 * 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        let token = crate::models::TokenData::new(
+            "a".into(),
+            "r".into(),
+            3600,
+            Some("gm@gmail.com".into()),
+            None,
+            None,
+        );
+        let mut acc = crate::models::Account::new("a1".into(), "gm@gmail.com".into(), token);
+        acc.custom_label = Some("Pro".into());
+        let mut q = crate::models::QuotaData::new();
+        q.subscription_tier = Some("g1-pro-tier".into());
+        q.has_paid_pro_lock = Some(false);
+        // Gemini：已重置休眠态 -> 隐藏 5h，仅显示 Week 已重置
+        q.add_model("gemini-weekly".into(), None, 0, past);
+        q.add_model("gemini-5h".into(), None, 100, String::new());
+        // Claude：周额度 0% -> 隐藏 5h，仅显示 Week 0% (1d6h)
+        q.add_model("3p-weekly".into(), None, 0, wk_future);
+        q.add_model("3p-5h".into(), None, 100, String::new());
+        acc.quota = Some(q);
+
+        let text = format_telegram_accounts_list_from(&[acc], Some("a1"), base);
+        assert!(text.contains("\n  G: Week 已重置\n"));
+        assert!(text.contains("\n  C: Week 0% (1d6h)"));
+        assert!(!text.contains("Gemini:"));
+        assert!(!text.contains("Claude:"));
+        assert!(!text.contains("5h "));
+        assert!(text.contains("/refresh"));
+        assert!(text.contains("/enable_all"));
     }
 }

@@ -6,12 +6,14 @@ use crate::modules::antigravity_capsule::{
     self, CapsuleRuntimeStatus, FloatingBarSnapshot,
 };
 use crate::modules::config::{self, UserConfig};
-use crate::modules::import::{BackupRestorePreview, BackupRestoreResult};
+use crate::modules::token_usage::UsageRange;
 use crate::modules::{agy_command, logger};
 use crate::platform::{floating_bar, tray::TrayController, window_state};
 use crate::service;
-use crate::ui::presenter::{self, AccountCardView, QuotaSlotView};
-use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use crate::ui::presenter::{
+    self, AccountCardView, QuotaSlotView, UsageAccountGroupView, UsageOverviewView,
+};
+use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -83,34 +85,6 @@ pub fn format_short_version(full: &str) -> String {
     }
 }
 
-/// 在 Windows 资源管理器中打开并高亮选中已导出的账号备份文件
-fn reveal_file_in_explorer(path_str: &str) -> Result<(), String> {
-    let path = std::path::Path::new(path_str.trim());
-    if !path.exists() {
-        return Err("导出文件不存在或已被移动".to_string());
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        Command::new("explorer.exe")
-            .arg(format!("/select,{}", path.display()))
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("打开资源管理器失败: {}", e))?;
-        Ok(())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let target = path.parent().unwrap_or(path);
-        open::that(target).map_err(|e| format!("打开目录失败: {}", e))
-    }
-}
-
 /// 当前对话大模型上下文缓存（Prompt Cache）安全倒计时窗口（5 分钟 = 300 秒）
 const PROMPT_CACHE_TTL_SECS: u64 = 300;
 /// 缓存临期胶囊背景色预警阈值（最后 1 分钟 = 60 秒）
@@ -156,39 +130,6 @@ pub fn compute_effective_tray_visible(
     !antigravity_running && !switch_or_login_busy
 }
 
-/// 格式化重复邮箱摘要（超过 5 个时折行省略）
-fn format_duplicate_email_summary(emails: &[String]) -> String {
-    const MAX_SHOWN: usize = 5;
-    if emails.len() <= MAX_SHOWN {
-        emails.join("、")
-    } else {
-        format!(
-            "{} 等 {} 个账号",
-            emails[..MAX_SHOWN].join("、"),
-            emails.len()
-        )
-    }
-}
-
-/// 格式化备份恢复成功后的 Toast 文案
-fn format_backup_restore_toast(res: &BackupRestoreResult) -> String {
-    let mut parts = Vec::new();
-    if res.added > 0 {
-        parts.push(format!("新增 {} 个", res.added));
-    }
-    if res.overwritten > 0 {
-        parts.push(format!("覆盖 {} 个", res.overwritten));
-    }
-    if res.skipped > 0 {
-        parts.push(format!("跳过重复 {} 个", res.skipped));
-    }
-    if parts.is_empty() {
-        "未导入新账号（全部已保留本地版本）".to_string()
-    } else {
-        format!("备份恢复完成：{}", parts.join("，"))
-    }
-}
-
 /// 剥离 UI 列表不需要的大字段（三端黑盒快照与明文 token），切号与导出均按需实时读盘
 fn strip_heavy_fields_for_ui(mut accounts: Vec<Account>) -> Vec<Account> {
     for acc in &mut accounts {
@@ -213,7 +154,8 @@ pub struct AppController {
     floating_bar_last_anchor: Option<floating_bar::AnchorPlacement>,
     floating_bar_sampled_bg: Option<(u8, u8, u8)>,
     floating_bar_target_hwnd: Option<isize>,
-    floating_bar_right_margin: f64,
+    floating_bar_slot: Option<floating_bar::TopBarSlotMetrics>,
+    floating_bar_compact_level: u8,
     floating_bar_shrink_ticks: u8,
     floating_bar_probe_tick: u8,
     floating_bar_probing_fast: bool,
@@ -230,15 +172,27 @@ pub struct AppController {
     current_account_id: Option<String>,
     /// 上一次真正提交到 Slint `account_rows` 的卡片视图缓存，避免无变化或拖拽中误重建列表
     last_rendered_cards: Vec<AccountCardView>,
+    /// 复用 Slint 行/管理列表模型，增量 `set_row_data` 更新并在关窗时清空释放内存
+    account_rows_model: Rc<VecModel<AccountRowData>>,
+    managed_accounts_model: Rc<VecModel<ManagedAccountItem>>,
+    // 主窗口双标签页与 Token 用量统计视图模型（仅位于统计页时填充，切走或关窗即清空）
+    active_tab: i32,
+    usage_range: UsageRange,
+    usage_refreshing: bool,
+    usage_overview: UsageOverviewView,
+    last_rendered_usage_groups: Vec<UsageAccountGroupView>,
+    usage_collapsed_overrides: std::collections::HashMap<String, bool>,
+    usage_last_current_id: Option<String>,
+    usage_account_groups_model: Rc<VecModel<UsageAccountGroupItem>>,
     grid_cols: usize,
     last_rendered_grid_cols: usize,
     settings: UserConfig,
     capsule_status: CapsuleRuntimeStatus,
     initial_load_error: Option<String>,
     launching_client: bool,
+    refreshing_quota: bool,
     saving_settings: bool,
     testing_telegram: bool,
-    file_dialog_open: bool,
     switching_account_id: Option<String>,
     toast_seq: u64,
     toast_visible: bool,
@@ -248,14 +202,8 @@ pub struct AppController {
     show_account_manager_modal: bool,
     native_login_pending: bool,
     adding_account: bool,
-    // 顶层标签选择浮层态（按 account_id 实时派生）
-    label_picker_account_id: Option<String>,
-    // 设置弹窗与导出结果回执
+    // 设置弹窗态
     show_settings_modal: bool,
-    last_export_summary: String,
-    last_export_path: String,
-    // 备份恢复同邮箱冲突待确认态
-    pending_backup_restore: Option<BackupRestorePreview>,
     // 窗口最大化图标态
     is_maximized: bool,
 }
@@ -290,7 +238,8 @@ impl AppController {
             floating_bar_last_anchor: None,
             floating_bar_sampled_bg: None,
             floating_bar_target_hwnd: None,
-            floating_bar_right_margin: floating_bar::TOP_BAR_RIGHT_MARGIN_LOGICAL,
+            floating_bar_slot: None,
+            floating_bar_compact_level: 0,
             floating_bar_shrink_ticks: 0,
             floating_bar_probe_tick: 0,
             floating_bar_probing_fast: false,
@@ -304,17 +253,39 @@ impl AppController {
             tray,
             tray_effectively_visible: initial_tray_visible,
             accounts,
-            current_account_id,
+            current_account_id: current_account_id.clone(),
             last_rendered_cards: Vec::new(),
+            account_rows_model: Rc::new(VecModel::default()),
+            managed_accounts_model: Rc::new(VecModel::default()),
+            active_tab: 0,
+            usage_range: UsageRange::Today,
+            usage_refreshing: false,
+            usage_overview: UsageOverviewView {
+                actual_compact: "0".to_string(),
+                actual_exact: "0".to_string(),
+                calls_text: "正在扫描本地会话...".to_string(),
+                uncached_text: "0".to_string(),
+                cached_text: "0".to_string(),
+                think_text: "0".to_string(),
+                out_text: "0".to_string(),
+                cache_hit_text: "--".to_string(),
+                total_with_cache_text: "0".to_string(),
+                sync_status_text: "等待后台同步".to_string(),
+                ..UsageOverviewView::default()
+            },
+            last_rendered_usage_groups: Vec::new(),
+            usage_collapsed_overrides: std::collections::HashMap::new(),
+            usage_last_current_id: current_account_id,
+            usage_account_groups_model: Rc::new(VecModel::default()),
             grid_cols: initial_grid_cols,
             last_rendered_grid_cols: 0,
             settings,
             capsule_status,
             initial_load_error,
             launching_client: false,
+            refreshing_quota: false,
             saving_settings: false,
             testing_telegram: false,
-            file_dialog_open: false,
             switching_account_id: None,
             toast_seq: 0,
             toast_visible: false,
@@ -323,11 +294,7 @@ impl AppController {
             show_account_manager_modal: false,
             native_login_pending: false,
             adding_account: false,
-            label_picker_account_id: None,
             show_settings_modal: false,
-            last_export_summary: String::new(),
-            last_export_path: String::new(),
-            pending_backup_restore: None,
             is_maximized: saved_win_state.maximized,
         }))
     }
@@ -453,7 +420,7 @@ impl AppController {
             self.floating_bar_visible = false;
             self.floating_bar_last_anchor = None;
         }
-        self.floating_bar_right_margin = floating_bar::TOP_BAR_RIGHT_MARGIN_LOGICAL;
+        self.floating_bar_slot = None;
         self.floating_bar_shrink_ticks = 0;
         self.floating_bar_probe_tick = 0;
         self.floating_bar_probing_fast = false;
@@ -466,7 +433,8 @@ impl AppController {
         self.floating_bar_last_anchor = None;
         self.floating_bar_sampled_bg = None;
         self.floating_bar_target_hwnd = None;
-        self.floating_bar_right_margin = floating_bar::TOP_BAR_RIGHT_MARGIN_LOGICAL;
+        self.floating_bar_slot = None;
+        self.floating_bar_compact_level = 0;
         self.floating_bar_shrink_ticks = 0;
         self.floating_bar_probe_tick = 0;
         self.floating_bar_probing_fast = false;
@@ -580,37 +548,33 @@ impl AppController {
 
         Self::refresh_antigravity_pids_if_needed(ctrl, false);
 
-        // 读取当前 PID 列表、悬浮窗句柄与动态避让状态
+        // 读取当前 PID 列表、悬浮窗句柄与动态槽位状态
         let (
             pids,
             existing_bar,
             existing_tip,
             prev_target_hwnd,
-            logical_w,
             is_visible,
             last_anchor,
             sampled_bg,
-            cur_margin,
+            prev_slot,
+            prev_compact_level,
             probing_fast,
             probe_tick,
         ) = {
             let st = ctrl.borrow();
             let bar = st.floating_bar.as_ref().map(|b| b.clone_strong());
             let tip = st.floating_tooltip.as_ref().map(|t| t.clone_strong());
-            let w = bar
-                .as_ref()
-                .map(|b| (b.get_content_width_px() as f64).max(200.0))
-                .unwrap_or(330.0);
             (
                 st.cached_antigravity_pids.clone(),
                 bar,
                 tip,
                 st.floating_bar_target_hwnd,
-                w,
                 st.floating_bar_visible,
                 st.floating_bar_last_anchor,
                 st.floating_bar_sampled_bg,
-                st.floating_bar_right_margin,
+                st.floating_bar_slot,
+                st.floating_bar_compact_level,
                 st.floating_bar_probing_fast,
                 st.floating_bar_probe_tick,
             )
@@ -630,86 +594,132 @@ impl AppController {
             return;
         };
 
-        // 切换目标 Antigravity 窗口时重置动态右边距，并在首次显示前无遮挡探测右侧按钮边界
+        // 切换目标 Antigravity 窗口时重置动态槽位与紧凑等级，并在首次显示前执行无遮挡全宽探测
         let hwnd_changed = prev_target_hwnd != Some(geom.hwnd);
-        let mut effective_margin = if hwnd_changed {
+        let (mut effective_slot, cur_compact_level) = if hwnd_changed {
             let mut st = ctrl.borrow_mut();
-            st.floating_bar_right_margin = floating_bar::TOP_BAR_RIGHT_MARGIN_LOGICAL;
+            st.floating_bar_slot = None;
+            st.floating_bar_compact_level = 0;
             st.floating_bar_shrink_ticks = 0;
             st.floating_bar_probe_tick = 0;
             st.floating_bar_probing_fast = false;
-            floating_bar::TOP_BAR_RIGHT_MARGIN_LOGICAL
+            (None, 0u8)
         } else {
-            cur_margin
+            (prev_slot, prev_compact_level)
         };
 
-        let should_probe = !is_visible || hwnd_changed || probing_fast || probe_tick.is_multiple_of(2);
+        let should_probe =
+            !is_visible || hwnd_changed || probing_fast || probe_tick.is_multiple_of(2);
         ctrl.borrow_mut().floating_bar_probe_tick = probe_tick.wrapping_add(1);
 
         if should_probe {
-            let bar_right_if_visible = if is_visible && !hwnd_changed {
-                last_anchor.map(|a| a.x + a.width)
+            let visible_bar_span = if is_visible && !hwnd_changed {
+                last_anchor.map(|a| (a.x, a.x + a.width))
             } else {
                 None
             };
-            if let Some(decision) = floating_bar::probe_top_bar_right_margin(
+            if let Some(outcome) = floating_bar::probe_top_bar_slot(
                 geom,
                 sampled_bg,
-                bar_right_if_visible,
-                effective_margin,
+                visible_bar_span,
+                effective_slot,
             ) {
-                let mut st = ctrl.borrow_mut();
-                match decision {
-                    floating_bar::DynamicMarginDecision::ExpandLeft(next_margin) => {
-                        st.floating_bar_right_margin = next_margin;
-                        st.floating_bar_shrink_ticks = 0;
-                        st.floating_bar_probing_fast = bar_right_if_visible.is_some();
-                        effective_margin = next_margin;
+                match outcome {
+                    floating_bar::TopBarProbeOutcome::NeedsUnobstructedReprobe => {
+                        let mut st = ctrl.borrow_mut();
+                        st.hide_floating_bar_only();
+                        st.floating_bar_probing_fast = true;
+                        return;
                     }
-                    floating_bar::DynamicMarginDecision::ShrinkRight(next_margin) => {
-                        if bar_right_if_visible.is_none() {
-                            st.floating_bar_right_margin = next_margin;
-                            st.floating_bar_shrink_ticks = 0;
-                            st.floating_bar_probing_fast = false;
-                            effective_margin = next_margin;
-                        } else {
-                            st.floating_bar_shrink_ticks =
-                                st.floating_bar_shrink_ticks.saturating_add(1);
-                            let required_ticks = if st.floating_bar_probing_fast { 1 } else { 2 };
-                            if st.floating_bar_shrink_ticks >= required_ticks {
-                                st.floating_bar_right_margin = next_margin;
-                                st.floating_bar_shrink_ticks = 0;
-                                st.floating_bar_probing_fast = false;
-                                effective_margin = next_margin;
+                    floating_bar::TopBarProbeOutcome::Slot {
+                        metrics,
+                        bg_rgb,
+                        collided,
+                    } => {
+                        let scale = (geom.dpi.max(96) as f64) / 96.0;
+                        let client_logical_w = (geom.client_width as f64) / scale;
+                        let mut st = ctrl.borrow_mut();
+
+                        let next_slot = match (visible_bar_span, effective_slot) {
+                            (Some(_), Some(cur))
+                                if cur.split_anchored == metrics.split_anchored =>
+                            {
+                                let next_right_margin = if metrics.right_margin_logical
+                                    > cur.right_margin_logical + 2.0
+                                {
+                                    st.floating_bar_shrink_ticks = 0;
+                                    metrics.right_margin_logical
+                                } else if cur.right_margin_logical - metrics.right_margin_logical
+                                    >= floating_bar::SHRINK_HYSTERESIS_LOGICAL
+                                {
+                                    st.floating_bar_shrink_ticks =
+                                        st.floating_bar_shrink_ticks.saturating_add(1);
+                                    let req = if st.floating_bar_probing_fast { 1 } else { 2 };
+                                    if st.floating_bar_shrink_ticks >= req {
+                                        st.floating_bar_shrink_ticks = 0;
+                                        metrics.right_margin_logical
+                                    } else {
+                                        cur.right_margin_logical
+                                    }
+                                } else {
+                                    st.floating_bar_shrink_ticks = 0;
+                                    cur.right_margin_logical
+                                };
+                                let left_used = (client_logical_w
+                                    - metrics.right_margin_logical
+                                    - metrics.available_width_logical)
+                                    .max(0.0);
+                                let avail =
+                                    (client_logical_w - next_right_margin - left_used).max(0.0);
+                                floating_bar::TopBarSlotMetrics {
+                                    right_margin_logical: next_right_margin,
+                                    available_width_logical: avail,
+                                    split_anchored: metrics.split_anchored,
+                                }
                             }
+                            _ => {
+                                st.floating_bar_shrink_ticks = 0;
+                                metrics
+                            }
+                        };
+
+                        st.floating_bar_slot = Some(next_slot);
+                        st.floating_bar_probing_fast = collided;
+                        effective_slot = Some(next_slot);
+
+                        if (st.floating_bar_sampled_bg.is_none() || visible_bar_span.is_none())
+                            && st.floating_bar_sampled_bg != Some(bg_rgb)
+                        {
+                            st.floating_bar_sampled_bg = Some(bg_rgb);
+                            st.sync_floating_bar_data();
                         }
-                    }
-                    floating_bar::DynamicMarginDecision::Keep => {
-                        st.floating_bar_shrink_ticks = 0;
-                        st.floating_bar_probing_fast = false;
                     }
                 }
             }
         }
 
-        // 窗口过窄无法同时容下右侧按钮与悬浮窗时隐藏，避免创建多余窗口或遮挡官方按钮
-        if floating_bar::compute_top_bar_anchor_rect_with_right_margin(
-            geom.client_left,
-            geom.client_top,
-            geom.client_width,
-            geom.client_height,
-            geom.dpi,
-            logical_w,
-            floating_bar::FLOATING_BAR_HEIGHT_LOGICAL,
-            effective_margin,
-        )
-        .is_none()
-        {
+        let Some(slot) = effective_slot else {
             ctrl.borrow_mut().hide_floating_bar_only();
+            return;
+        };
+
+        if let Some(title) = floating_bar::read_window_title(geom.hwnd) {
+            antigravity_capsule::update_foreground_window_context(
+                geom.hwnd,
+                title,
+                slot.split_anchored,
+            );
+        }
+
+        // 主对话栏可用空白极窄（连最简 2 项也无法容下）时隐藏，避免创建多余窗口或遮挡左侧对话标题
+        if slot.available_width_logical < 76.0 {
+            let mut st = ctrl.borrow_mut();
+            st.floating_bar_compact_level = 3;
+            st.hide_floating_bar_only();
             return;
         }
 
-        // 按需创建悬浮窗并绑定仅面板按钮点击 + 6 项 hover 提示回调
+        // 按需创建悬浮窗并绑定仅面板按钮点击 + hover 提示回调
         let bar = match existing_bar {
             Some(b) => b,
             None => match FloatingBarWindow::new() {
@@ -742,11 +752,32 @@ impl AppController {
             },
         };
 
-        // 仅在悬浮窗可见期间按整秒变化增量刷新缓存倒计时，并确保读取最新布局宽度前状态已同步
+        // 仅在悬浮窗可见期间按整秒变化增量刷新缓存倒计时，并确保测算各紧凑等级宽度前文案已同步
         ctrl.borrow_mut().refresh_floating_bar_cache_countdown_if_needed();
 
-        // 读取精确布局宽度并结合动态右边距计算最终贴靠坐标
-        let exact_w = (bar.get_content_width_px() as f64).max(160.0);
+        // 同步测算 4 个紧凑等级的真实逻辑宽度，按可用空白自动择优（带 12px 升级滞回防抖）
+        let mut tier_widths = [0.0f64; 4];
+        for (lvl, slot_w) in tier_widths.iter_mut().enumerate() {
+            bar.set_compact_level(lvl as i32);
+            *slot_w = (bar.get_content_width_px() as f64).ceil();
+        }
+        let Some((chosen_lvl, exact_w)) = floating_bar::select_compact_level(
+            slot.available_width_logical,
+            cur_compact_level,
+            tier_widths,
+        ) else {
+            let mut st = ctrl.borrow_mut();
+            st.floating_bar_compact_level = 3;
+            st.hide_floating_bar_only();
+            return;
+        };
+        bar.set_compact_level(chosen_lvl as i32);
+        if chosen_lvl != cur_compact_level {
+            let mut st = ctrl.borrow_mut();
+            st.floating_bar_compact_level = chosen_lvl;
+            st.hide_floating_tooltip();
+        }
+
         let Some(final_anchor) = floating_bar::compute_top_bar_anchor_rect_with_right_margin(
             geom.client_left,
             geom.client_top,
@@ -755,9 +786,11 @@ impl AppController {
             geom.dpi,
             exact_w,
             floating_bar::FLOATING_BAR_HEIGHT_LOGICAL,
-            effective_margin,
+            slot.right_margin_logical,
         ) else {
-            ctrl.borrow_mut().hide_floating_bar_only();
+            let mut st = ctrl.borrow_mut();
+            st.floating_bar_compact_level = 3;
+            st.hide_floating_bar_only();
             return;
         };
 
@@ -853,9 +886,14 @@ impl AppController {
             format_short_version(env!("CARGO_PKG_VERSION"))
         )));
         win.set_is_maximized(self.is_maximized);
+        win.set_active_tab(self.active_tab);
+        win.set_usage_range(self.usage_range.to_index());
+        win.set_usage_refreshing(self.usage_refreshing);
+        win.set_usage_overview(to_slint_usage_overview(&self.usage_overview));
         win.set_client_running(self.capsule_status.antigravity_running);
         win.set_launching_client(self.launching_client);
         win.set_any_switching(self.switching_account_id.is_some());
+        win.set_refreshing_quota(self.refreshing_quota);
         win.set_account_count(self.accounts.len() as i32);
         win.set_grid_cols(self.grid_cols as i32);
 
@@ -871,7 +909,7 @@ impl AppController {
         let cols_changed = self.last_rendered_grid_cols != self.grid_cols;
         if !is_dragging && (cards_changed || cols_changed) {
             let rows = pack_rows(&cards, self.grid_cols);
-            win.set_account_rows(ModelRc::new(VecModel::from(rows)));
+            sync_vec_model(&self.account_rows_model, rows);
             if cards_changed {
                 let managed: Vec<ManagedAccountItem> = cards
                     .iter()
@@ -883,26 +921,10 @@ impl AppController {
                         is_current: c.is_current,
                     })
                     .collect();
-                win.set_managed_accounts(ModelRc::new(VecModel::from(managed)));
+                sync_vec_model(&self.managed_accounts_model, managed);
                 self.last_rendered_cards = cards.clone();
             }
             self.last_rendered_grid_cols = self.grid_cols;
-        }
-
-        // 实时派生顶层身份标签浮层状态（账号列表或核验状态后台刷新时自动同步）
-        if let Some(ref lp_id) = self.label_picker_account_id {
-            if let Some(card) = cards.iter().find(|c| c.id == *lp_id) {
-                win.set_label_picker_id(SharedString::from(card.id.as_str()));
-                win.set_label_picker_email(SharedString::from(card.email.as_str()));
-                win.set_label_picker_current(SharedString::from(card.display_label.as_str()));
-                win.set_label_picker_hint(SharedString::from(card.label_hint.as_str()));
-                win.set_label_picker_verified(card.label_verified);
-            } else {
-                self.label_picker_account_id = None;
-                win.set_label_picker_id(SharedString::new());
-            }
-        } else if !win.get_label_picker_id().is_empty() {
-            win.set_label_picker_id(SharedString::new());
         }
 
         win.set_toast_visible(self.toast_visible);
@@ -915,6 +937,7 @@ impl AppController {
 
         win.set_show_settings_modal(self.show_settings_modal);
         win.set_setting_theme_mode(SharedString::from(self.settings.theme.as_str()));
+        win.set_setting_quota_refresh_minutes(self.settings.quota_refresh_minutes as i32);
         win.set_setting_auto_switch_mode(SharedString::from(
             self.settings.auto_switch_mode.as_str(),
         ));
@@ -925,21 +948,53 @@ impl AppController {
         win.set_setting_hide_tray(self.settings.hide_tray);
         win.set_setting_launch_with_antigravity(self.settings.launch_with_antigravity);
         win.set_saving_settings(self.saving_settings);
-        win.set_file_dialog_open(self.file_dialog_open);
-        win.set_last_export_summary(SharedString::from(self.last_export_summary.as_str()));
-        win.set_last_export_path(SharedString::from(self.last_export_path.as_str()));
+    }
 
-        if let Some(ref pending) = self.pending_backup_restore {
-            win.set_backup_conflict_total(pending.accounts.len() as i32);
-            win.set_backup_conflict_dup_count(pending.duplicate_emails.len() as i32);
-            win.set_backup_conflict_summary(SharedString::from(format_duplicate_email_summary(
-                &pending.duplicate_emails,
-            )));
-        } else {
-            win.set_backup_conflict_total(0);
-            win.set_backup_conflict_dup_count(0);
-            win.set_backup_conflict_summary(SharedString::new());
+    /// 异步读取指定周期 Token 用量聚合快照并回写统计页模型（仅当主窗口处于统计页时执行）
+    fn reload_usage_async(ctrl: &Rc<RefCell<Self>>) {
+        let (target_tab, range) = {
+            let st = ctrl.borrow();
+            if st.window.is_none() {
+                return;
+            }
+            (st.active_tab, st.usage_range)
+        };
+        if target_tab != 1 {
+            return;
         }
+        service::spawn(async move {
+            let summary = tokio::task::spawn_blocking(move || {
+                service::query_token_usage_summary(range)
+            })
+            .await
+            .ok();
+            let Some(summary) = summary else {
+                return;
+            };
+            on_ui_thread(move |rc| {
+                let mut st = rc.borrow_mut();
+                if st.window.is_none() || st.active_tab != 1 || st.usage_range != summary.range {
+                    return;
+                }
+                let (overview, groups) = presenter::build_usage_view(
+                    &summary,
+                    &st.accounts,
+                    st.current_account_id.as_deref(),
+                    &st.usage_collapsed_overrides,
+                );
+                st.usage_overview = overview;
+                if st.last_rendered_usage_groups != groups {
+                    let slint_groups: Vec<UsageAccountGroupItem> =
+                        groups.iter().map(to_slint_usage_account_group).collect();
+                    st.usage_account_groups_model.set_vec(slint_groups);
+                    st.last_rendered_usage_groups = groups;
+                }
+                if let Some(ref win) = st.window {
+                    win.set_usage_overview(to_slint_usage_overview(&st.usage_overview));
+                    win.set_usage_refreshing(st.usage_refreshing);
+                }
+            });
+        });
     }
 
     /// 异步读取磁盘账号列表并回写主线程（避免 UI 线程同步读盘/解密）
@@ -954,10 +1009,25 @@ impl AppController {
 
             on_ui_thread(move |rc| match res {
                 Ok(Ok((accounts, current_id))) => {
-                    let mut st = rc.borrow_mut();
-                    st.accounts = accounts;
-                    st.current_account_id = current_id;
-                    st.sync_ui();
+                    let should_reload_usage = {
+                        let mut st = rc.borrow_mut();
+                        if st.usage_last_current_id != current_id {
+                            if let Some(ref new_id) = current_id {
+                                if let Some(acc) = accounts.iter().find(|a| a.id == *new_id) {
+                                    let key = acc.email.trim().to_ascii_lowercase();
+                                    st.usage_collapsed_overrides.remove(&key);
+                                }
+                            }
+                            st.usage_last_current_id = current_id.clone();
+                        }
+                        st.accounts = accounts;
+                        st.current_account_id = current_id;
+                        st.sync_ui();
+                        st.window.is_some() && st.active_tab == 1
+                    };
+                    if should_reload_usage {
+                        AppController::reload_usage_async(rc);
+                    }
                 }
                 Ok(Err(err)) => {
                     logger::log_warn(&format!("[UI] 刷新账号列表失败（熔断保护）: {}", err));
@@ -1001,8 +1071,6 @@ impl AppController {
         }
         self.show_account_manager_modal = false;
         self.show_settings_modal = false;
-        self.label_picker_account_id = None;
-        self.pending_backup_restore = None;
     }
 
     /// 关窗即刻保存几何与复位弹窗，并在释放 `RefCell` 借用后按 generation 安全销毁旧窗口以彻底释放内存
@@ -1011,7 +1079,7 @@ impl AppController {
             let mut st = ctrl.borrow_mut();
             let w_handle = st.window.as_ref().map(|w| w.clone_strong());
             if let Some(ref win) = st.window {
-                win.set_label_picker_id(SharedString::new());
+                win.invoke_close_label_dropdown();
                 win.set_manager_pending_delete_id(SharedString::new());
             }
             // 仅关闭主窗口时不强行打断正在进行的官方客户端原生登录捕获（用户可能只是关窗去登录官方端）
@@ -1030,6 +1098,11 @@ impl AppController {
                 let mut st = rc.borrow_mut();
                 if st.window_generation == target_gen {
                     st.last_rendered_cards = Vec::new();
+                    st.last_rendered_grid_cols = 0;
+                    st.account_rows_model.set_vec(Vec::new());
+                    st.managed_accounts_model.set_vec(Vec::new());
+                    st.last_rendered_usage_groups.clear();
+                    st.usage_account_groups_model.set_vec(Vec::new());
                     st.window.take()
                 } else {
                     None
@@ -1062,6 +1135,7 @@ impl AppController {
             window_state::bring_to_front(win.window());
             Self::ensure_countdown_timer(ctrl);
             Self::reload_accounts_async();
+            Self::reload_usage_async(ctrl);
             return;
         }
 
@@ -1085,6 +1159,9 @@ impl AppController {
             st.last_rendered_grid_cols = 0;
             st.grid_cols = compute_responsive_grid_cols(saved_state.width);
             st.is_maximized = saved_state.maximized;
+            win.set_account_rows(ModelRc::from(st.account_rows_model.clone()));
+            win.set_managed_accounts(ModelRc::from(st.managed_accounts_model.clone()));
+            win.set_usage_account_groups(ModelRc::from(st.usage_account_groups_model.clone()));
             st.window = Some(win);
             st.sync_ui();
             (st.window_generation, st.initial_load_error.take())
@@ -1153,12 +1230,17 @@ impl AppController {
         }
         Self::ensure_countdown_timer(ctrl);
         Self::reload_accounts_async();
+        Self::reload_usage_async(ctrl);
     }
 
     pub fn handle_event(ctrl: &Rc<RefCell<Self>>, event: AppEvent) {
         match event {
             AppEvent::AccountsChanged => {
+                // `reload_accounts_async` 写回最新当前账号与切号时间戳后会自动串行触发统计页刷新，消除竞态
                 Self::reload_accounts_async();
+            }
+            AppEvent::TokenUsageUpdated => {
+                Self::reload_usage_async(ctrl);
             }
             AppEvent::CapsuleStatusChanged(status) => {
                 {
@@ -1206,6 +1288,11 @@ impl AppController {
                     st.floating_bar_timer = None;
                     st.reset_transient_modal_states(true);
                     st.last_rendered_cards = Vec::new();
+                    st.last_rendered_grid_cols = 0;
+                    st.account_rows_model.set_vec(Vec::new());
+                    st.managed_accounts_model.set_vec(Vec::new());
+                    st.last_rendered_usage_groups.clear();
+                    st.usage_account_groups_model.set_vec(Vec::new());
                     st.tray = None;
                     let (bar, tip) = st.take_floating_windows_for_drop();
                     (st.window.take(), bar, tip)
@@ -1224,11 +1311,59 @@ impl AppController {
                     drop(win);
                 }
                 crate::modules::telegram::shutdown_telegram();
+                crate::modules::token_usage::shutdown_background_sync();
                 crate::modules::antigravity_capsule::shutdown_capsule_sync();
                 logger::shutdown_logger();
                 let _ = slint::quit_event_loop();
             }
         }
+    }
+}
+
+fn to_slint_usage_overview(v: &UsageOverviewView) -> UsageOverviewData {
+    UsageOverviewData {
+        has_data: v.has_data,
+        baseline_ready: v.baseline_ready,
+        actual_compact: SharedString::from(v.actual_compact.as_str()),
+        actual_exact: SharedString::from(v.actual_exact.as_str()),
+        calls_text: SharedString::from(v.calls_text.as_str()),
+        uncached_text: SharedString::from(v.uncached_text.as_str()),
+        cached_text: SharedString::from(v.cached_text.as_str()),
+        think_text: SharedString::from(v.think_text.as_str()),
+        out_text: SharedString::from(v.out_text.as_str()),
+        cache_hit_text: SharedString::from(v.cache_hit_text.as_str()),
+        cache_hit_ratio: v.cache_hit_ratio,
+        think_share_text: SharedString::from(v.think_share_text.as_str()),
+        total_with_cache_text: SharedString::from(v.total_with_cache_text.as_str()),
+        sync_status_text: SharedString::from(v.sync_status_text.as_str()),
+        error_text: SharedString::from(v.error_text.as_str()),
+    }
+}
+
+fn to_slint_usage_account_group(v: &UsageAccountGroupView) -> UsageAccountGroupItem {
+    let models: Vec<UsageModelItem> = v
+        .models
+        .iter()
+        .map(|m| UsageModelItem {
+            model_name: SharedString::from(m.model_name.as_str()),
+            actual_text: SharedString::from(m.actual_text.as_str()),
+            share_text: SharedString::from(m.share_text.as_str()),
+            detail_text: SharedString::from(m.detail_text.as_str()),
+            is_unknown: m.is_unknown,
+        })
+        .collect();
+    UsageAccountGroupItem {
+        account_key: SharedString::from(v.account_key.as_str()),
+        title: SharedString::from(v.title.as_str()),
+        badge: SharedString::from(v.badge.as_str()),
+        is_current: v.is_current,
+        is_unattributed: v.is_unattributed,
+        collapsed: v.collapsed,
+        actual_text: SharedString::from(v.actual_text.as_str()),
+        share_text: SharedString::from(v.share_text.as_str()),
+        share_ratio: v.share_ratio,
+        summary_text: SharedString::from(v.summary_text.as_str()),
+        models: ModelRc::from(Rc::new(VecModel::from(models))),
     }
 }
 
@@ -1251,16 +1386,30 @@ fn to_slint_card(view: &AccountCardView) -> AccountCardData {
         enabled: view.enabled,
         is_current: view.is_current,
         is_switching: view.is_switching,
-        health_label: SharedString::from(view.health_label.as_str()),
-        health_code: SharedString::from(view.health_code.as_str()),
         display_label: SharedString::from(view.display_label.as_str()),
         label_verified: view.label_verified,
-        label_hint: SharedString::from(view.label_hint.as_str()),
         any_depleted: view.any_depleted,
         gemini_weekly: to_slint_slot(&view.gemini_weekly),
         gemini_5h: to_slint_slot(&view.gemini_5h),
         claude_weekly: to_slint_slot(&view.claude_weekly),
         claude_5h: to_slint_slot(&view.claude_5h),
+    }
+}
+
+fn sync_vec_model<T: Clone + PartialEq + 'static>(model: &VecModel<T>, next: Vec<T>) {
+    let old_len = model.row_count();
+    let new_len = next.len();
+    for (idx, item) in next.into_iter().enumerate() {
+        if idx < old_len {
+            if model.row_data(idx).as_ref() != Some(&item) {
+                model.set_row_data(idx, item);
+            }
+        } else {
+            model.push(item);
+        }
+    }
+    while model.row_count() > new_len {
+        model.remove(model.row_count() - 1);
     }
 }
 
@@ -1432,6 +1581,106 @@ fn bind_window_callbacks(win: &AppWindow, ctrl: &Rc<RefCell<AppController>>) {
             }
         });
     }
+    // 主窗口双标签页切换（0=账号列表 / 1=用量统计；离开统计页时清空排行模型释放内存）
+    {
+        let weak = Rc::downgrade(ctrl);
+        win.on_tab_changed(move |tab| {
+            let Some(rc) = weak.upgrade() else { return };
+            let next_tab = if tab == 1 { 1 } else { 0 };
+            let should_load = {
+                let mut st = rc.borrow_mut();
+                if st.active_tab == next_tab {
+                    return;
+                }
+                st.active_tab = next_tab;
+                if next_tab == 0 {
+                    st.last_rendered_usage_groups.clear();
+                    st.usage_account_groups_model.set_vec(Vec::new());
+                }
+                if let Some(ref w) = st.window {
+                    w.set_active_tab(next_tab);
+                }
+                next_tab == 1
+            };
+            if should_load {
+                AppController::reload_usage_async(&rc);
+            }
+        });
+    }
+    {
+        let weak = Rc::downgrade(ctrl);
+        win.on_usage_range_changed(move |range_idx| {
+            let Some(rc) = weak.upgrade() else { return };
+            let next_range = UsageRange::from_index(range_idx);
+            {
+                let mut st = rc.borrow_mut();
+                if st.usage_range == next_range {
+                    return;
+                }
+                st.usage_range = next_range;
+                if let Some(ref w) = st.window {
+                    w.set_usage_range(next_range.to_index());
+                }
+            }
+            AppController::reload_usage_async(&rc);
+        });
+    }
+    {
+        let weak = Rc::downgrade(ctrl);
+        win.on_usage_refresh_clicked(move || {
+            let Some(rc) = weak.upgrade() else { return };
+            {
+                let mut st = rc.borrow_mut();
+                if st.usage_refreshing {
+                    return;
+                }
+                st.usage_refreshing = true;
+                if let Some(ref w) = st.window {
+                    w.set_usage_refreshing(true);
+                }
+            }
+            service::spawn(async move {
+                let res = service::refresh_token_usage_now().await;
+                on_ui_thread(move |rc| {
+                    {
+                        let mut st = rc.borrow_mut();
+                        st.usage_refreshing = false;
+                        if let Some(ref w) = st.window {
+                            w.set_usage_refreshing(false);
+                        }
+                    }
+                    if let Err(err) = res {
+                        AppController::show_toast(
+                            rc,
+                            ToastKind::Error,
+                            format!("同步 Token 用量失败：{}", err),
+                        );
+                    }
+                    AppController::reload_usage_async(rc);
+                });
+            });
+        });
+    }
+    {
+        let weak = Rc::downgrade(ctrl);
+        win.on_toggle_usage_account_collapsed(move |key| {
+            let Some(rc) = weak.upgrade() else { return };
+            let mut st = rc.borrow_mut();
+            let target_key = key.as_str();
+            if let Some(idx) = st
+                .last_rendered_usage_groups
+                .iter()
+                .position(|g| g.account_key == target_key)
+            {
+                let next_collapsed = !st.last_rendered_usage_groups[idx].collapsed;
+                st.last_rendered_usage_groups[idx].collapsed = next_collapsed;
+                st.usage_collapsed_overrides
+                    .insert(target_key.to_string(), next_collapsed);
+                let item = to_slint_usage_account_group(&st.last_rendered_usage_groups[idx]);
+                st.usage_account_groups_model.set_row_data(idx, item);
+            }
+        });
+    }
     {
         let weak = Rc::downgrade(ctrl);
         win.on_dismiss_toast_clicked(move || {
@@ -1484,18 +1733,12 @@ fn bind_window_callbacks(win: &AppWindow, ctrl: &Rc<RefCell<AppController>>) {
         let weak = Rc::downgrade(ctrl);
         win.on_open_account_manager_clicked(move || {
             if let Some(rc) = weak.upgrade() {
-                let win_opt = {
-                    let mut st = rc.borrow_mut();
-                    st.show_account_manager_modal = true;
-                    if let Some(ref w) = st.window {
-                        w.set_manager_pending_delete_id(SharedString::new());
-                    }
-                    st.sync_ui();
-                    st.window.as_ref().map(|w| w.clone_strong())
-                };
-                if let Some(w) = win_opt {
-                    w.invoke_focus_active_modal();
+                let mut st = rc.borrow_mut();
+                st.show_account_manager_modal = true;
+                if let Some(ref w) = st.window {
+                    w.set_manager_pending_delete_id(SharedString::new());
                 }
+                st.sync_ui();
             }
         });
     }
@@ -1504,22 +1747,16 @@ fn bind_window_callbacks(win: &AppWindow, ctrl: &Rc<RefCell<AppController>>) {
         win.on_open_settings_clicked(move || {
             if let Some(rc) = weak.upgrade() {
                 let tg_token = service::get_telegram_bot_token_sync();
-                let win_opt = {
-                    let mut st = rc.borrow_mut();
-                    st.settings = service::get_app_settings();
-                    st.show_settings_modal = true;
-                    if let Some(ref w) = st.window {
-                        w.set_setting_telegram_bot_token(SharedString::from(tg_token.as_str()));
-                        w.set_setting_telegram_chat_id(SharedString::from(
-                            st.settings.telegram_chat_id.as_str(),
-                        ));
-                    }
-                    st.sync_ui();
-                    st.window.as_ref().map(|w| w.clone_strong())
-                };
-                if let Some(w) = win_opt {
-                    w.invoke_focus_active_modal();
+                let mut st = rc.borrow_mut();
+                st.settings = service::get_app_settings();
+                st.show_settings_modal = true;
+                if let Some(ref w) = st.window {
+                    w.set_setting_telegram_bot_token(SharedString::from(tg_token.as_str()));
+                    w.set_setting_telegram_chat_id(SharedString::from(
+                        st.settings.telegram_chat_id.as_str(),
+                    ));
                 }
+                st.sync_ui();
             }
             service::schedule_capsule_status_probe(Duration::from_millis(0));
         });
@@ -1572,6 +1809,46 @@ fn bind_window_callbacks(win: &AppWindow, ctrl: &Rc<RefCell<AppController>>) {
             });
         });
     }
+    {
+        let weak = Rc::downgrade(ctrl);
+        win.on_refresh_quota_clicked(move |_id| {
+            let Some(rc) = weak.upgrade() else { return };
+            {
+                let mut st = rc.borrow_mut();
+                if st.refreshing_quota
+                    || st.switching_account_id.is_some()
+                    || st.native_login_pending
+                    || !st.capsule_status.antigravity_running
+                {
+                    return;
+                }
+                st.refreshing_quota = true;
+                st.sync_ui();
+            }
+            service::spawn(async move {
+                let res = service::refresh_active_account_quota().await;
+                on_ui_thread(move |rc| {
+                    {
+                        let mut st = rc.borrow_mut();
+                        st.refreshing_quota = false;
+                        st.sync_ui();
+                    }
+                    match res {
+                        Ok(msg) => {
+                            AppController::reload_accounts_async();
+                            let kind = if msg.contains("稍后") {
+                                ToastKind::Info
+                            } else {
+                                ToastKind::Success
+                            };
+                            AppController::show_toast(rc, kind, msg);
+                        }
+                        Err(err) => AppController::show_toast(rc, ToastKind::Error, err),
+                    }
+                });
+            });
+        });
+    }
     win.on_open_country_url(move |email| {
         let url = presenter::country_association_url(email.as_str());
         if presenter::is_safe_http_url(&url) {
@@ -1610,46 +1887,31 @@ fn bind_window_callbacks(win: &AppWindow, ctrl: &Rc<RefCell<AppController>>) {
     }
     {
         let weak = Rc::downgrade(ctrl);
-        win.on_open_label_picker(move |id| {
-            if let Some(rc) = weak.upgrade() {
-                let win_opt = {
-                    let mut st = rc.borrow_mut();
-                    st.label_picker_account_id = Some(id.to_string());
-                    st.sync_ui();
-                    st.window.as_ref().map(|w| w.clone_strong())
-                };
-                if let Some(w) = win_opt {
-                    w.invoke_focus_active_modal();
-                }
-            }
-        });
-    }
-    {
-        let weak = Rc::downgrade(ctrl);
-        win.on_close_label_picker(move || {
+        win.on_change_account_label(move |id, label| {
+            let acc_id = id.to_string();
+            let lbl = label.to_string();
             if let Some(rc) = weak.upgrade() {
                 let mut st = rc.borrow_mut();
-                st.label_picker_account_id = None;
+                if let Some(acc) = st.accounts.iter_mut().find(|a| a.id == acc_id) {
+                    acc.custom_label = Some(lbl.clone());
+                }
                 st.sync_ui();
             }
+            service::spawn(async move {
+                let res = service::update_account_label(acc_id, Some(lbl)).await;
+                if let Err(err) = res {
+                    on_ui_thread(move |rc| {
+                        AppController::reload_accounts_async();
+                        AppController::show_toast(
+                            rc,
+                            ToastKind::Error,
+                            format!("保存标签失败: {}", err),
+                        );
+                    });
+                }
+            });
         });
     }
-    win.on_change_account_label(move |id, label| {
-        let acc_id = id.to_string();
-        let lbl = label.to_string();
-        service::spawn(async move {
-            let res = service::update_account_label(acc_id, Some(lbl)).await;
-            if let Err(err) = res {
-                on_ui_thread(move |rc| {
-                    AppController::show_toast(
-                        rc,
-                        ToastKind::Error,
-                        format!("保存标签失败: {}", err),
-                    );
-                });
-            }
-        });
-    });
 
     // 卡片跨格拖拽排序（60fps 悬浮预览卡 + 平滑让位动画）
     {
@@ -1956,6 +2218,28 @@ fn bind_window_callbacks(win: &AppWindow, ctrl: &Rc<RefCell<AppController>>) {
     }
     {
         let weak = Rc::downgrade(ctrl);
+        win.on_change_quota_refresh_minutes(move |mins| {
+            if let Some(rc) = weak.upgrade() {
+                let normalized = match mins {
+                    0 | 1 | 3 | 5 | 10 => mins as u32,
+                    _ => 3,
+                };
+                let mut next = rc.borrow().settings.clone();
+                next.quota_refresh_minutes = normalized;
+                let msg = match normalized {
+                    0 => Some("已关闭定时额度强刷"),
+                    1 => Some("已开启每 1 分钟强刷活跃账号额度"),
+                    3 => Some("已开启每 3 分钟强刷活跃账号额度"),
+                    5 => Some("已开启每 5 分钟强刷活跃账号额度"),
+                    10 => Some("已开启每 10 分钟强刷活跃账号额度"),
+                    _ => None,
+                };
+                apply_settings(&rc, next, msg);
+            }
+        });
+    }
+    {
+        let weak = Rc::downgrade(ctrl);
         win.on_change_auto_switch_mode(move |mode| {
             if let Some(rc) = weak.upgrade() {
                 let mode_str = mode.to_string();
@@ -2132,235 +2416,6 @@ fn bind_window_callbacks(win: &AppWindow, ctrl: &Rc<RefCell<AppController>>) {
     }
     {
         let weak = Rc::downgrade(ctrl);
-        win.on_import_json_file(move || {
-            let Some(rc) = weak.upgrade() else { return };
-            {
-                let mut st = rc.borrow_mut();
-                if st.file_dialog_open {
-                    return;
-                }
-                st.file_dialog_open = true;
-                st.sync_ui();
-            }
-            service::spawn(async move {
-                let selected = tokio::task::spawn_blocking(|| {
-                    rfd::FileDialog::new()
-                        .set_title("选择账号备份 JSON 文件")
-                        .add_filter("JSON", &["json"])
-                        .pick_file()
-                })
-                .await
-                .ok()
-                .flatten();
-
-                let preview_res = match selected {
-                    None => Ok(None),
-                    Some(path) => match std::fs::read_to_string(&path) {
-                        Ok(content) => service::preview_backup_json(content).await.map(Some),
-                        Err(e) => Err(format!("读取备份文件失败: {}", e)),
-                    },
-                };
-
-                match preview_res {
-                    Ok(Some(preview)) if !preview.duplicate_emails.is_empty() => {
-                        on_ui_thread(move |rc| {
-                            let win_opt = {
-                                let mut st = rc.borrow_mut();
-                                st.file_dialog_open = false;
-                                st.pending_backup_restore = Some(preview);
-                                st.sync_ui();
-                                st.window.as_ref().map(|w| w.clone_strong())
-                            };
-                            if let Some(w) = win_opt {
-                                w.invoke_focus_active_modal();
-                            }
-                        });
-                    }
-                    Ok(Some(preview)) => {
-                        let apply_res = service::apply_backup_restore(preview.accounts, false).await;
-                        on_ui_thread(move |rc| {
-                            {
-                                let mut st = rc.borrow_mut();
-                                st.file_dialog_open = false;
-                                st.sync_ui();
-                            }
-                            match apply_res {
-                                Ok(res) => AppController::show_toast(
-                                    rc,
-                                    ToastKind::Success,
-                                    format_backup_restore_toast(&res),
-                                ),
-                                Err(err) => AppController::show_toast(
-                                    rc,
-                                    ToastKind::Error,
-                                    format!("恢复备份失败: {}", err),
-                                ),
-                            }
-                        });
-                    }
-                    Ok(None) => {
-                        on_ui_thread(move |rc| {
-                            let mut st = rc.borrow_mut();
-                            st.file_dialog_open = false;
-                            st.sync_ui();
-                        });
-                    }
-                    Err(err) => {
-                        on_ui_thread(move |rc| {
-                            {
-                                let mut st = rc.borrow_mut();
-                                st.file_dialog_open = false;
-                                st.sync_ui();
-                            }
-                            AppController::show_toast(
-                                rc,
-                                ToastKind::Error,
-                                format!("恢复备份失败: {}", err),
-                            );
-                        });
-                    }
-                }
-            });
-        });
-    }
-    {
-        let weak = Rc::downgrade(ctrl);
-        win.on_resolve_backup_conflict(move |overwrite_existing| {
-            let Some(rc) = weak.upgrade() else { return };
-            let pending = {
-                let mut st = rc.borrow_mut();
-                let taken = st.pending_backup_restore.take();
-                if taken.is_some() {
-                    st.file_dialog_open = true;
-                }
-                st.sync_ui();
-                taken
-            };
-            let Some(preview) = pending else { return };
-            service::spawn(async move {
-                let apply_res =
-                    service::apply_backup_restore(preview.accounts, overwrite_existing).await;
-                on_ui_thread(move |rc| {
-                    {
-                        let mut st = rc.borrow_mut();
-                        st.file_dialog_open = false;
-                        st.sync_ui();
-                    }
-                    match apply_res {
-                        Ok(res) => AppController::show_toast(
-                            rc,
-                            ToastKind::Success,
-                            format_backup_restore_toast(&res),
-                        ),
-                        Err(err) => AppController::show_toast(
-                            rc,
-                            ToastKind::Error,
-                            format!("恢复备份失败: {}", err),
-                        ),
-                    }
-                });
-            });
-        });
-    }
-    {
-        let weak = Rc::downgrade(ctrl);
-        win.on_cancel_backup_conflict(move || {
-            if let Some(rc) = weak.upgrade() {
-                let mut st = rc.borrow_mut();
-                st.pending_backup_restore = None;
-                st.sync_ui();
-            }
-        });
-    }
-    {
-        let weak = Rc::downgrade(ctrl);
-        win.on_export_accounts(move || {
-            let Some(rc) = weak.upgrade() else { return };
-            {
-                let mut st = rc.borrow_mut();
-                if st.file_dialog_open || st.accounts.is_empty() {
-                    return;
-                }
-                st.file_dialog_open = true;
-                st.sync_ui();
-            }
-            service::spawn(async move {
-                let res = tokio::task::spawn_blocking(
-                    || -> Result<Option<(usize, String, String)>, String> {
-                        let (count, json) = service::export_accounts_json(&[])?;
-                        if count == 0 {
-                            return Err("当前暂无可备份的账号".to_string());
-                        }
-                        let default_name = format!(
-                            "agykit-backup-{}.json",
-                            chrono::Local::now().format("%Y-%m-%d")
-                        );
-                        let Some(path) = rfd::FileDialog::new()
-                            .set_title("备份 Antigravity 全部账号（含敏感本地登录快照）")
-                            .set_file_name(&default_name)
-                            .add_filter("JSON", &["json"])
-                            .save_file()
-                        else {
-                            return Ok(None);
-                        };
-                        crate::modules::atomic_write::write_secret_string_atomic(&path, &json)
-                            .map_err(|e| format!("写入备份文件失败: {}", e))?;
-                        let file_name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(&default_name)
-                            .to_string();
-                        let full_path = path.to_string_lossy().to_string();
-                        Ok(Some((count, file_name, full_path)))
-                    },
-                )
-                .await
-                .map_err(|e| format!("备份任务失败: {}", e))
-                .and_then(|inner| inner);
-
-                on_ui_thread(move |rc| {
-                    {
-                        let mut st = rc.borrow_mut();
-                        st.file_dialog_open = false;
-                        if let Ok(Some((count, ref file_name, ref full_path))) = res {
-                            st.last_export_summary =
-                                format!("已备份 {} 个账号至 {}", count, file_name);
-                            st.last_export_path = full_path.clone();
-                        }
-                        st.sync_ui();
-                    }
-                    match res {
-                        Ok(Some((count, file_name, _))) => AppController::show_toast(
-                            rc,
-                            ToastKind::Success,
-                            format!(
-                                "已备份 {} 个账号至 {}（含敏感登录状态快照，请妥善保管勿外传）",
-                                count, file_name
-                            ),
-                        ),
-                        Ok(None) => {}
-                        Err(err) => AppController::show_toast(
-                            rc,
-                            ToastKind::Error,
-                            format!("备份失败: {}", err),
-                        ),
-                    }
-                });
-            });
-        });
-    }
-    {
-        let weak = Rc::downgrade(ctrl);
-        win.on_open_export_folder(move |path| {
-            if let Err(err) = reveal_file_in_explorer(path.as_str()) {
-                if let Some(rc) = weak.upgrade() {
-                    AppController::show_toast(&rc, ToastKind::Error, err);
-                }
-            }
-        });
-    }
-    {
-        let weak = Rc::downgrade(ctrl);
         win.on_open_author_url(move || {
             if let Err(err) = open::that("https://github.com/li5bo5") {
                 if let Some(rc) = weak.upgrade() {
@@ -2478,6 +2533,7 @@ pub fn run_desktop_app(raw_args: Vec<String>) {
         *slot.borrow_mut() = None;
     });
     crate::modules::telegram::shutdown_telegram();
+    crate::modules::token_usage::shutdown_background_sync();
     crate::modules::antigravity_capsule::shutdown_capsule_sync();
     logger::shutdown_logger();
 }

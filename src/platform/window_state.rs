@@ -6,9 +6,10 @@ use std::path::PathBuf;
 
 const STATE_FILE: &str = "main_window_state.json";
 pub const MIN_WIDTH: f64 = 560.0;
-pub const MIN_HEIGHT: f64 = 440.0;
+pub const MIN_HEIGHT: f64 = 290.0;
 pub const DEFAULT_WIDTH: f64 = 1280.0;
-pub const DEFAULT_HEIGHT: f64 = 620.0;
+pub const DEFAULT_HEIGHT: f64 = 520.0;
+const LEGACY_DEFAULT_HEIGHT: f64 = 620.0;
 const MIN_VISIBLE_WIDTH: f64 = 64.0;
 const MIN_VISIBLE_HEIGHT: f64 = 48.0;
 const RESIZE_EDGE_LOGICAL_PX: f64 = 6.0;
@@ -184,6 +185,14 @@ fn has_visible_overlap(window: Rect2D, monitor: Rect2D, min_width: f64, min_heig
     overlap_width >= min_width && overlap_height >= min_height
 }
 
+fn normalize_loaded_height(height: f64) -> f64 {
+    if height.is_finite() && (height - LEGACY_DEFAULT_HEIGHT).abs() < 0.5 {
+        DEFAULT_HEIGHT
+    } else {
+        height
+    }
+}
+
 pub fn load_main_window_state() -> Option<MainWindowState> {
     let path = state_path().ok()?;
     if !path.exists() {
@@ -191,7 +200,7 @@ pub fn load_main_window_state() -> Option<MainWindowState> {
     }
     let content = std::fs::read_to_string(&path).ok()?;
     let mut state: MainWindowState = serde_json::from_str(&content).ok()?;
-    let (width, height) = clamp_size(state.width, state.height);
+    let (width, height) = clamp_size(state.width, normalize_loaded_height(state.height));
     state.width = width;
     state.height = height;
     if let Some(x) = state.x {
@@ -370,8 +379,8 @@ mod win {
             return;
         };
         let corner = DWMWCP_ROUND;
-        // COLORREF 格式 0x00BBGGRR：日间 #E4E4E7 / 夜间 #27272A
-        let border_color: u32 = if dark_mode { 0x002A_2727 } else { 0x00E7_E4E4 };
+        // COLORREF 格式 0x00BBGGRR：对齐 Theme.border-strong（日间 #D4D4D8 / 夜间 #3F3F46）
+        let border_color: u32 = if dark_mode { 0x0046_3F3F } else { 0x00D8_D4D4 };
         unsafe {
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -779,7 +788,10 @@ mod tests {
     fn clamp_size_enforces_minimum() {
         let (w, h) = clamp_size(100.0, 50.0);
         assert_eq!(w, MIN_WIDTH);
-        assert_eq!(h, MIN_HEIGHT);
+        assert_eq!(h, 290.0);
+        assert_eq!(DEFAULT_HEIGHT, 520.0);
+        assert_eq!(normalize_loaded_height(620.0), 520.0);
+        assert_eq!(normalize_loaded_height(480.0), 480.0);
     }
 
     #[test]

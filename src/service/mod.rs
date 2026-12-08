@@ -5,7 +5,6 @@ use crate::models;
 use crate::modules;
 use crate::modules::antigravity_capsule::{self, CapsuleRuntimeStatus};
 use crate::modules::config::{self, UserConfig};
-use crate::modules::import::{BackupRestorePreview, BackupRestoreResult};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -32,6 +31,17 @@ impl SwitchTriggerSource {
             Self::Telegram => "Telegram 远程",
             Self::AutoRotate => "余额归零自动",
         }
+    }
+
+    /// 本地手动切号（主窗口按钮与本地 `/acc`）保持静默不推送 TG；仅远程 TG 与自动切号发送通知
+    pub fn should_notify_telegram(self) -> bool {
+        matches!(self, Self::Telegram | Self::AutoRotate)
+    }
+}
+
+fn notify_switch_telegram(trigger_source: SwitchTriggerSource, message: String) {
+    if trigger_source.should_notify_telegram() {
+        modules::telegram::notify_if_enabled(message);
     }
 }
 
@@ -226,11 +236,10 @@ pub async fn perform_switch_account_internal(
     let account = match modules::account::prepare_account_for_injection(&account_id).await {
         Ok(acc) => acc,
         Err(err) => {
-            modules::telegram::notify_if_enabled(format_switch_failure_tg_msg(
+            notify_switch_telegram(
                 trigger_source,
-                &account_id,
-                &err,
-            ));
+                format_switch_failure_tg_msg(trigger_source, &account_id, &err),
+            );
             return Err(err);
         }
     };
@@ -258,11 +267,10 @@ pub async fn perform_switch_account_internal(
             .map_err(|e| format!("关闭 Antigravity 任务失败: {}", e))
             .and_then(|inner| inner)
         {
-            modules::telegram::notify_if_enabled(format_switch_failure_tg_msg(
+            notify_switch_telegram(
                 trigger_source,
-                &account.email,
-                &err,
-            ));
+                format_switch_failure_tg_msg(trigger_source, &account.email, &err),
+            );
             return Err(err);
         }
     }
@@ -271,11 +279,16 @@ pub async fn perform_switch_account_internal(
     let prev_id_for_save = previous_current_id.clone();
     let write_res = tokio::task::spawn_blocking(move || {
         let mut backup_errors: Vec<String> = Vec::new();
-        let prev_label = prev_id_for_save
+        let prev_email = prev_id_for_save
             .as_deref()
             .and_then(|id| modules::load_account(id).ok())
-            .map(|a| a.email)
+            .map(|a| a.email);
+        let prev_label = prev_email
+            .clone()
             .unwrap_or_else(|| "本机当前登录态".to_string());
+
+        // 关端释放锁后、写入目标账号前，先同步扫描一次 Token 用量，确保原热账号末尾调用及时入账不串号
+        modules::token_usage::flush_before_account_switch(prev_email.as_deref());
 
         // 关端释放锁后，先尝试回存原热账号最新三端本地状态快照；若失败仅记告警与 TG 通知，不中断切号
         if prev_id_for_save.as_deref() != Some(account_for_cred.id.as_str()) {
@@ -329,12 +342,15 @@ pub async fn perform_switch_account_internal(
         };
 
         if !backup_errors.is_empty() {
-            modules::telegram::notify_if_enabled(format!(
-                "⚠️ 之前账号备份失败（已继续切换至 {}）\n之前账号：{}\n失败原因：{}",
-                account_for_cred.email,
-                prev_label,
-                backup_errors.join("；")
-            ));
+            notify_switch_telegram(
+                trigger_source,
+                format!(
+                    "⚠️ 之前账号备份失败（已继续切换至 {}）\n之前账号：{}\n失败原因：{}",
+                    account_for_cred.email,
+                    prev_label,
+                    backup_errors.join("；")
+                ),
+            );
         }
 
         modules::antigravity_credential::write_antigravity_desktop_switch_credentials(
@@ -383,11 +399,10 @@ pub async fn perform_switch_account_internal(
             ));
             let _ = tokio::task::spawn_blocking(modules::process::launch_antigravity).await;
         }
-        modules::telegram::notify_if_enabled(format_switch_failure_tg_msg(
+        notify_switch_telegram(
             trigger_source,
-            &account.email,
-            &write_err,
-        ));
+            format_switch_failure_tg_msg(trigger_source, &account.email, &write_err),
+        );
         return Err(write_err);
     }
 
@@ -398,8 +413,10 @@ pub async fn perform_switch_account_internal(
     .await
     .map_err(|e| format!("提交切号状态任务失败: {}", e))??;
 
+    modules::token_usage::record_explicit_account_switch(&committed.email);
     antigravity_capsule::invalidate_ls_quota_cache();
     antigravity_capsule::wake_capsule_now();
+    events::emit(AppEvent::TokenUsageUpdated);
 
     let launch_res = tokio::task::spawn_blocking(modules::process::launch_antigravity)
         .await
@@ -411,11 +428,14 @@ pub async fn perform_switch_account_internal(
             "[Switch] 账号状态已切换，但自动启动 Antigravity 失败: {}",
             err
         ));
-        modules::telegram::notify_if_enabled(format_switch_failure_tg_msg(
+        notify_switch_telegram(
             trigger_source,
-            &committed.email,
-            &format!("状态已切换但启动客户端失败：{}", err),
-        ));
+            format_switch_failure_tg_msg(
+                trigger_source,
+                &committed.email,
+                &format!("状态已切换但启动客户端失败：{}", err),
+            ),
+        );
         return Err(format!("账号状态已写入，但启动 Antigravity 失败：{}", err));
     }
 
@@ -436,13 +456,16 @@ pub async fn perform_switch_account_internal(
                 elapsed_secs,
                 health_note
             ));
-            modules::telegram::notify_if_enabled(format!(
-                "✅ 切号成功（{}）\n当前账号：{}\n健康检查：{}\n耗时：{:.1}s",
-                trigger_source.label(),
-                committed.email,
-                health_note,
-                elapsed_secs
-            ));
+            notify_switch_telegram(
+                trigger_source,
+                format!(
+                    "✅ 切号成功（{}）\n当前账号：{}\n健康检查：{}\n耗时：{:.1}s",
+                    trigger_source.label(),
+                    committed.email,
+                    health_note,
+                    elapsed_secs
+                ),
+            );
             Ok(committed)
         }
         Err(health_err) => {
@@ -450,11 +473,10 @@ pub async fn perform_switch_account_internal(
                 "[Switch] 启动健康检查未通过: target={}, err={}",
                 committed.email, health_err
             ));
-            modules::telegram::notify_if_enabled(format_switch_failure_tg_msg(
+            notify_switch_telegram(
                 trigger_source,
-                &committed.email,
-                &health_err,
-            ));
+                format_switch_failure_tg_msg(trigger_source, &committed.email, &health_err),
+            );
             Err(health_err)
         }
     }
@@ -575,52 +597,10 @@ pub fn schedule_capsule_status_probe(delay: Duration) {
 
 pub async fn import_from_local() -> Result<models::Account, String> {
     let account = modules::import::import_from_local_logic().await?;
+    modules::token_usage::record_explicit_account_switch(&account.email);
     antigravity_capsule::wake_capsule_now();
     events::emit(AppEvent::AccountsChanged);
     Ok(account)
-}
-
-/// 恢复备份第一阶段：解析备份 JSON 并识别同邮箱冲突账号
-pub async fn preview_backup_json(raw: String) -> Result<BackupRestorePreview, String> {
-    tokio::task::spawn_blocking(move || modules::import::preview_backup_json(&raw))
-        .await
-        .map_err(|e| format!("解析备份文件任务失败: {}", e))?
-}
-
-/// 恢复备份第二阶段：按用户是否覆盖的选择合并写入本地账号库
-pub async fn apply_backup_restore(
-    accounts: Vec<models::Account>,
-    overwrite_existing: bool,
-) -> Result<BackupRestoreResult, String> {
-    let res = tokio::task::spawn_blocking(move || {
-        modules::import::apply_backup_restore(accounts, overwrite_existing)
-    })
-    .await
-    .map_err(|e| format!("恢复备份任务失败: {}", e))??;
-    if res.added > 0 || res.overwritten > 0 {
-        antigravity_capsule::wake_capsule_now();
-        events::emit(AppEvent::AccountsChanged);
-    }
-    Ok(res)
-}
-
-/// 导出完整账号备份 JSON（含三端本地状态快照、标签、备注与配额缓存）
-pub fn export_accounts_json(account_ids: &[String]) -> Result<(usize, String), String> {
-    let accounts_to_export = if account_ids.is_empty() {
-        modules::list_accounts()?
-    } else {
-        let mut list = Vec::new();
-        for id in account_ids {
-            if let Ok(account) = modules::load_account(id) {
-                list.push(account);
-            }
-        }
-        list
-    };
-    let count = accounts_to_export.len();
-    let json = serde_json::to_string_pretty(&accounts_to_export)
-        .map_err(|e| format!("序列化账号备份失败: {}", e))?;
-    Ok((count, json))
 }
 
 // ======================= 官方客户端原生登录捕获状态机（零 Google 云端请求） =======================
@@ -727,6 +707,11 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
         let previous_current_id = modules::get_current_account_id().ok().flatten();
         if was_running {
             modules::process::close_antigravity(10)?;
+            let prev_email = previous_current_id
+                .as_deref()
+                .and_then(|id| modules::load_account(id).ok())
+                .map(|a| a.email);
+            modules::token_usage::flush_before_account_switch(prev_email.as_deref());
         }
         if let Err(err) = save_outgoing_hot_account_snapshot(previous_current_id.as_deref()) {
             modules::logger::log_warn(&format!(
@@ -924,9 +909,11 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
     .await
     .map_err(|e| format!("保存新登录账号失败: {}", e))??;
 
+    modules::token_usage::record_explicit_account_switch(&saved_account.email);
     antigravity_capsule::invalidate_ls_quota_cache();
     antigravity_capsule::wake_capsule_now();
     events::emit(AppEvent::AccountsChanged);
+    events::emit(AppEvent::TokenUsageUpdated);
     modules::logger::log_info(&format!(
         "[NativeLogin] 官方客户端原生登录捕获成功: {} (has_snapshot={}, has_initial_quota={})",
         saved_account.email,
@@ -948,6 +935,24 @@ pub fn get_telegram_bot_token_sync() -> String {
 
 pub fn get_capsule_status_sync() -> CapsuleRuntimeStatus {
     antigravity_capsule::get_runtime_status()
+}
+
+pub async fn refresh_active_account_quota() -> Result<String, String> {
+    antigravity_capsule::request_force_quota_refresh().await
+}
+
+pub fn query_token_usage_summary(
+    range: modules::token_usage::UsageRange,
+) -> modules::token_usage::UsageSummary {
+    modules::token_usage::query_summary(range)
+}
+
+pub async fn refresh_token_usage_now() -> Result<bool, String> {
+    let changed = tokio::task::spawn_blocking(modules::token_usage::sync_now)
+        .await
+        .map_err(|e| format!("同步 Token 用量任务失败: {}", e))??;
+    events::emit(AppEvent::TokenUsageUpdated);
+    Ok(changed)
 }
 
 pub async fn save_app_settings(
@@ -1007,6 +1012,7 @@ pub async fn test_telegram_notification(
 /// 启动轻量后台运行态监听（零定时云端刷新，仅按需同步客户端运行态、系统深浅色与 Telegram 控制面）
 pub fn start_background_schedulers() {
     modules::telegram::sync_telegram_runtime();
+    modules::token_usage::start_background_sync();
 
     spawn(async {
         let mut last_status: Option<(bool, bool, bool)> = None;
@@ -1079,5 +1085,13 @@ mod tests {
             merged.state_db_enterprise_pref_b64.as_deref(),
             Some("valid_ent_b64")
         );
+    }
+
+    #[test]
+    fn local_manual_switch_sources_suppress_telegram_notification() {
+        assert!(!SwitchTriggerSource::MainUi.should_notify_telegram());
+        assert!(!SwitchTriggerSource::Hook.should_notify_telegram());
+        assert!(SwitchTriggerSource::Telegram.should_notify_telegram());
+        assert!(SwitchTriggerSource::AutoRotate.should_notify_telegram());
     }
 }

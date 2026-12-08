@@ -7,8 +7,8 @@
 
 use crate::models::Account;
 use crate::modules::quota::{
-    extract_display_quotas, project_bucket, project_five_hour_with_weekly_cap,
-    resolve_account_health_state, resolve_account_label_states, BucketKind,
+    extract_display_quotas, project_bucket, resolve_account_health_state,
+    resolve_account_label_states, should_display_five_hour_bucket, BucketKind,
 };
 use serde::Deserialize;
 use std::io::{self, Read, Write};
@@ -137,9 +137,10 @@ fn format_group_quota_brief(
 ) -> String {
     let wk_proj = wk.map(|slot| project_bucket(BucketKind::Weekly, slot, now_ts));
     let mut parts = Vec::new();
-    if let Some(slot) = h5 {
-        let (p, _) = project_five_hour_with_weekly_cap(slot, wk_proj.as_ref(), now_ts);
-        parts.push(p.inline_summary);
+    if should_display_five_hour_bucket(wk_proj.as_ref()) {
+        if let Some(slot) = h5 {
+            parts.push(project_bucket(BucketKind::FiveHour, slot, now_ts).inline_summary);
+        }
     }
     if let Some(p) = wk_proj {
         parts.push(p.inline_summary);
