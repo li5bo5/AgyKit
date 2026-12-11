@@ -1,28 +1,33 @@
-//! Win32 顶栏悬浮窗原生跟随定位、右侧动态避让与底色实时采样模块
+//! Win32 顶栏悬浮窗原生跟随定位、新版单行顶栏 `⋮` 动态避让与主题亮度采样模块
 //!
 //! 职责：
-//! 1. 将悬浮窗配置为无任务栏图标、不抢焦点的置顶工具窗（`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST`）；
-//! 2. 实时追踪前台可见的官方 Antigravity 主窗口客户区坐标与 DPI；
-//! 3. 基于 Win32 GDI 顶栏小条带像素扫描动态识别右侧官方按钮集群（含蓝色 `Update →` 更新按钮）的左边界，精准贴靠其左侧空白区；
-//! 4. 实时采样紧邻顶栏空位的真实背景色 RGB，消除不同主题或浅灰顶栏（`#FAFAFA`）下的外框色差。
+//! 1. 实时追踪前台可见的官方 Antigravity 主窗口客户区坐标、DPI 与 Z 序遮挡关系；
+//! 2. 基于 Win32 GDI 新版单行标题栏（Row 1）小条带像素扫描，统一识别单栏右端 `⋮ 📄 ◫ — ❐ ×`（含 `Update` 按钮）与分栏/右侧辅助侧栏下中部 `⋮ 📄` 的左边界，精准贴靠其左侧空白区；
+//! 3. 实时采样顶栏真实背景亮度，自动驱动原生真透明悬浮窗与悬停气泡在浅/深色主题间无缝切换。
 
-/// Antigravity 顶栏第 2 行垂直偏移（逻辑像素）：与官方 28px 右侧图标按钮圆心严格同线对齐
-pub const TOP_BAR_OFFSET_Y_LOGICAL: f64 = 33.6;
-/// 单栏模式下顶栏右侧常规图标按钮（⋮ / 文档 / 右侧栏）最小预留宽度（逻辑像素，含约 8px 自然分组间距）
-pub const TOP_BAR_RIGHT_MARGIN_LOGICAL: f64 = 106.0;
+/// Antigravity 新版单行顶栏（44px 逻辑高）默认垂直偏移（逻辑像素）：26px 浮窗数字视觉中心与 `⋮` 中轴（~23.6px）同线对齐
+pub const TOP_BAR_OFFSET_Y_LOGICAL: f64 = 11.5;
+/// 单行顶栏未匹配到 `⋮` 工具栏集群时的安全右缘回退宽度（逻辑像素，避开 `⋮ 📄 ◫ — ❐ ×`）
+pub const TOP_BAR_RIGHT_MARGIN_LOGICAL: f64 = 186.0;
 /// 顶栏左侧 Logo + 导航按钮最小避让宽度（逻辑像素）
 pub const TOP_BAR_LEFT_SAFE_LOGICAL: f64 = 120.0;
-/// 悬浮窗固定逻辑高度（逻辑像素，与官方 28×28 顶栏按钮等高）
-pub const FLOATING_BAR_HEIGHT_LOGICAL: f64 = 28.0;
+/// 悬浮窗固定逻辑高度（逻辑像素，底部留足余量永不侵入下方圆角对话卡片）
+pub const FLOATING_BAR_HEIGHT_LOGICAL: f64 = 26.0;
 /// 可见状态下判定右侧空间可向右回收的最小变化阈值（逻辑像素）
 pub const SHRINK_HYSTERESIS_LOGICAL: f64 = 6.0;
+
+/// 顶栏条带扫描顶部偏移与高度（逻辑像素：`y = 8..38px`，覆盖整个 44px 顶栏且避开上下边界与下方卡片）
+const PROBE_STRIP_TOP_LOGICAL: f64 = 8.0;
+const PROBE_STRIP_HEIGHT_LOGICAL: f64 = 30.0;
+/// 26px 悬浮窗内数字视觉中心距顶缘的逻辑偏移（微软雅黑数字光学中心略高于几何中心 13.0px 约 0.8px）
+const BAR_OPTICAL_CENTER_OFFSET_LOGICAL: f64 = 12.2;
 
 /// 悬浮窗右缘与右侧官方按钮（`⋮` 或更新胶囊）之间的目标自然间距（逻辑像素）
 const RIGHT_OBSTACLE_GAP_LOGICAL: f64 = 10.0;
 /// 悬浮窗左缘与左侧对话标题右缘之间的最小呼吸间距（逻辑像素）
 const LEFT_TITLE_GAP_LOGICAL: f64 = 12.0;
-/// 顶栏相邻集群间的最小空白分隔阈值（逻辑像素）：连续空白达到该宽度即视为不同区域
-const CLUSTER_BREAK_GAP_LOGICAL: f64 = 36.0;
+/// 顶栏相邻集群间的最小空白分隔阈值（逻辑像素）：防止 100% DPI 下窗口控制按钮 `— ❐ ×` 内部空白拆裂集群
+const CLUSTER_BREAK_GAP_LOGICAL: f64 = 42.0;
 /// 悬浮窗边缘与按钮/标题直接紧贴碰撞时的单次退让步长（逻辑像素）
 const COLLISION_STEP_LEFT_LOGICAL: f64 = 48.0;
 /// 紧凑等级向更全形态升级所需的额外宽裕滞回（逻辑像素），防止临界闪烁
@@ -38,17 +43,27 @@ pub struct TargetClientGeometry {
     pub client_width: i32,
     pub client_height: i32,
     pub dpi: u32,
+    /// 当前目标 Antigravity 主窗口是否处于前台（含焦点位于悬浮窗自身）；
+    /// 非前台（例如用户打开了 AgyKit 主窗口）时仍可保持浮窗显示，但跳过易受遮挡干扰的全栏像素重探
+    pub is_foreground: bool,
 }
 
-/// 顶栏探测得到的主对话栏目标空白槽位度量（单栏与分栏统一）
+/// 纯函数：判定两个屏幕像素矩形（`left, top, right, bottom`）是否存在正面积重叠
+pub fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.0 < b.2 && a.2 > b.0 && a.1 < b.3 && a.3 > b.1
+}
+
+/// 顶栏探测得到的主对话栏目标空白槽位度量（单栏与分栏/右侧辅助侧栏统一）
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TopBarSlotMetrics {
-    /// 悬浮窗右缘距窗口客户区右缘的逻辑距离（单栏约 >=106px，分栏常为 400~1200px）
+    /// 悬浮窗右缘距窗口客户区右缘的逻辑距离（单栏约 170~200px，分栏常为 400~1200px）
     pub right_margin_logical: f64,
     /// 主对话栏标题右缘到 `⋮`/按钮左缘之间可供悬浮窗放置的净可用逻辑宽度（已扣除左右安全间距）
     pub available_width_logical: f64,
-    /// 是否处于分栏模式（锚定在窗口中部主对话栏 `⋮` 左侧，而非窗口最右侧）
+    /// 是否处于分栏/右侧辅助侧栏模式（锚定在窗口中部主对话栏 `⋮` 左侧，而非窗口最右侧）
     pub split_anchored: bool,
+    /// 依据检测到的 `⋮` 实测纵向中心动态对齐的悬浮窗顶部逻辑偏移（未检测到时回退 `TOP_BAR_OFFSET_Y_LOGICAL`）
+    pub top_offset_logical: f64,
 }
 
 /// 顶栏条带单次探测结果
@@ -60,7 +75,7 @@ pub enum TopBarProbeOutcome {
         bg_rgb: (u8, u8, u8),
         collided: bool,
     },
-    /// 原处于分栏锚定态，但掩码扫描下未再发现中部 `⋮`（可能关闭分栏或分栏线快速左拖进入遮挡区），需隐藏 1 拍做无遮挡重扫
+    /// 原处于分栏锚定态，但掩码扫描下未再发现中部 `⋮`（可能关闭辅助侧栏或分栏线快速左拖进入遮挡区），需隐藏 1 拍做无遮挡重扫
     NeedsUnobstructedReprobe,
 }
 
@@ -102,8 +117,8 @@ pub fn select_compact_level(
     None
 }
 
-/// 纯函数：使用自定义右侧预留宽度，根据 Antigravity 客户区物理屏幕矩形与 DPI 计算顶栏贴靠坐标。
-/// 支持分栏模式下较大的 `right_margin_logical`（如 500~1200px）；当窗口或主栏过窄放不下时返回 `None`。
+/// 纯函数：使用自定义右侧预留宽度与顶部偏移，根据 Antigravity 客户区物理屏幕矩形与 DPI 计算单行顶栏贴靠坐标。
+/// 支持分栏/辅助侧栏模式下较大的 `right_margin_logical`（如 400~1200px）；当窗口或主栏过窄放不下时返回 `None`。
 #[allow(clippy::too_many_arguments)]
 pub fn compute_top_bar_anchor_rect_with_right_margin(
     client_left: i32,
@@ -114,13 +129,14 @@ pub fn compute_top_bar_anchor_rect_with_right_margin(
     bar_logical_width: f64,
     bar_logical_height: f64,
     right_margin_logical: f64,
+    top_offset_logical: f64,
 ) -> Option<AnchorPlacement> {
     let scale = (dpi.max(96) as f64) / 96.0;
     let clamped_margin = right_margin_logical.max(40.0);
-    let bar_w = (bar_logical_width.max(72.0) * scale).round() as i32;
-    let bar_h = (bar_logical_height.max(24.0) * scale).round() as i32;
+    let bar_w = (bar_logical_width.max(44.0) * scale).round() as i32;
+    let bar_h = (bar_logical_height.max(22.0) * scale).round() as i32;
     let right_margin = (clamped_margin * scale).round() as i32;
-    let offset_y = (TOP_BAR_OFFSET_Y_LOGICAL * scale).round() as i32;
+    let offset_y = (top_offset_logical.clamp(0.0, 48.0) * scale).round() as i32;
 
     if client_width < bar_w + right_margin + 16 || client_height < offset_y + bar_h + 16 {
         return None;
@@ -141,7 +157,7 @@ pub fn compute_top_bar_anchor_rect_with_right_margin(
     })
 }
 
-/// 纯函数：使用默认右侧预留宽度计算顶栏贴靠物理坐标（仅单元测试辅助）。
+/// 纯函数：使用默认右侧预留宽度与顶部偏移计算顶栏贴靠物理坐标（仅单元测试辅助）。
 #[cfg(test)]
 pub fn compute_top_bar_anchor_rect(
     client_left: i32,
@@ -161,6 +177,7 @@ pub fn compute_top_bar_anchor_rect(
         bar_logical_width,
         bar_logical_height,
         TOP_BAR_RIGHT_MARGIN_LOGICAL,
+        TOP_BAR_OFFSET_Y_LOGICAL,
     )
 }
 
@@ -173,14 +190,12 @@ fn pixel_differs_from_bg(r: u8, g: u8, b: u8, bg: (u8, u8, u8)) -> bool {
 }
 
 struct ColorBucket {
-    key: (u8, u8, u8),
+    rgb: (u8, u8, u8),
     count: u32,
-    r_sum: u64,
-    g_sum: u64,
-    b_sum: u64,
 }
 
-/// 纯函数：从顶栏条带的首尾采样行中提取占比最高的主背景 RGB，可排除已显示悬浮窗所在水平区间以防琥珀预警态污染。
+/// 纯函数：从顶栏条带的上中纯净采样行提取占比最高的精确 RGB 众数，可排除已显示悬浮窗所在水平区间以防琥珀预警态污染。
+/// 避开最底行擦边并取消粗粒度均值混桶，杜绝 1~3 色阶漂移导致的浅色长条矩形色差。
 pub fn detect_dominant_bg_rgb_excluding(
     bgra: &[u8],
     strip_x: i32,
@@ -192,8 +207,8 @@ pub fn detect_dominant_bg_rgb_excluding(
         return None;
     }
     let mut buckets: Vec<ColorBucket> = Vec::new();
-    let sample_rows: &[usize] = if strip_h >= 2 {
-        &[0, strip_h - 1]
+    let sample_rows: &[usize] = if strip_h >= 3 {
+        &[0, strip_h / 2]
     } else {
         &[0]
     };
@@ -208,30 +223,15 @@ pub fn detect_dominant_bg_rgb_excluding(
             let b = bgra[idx];
             let g = bgra[idx + 1];
             let r = bgra[idx + 2];
-            let key = (r >> 2, g >> 2, b >> 2);
-            if let Some(entry) = buckets.iter_mut().find(|e| e.key == key) {
+            let rgb = (r, g, b);
+            if let Some(entry) = buckets.iter_mut().find(|e| e.rgb == rgb) {
                 entry.count += 1;
-                entry.r_sum += r as u64;
-                entry.g_sum += g as u64;
-                entry.b_sum += b as u64;
             } else {
-                buckets.push(ColorBucket {
-                    key,
-                    count: 1,
-                    r_sum: r as u64,
-                    g_sum: g as u64,
-                    b_sum: b as u64,
-                });
+                buckets.push(ColorBucket { rgb, count: 1 });
             }
         }
     }
-    let best = buckets.into_iter().max_by_key(|e| e.count)?;
-    let cnt = best.count as u64;
-    Some((
-        (best.r_sum / cnt) as u8,
-        (best.g_sum / cnt) as u8,
-        (best.b_sum / cnt) as u8,
-    ))
+    buckets.into_iter().max_by_key(|e| e.count).map(|e| e.rgb)
 }
 
 #[cfg(test)]
@@ -243,7 +243,7 @@ pub fn detect_dominant_bg_rgb(bgra: &[u8], strip_w: usize, strip_h: usize) -> Op
 struct TopBarSubSpan {
     left: i32,
     right: i32,
-    is_three_dots: bool,
+    three_dots_center_row: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -260,17 +260,17 @@ fn check_three_dots_glyph(
     span_x: (i32, i32),
     scale: f64,
     bg_rgb: (u8, u8, u8),
-) -> bool {
+) -> Option<f64> {
     let (strip_w, strip_h) = strip_size;
     let (span_left, span_right) = span_x;
     let width_logical = ((span_right - span_left + 1) as f64) / scale;
     if !(1.0..=7.5).contains(&width_logical) || strip_h < 5 {
-        return false;
+        return None;
     }
     let col_start = (span_left - strip_x).max(0) as usize;
     let col_end = (span_right - strip_x).min(strip_w as i32 - 1) as usize;
     if col_start > col_end {
-        return false;
+        return None;
     }
 
     let mut peak_diff: u8 = 0;
@@ -298,13 +298,19 @@ fn check_three_dots_glyph(
     }
 
     if peak_diff < 36 {
-        return false;
+        return None;
     }
     let half_thresh = (peak_diff / 2).max(BG_COLOR_DIFF_THRESHOLD);
     let mut vertical_runs: usize = 0;
     let mut in_run = false;
-    for d in row_diffs {
+    let mut first_row: Option<usize> = None;
+    let mut last_row: usize = 0;
+    for (row, d) in row_diffs.into_iter().enumerate() {
         if d >= half_thresh {
+            if first_row.is_none() {
+                first_row = Some(row);
+            }
+            last_row = row;
             if !in_run {
                 vertical_runs += 1;
                 in_run = true;
@@ -313,18 +319,22 @@ fn check_three_dots_glyph(
             in_run = false;
         }
     }
-    (2..=4).contains(&vertical_runs)
+    if (2..=4).contains(&vertical_runs) {
+        first_row.map(|first| (first + last_row) as f64 / 2.0)
+    } else {
+        None
+    }
 }
 
-fn cluster_has_three_dots_toolbar(cluster: &TopBarCluster, scale: f64) -> bool {
+fn cluster_has_three_dots_toolbar(cluster: &TopBarCluster, scale: f64) -> Option<f64> {
     if cluster.spans.len() < 2 {
-        return false;
+        return None;
     }
     for j in 0..(cluster.spans.len() - 1) {
         let cur = cluster.spans[j];
-        if !cur.is_three_dots {
+        let Some(center_row) = cur.three_dots_center_row else {
             continue;
-        }
+        };
         if j > 0 {
             let prev = cluster.spans[j - 1];
             let gap_before = ((cur.left - prev.right - 1) as f64) / scale;
@@ -336,19 +346,20 @@ fn cluster_has_three_dots_toolbar(cluster: &TopBarCluster, scale: f64) -> bool {
         let gap_after = ((next.left - cur.right - 1) as f64) / scale;
         let next_w = ((next.right - next.left + 1) as f64) / scale;
         if (8.0..=35.0).contains(&gap_after) && next_w >= 6.0 {
-            return true;
+            return Some(center_row);
         }
     }
-    false
+    None
 }
 
-/// 纯函数：基于全宽顶栏第 2 行 BGRA 像素条带聚类，统一识别单栏与分栏下主对话栏的 `⋮` 锚点及可用空白宽度。
+/// 纯函数：基于新版单行顶栏（Row 1）全宽 BGRA 像素条带聚类，统一识别单栏与分栏/右侧辅助侧栏下主对话栏的 `⋮` 横向锚点、垂直中心与可用空白宽度。
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_top_bar_slot_from_strip(
     bgra: &[u8],
     strip_x: i32,
     strip_w: usize,
     strip_h: usize,
+    strip_top_offset_logical: f64,
     client_left: i32,
     client_width: i32,
     dpi: u32,
@@ -358,6 +369,9 @@ pub fn resolve_top_bar_slot_from_strip(
 ) -> TopBarProbeOutcome {
     let scale = (dpi.max(96) as f64) / 96.0;
     let client_right = client_left + client_width;
+    let default_top_offset = prev_slot
+        .map(|p| p.top_offset_logical)
+        .unwrap_or(TOP_BAR_OFFSET_Y_LOGICAL);
     let fallback_metrics = TopBarSlotMetrics {
         right_margin_logical: TOP_BAR_RIGHT_MARGIN_LOGICAL,
         available_width_logical: ((client_width as f64) / scale
@@ -366,6 +380,7 @@ pub fn resolve_top_bar_slot_from_strip(
             - LEFT_TITLE_GAP_LOGICAL)
             .max(0.0),
         split_anchored: false,
+        top_offset_logical: default_top_offset,
     };
     if strip_w == 0 || strip_h == 0 || bgra.len() < strip_w * strip_h * 4 {
         return TopBarProbeOutcome::Slot {
@@ -412,13 +427,13 @@ pub fn resolve_top_bar_slot_from_strip(
         }
     }
 
-    // 2. 按 36px 逻辑空白聚合为顶栏区域集群，并标注 `⋮` 候选子区间
+    // 2. 按 42px 逻辑空白聚合为顶栏区域集群，并标注 `⋮` 候选子区间及其纵向像素中心
     let mut clusters: Vec<TopBarCluster> = Vec::new();
     for (left, right) in raw_spans {
         let sub = TopBarSubSpan {
             left,
             right,
-            is_three_dots: check_three_dots_glyph(
+            three_dots_center_row: check_three_dots_glyph(
                 bgra,
                 strip_x,
                 (strip_w, strip_h),
@@ -441,38 +456,61 @@ pub fn resolve_top_bar_slot_from_strip(
         });
     }
 
-    // 3. 选择主对话栏左右边界（分栏时锁定中部 `⋮` 集群，单栏时锁定右端图标/更新按钮集群）
+    // 3. 选择主对话栏左右边界（分栏/辅助侧栏时锁定中部 `⋮ 📄` 集群，单栏时锁定右端 `⋮ 📄 ◫ — ❐ ×`/更新按钮集群）
     let min_left_safe_x = client_left + (TOP_BAR_LEFT_SAFE_LOGICAL * scale).round() as i32;
     let right_gap_px = (RIGHT_OBSTACLE_GAP_LOGICAL * scale).round() as i32;
     let left_gap_px = (LEFT_TITLE_GAP_LOGICAL * scale).round() as i32;
     let default_single_right_obs =
         client_right - (TOP_BAR_RIGHT_MARGIN_LOGICAL * scale).round() as i32 + right_gap_px;
-    let min_toolbar_x = client_left + (240.0 * scale).round() as i32;
-    let split_right_tail_px = (160.0 * scale).round() as i32;
+    let min_toolbar_x = client_left + (180.0 * scale).round() as i32;
+    let split_right_tail_px = (180.0 * scale).round() as i32;
 
-    let (left_obs, right_obs, split_anchored) = if clusters.is_empty() {
-        (min_left_safe_x, default_single_right_obs, false)
+    let (left_obs, right_obs, split_anchored, matched_dots_center_row) = if clusters.is_empty() {
+        (min_left_safe_x, default_single_right_obs, false, None)
     } else if clusters.len() == 1 {
         let c = &clusters[0];
-        if c.left >= min_toolbar_x
-            && (client_right - c.right) > split_right_tail_px
-            && cluster_has_three_dots_toolbar(c, scale)
-        {
-            (min_left_safe_x, c.left, true)
-        } else if c.left > client_left + client_width / 2 {
-            (min_left_safe_x, c.left.min(default_single_right_obs), false)
+        if c.left >= min_toolbar_x {
+            if let Some(dots_row) = cluster_has_three_dots_toolbar(c, scale) {
+                let is_split = (client_right - c.right) > split_right_tail_px;
+                (min_left_safe_x, c.left, is_split, Some(dots_row))
+            } else if c.left > client_left + client_width / 2 {
+                (
+                    min_left_safe_x,
+                    c.left.min(default_single_right_obs),
+                    false,
+                    None,
+                )
+            } else {
+                (
+                    c.right.max(min_left_safe_x),
+                    default_single_right_obs,
+                    false,
+                    None,
+                )
+            }
         } else {
-            (c.right.max(min_left_safe_x), default_single_right_obs, false)
+            (
+                c.right.max(min_left_safe_x),
+                default_single_right_obs,
+                false,
+                None,
+            )
         }
     } else {
-        let found_idx = clusters
-            .iter()
-            .position(|c| c.left >= min_toolbar_x && cluster_has_three_dots_toolbar(c, scale));
-        let target_idx = found_idx.unwrap_or(clusters.len() - 1);
+        let found = clusters.iter().enumerate().find_map(|(idx, c)| {
+            if c.left >= min_toolbar_x {
+                cluster_has_three_dots_toolbar(c, scale).map(|row| (idx, row))
+            } else {
+                None
+            }
+        });
+        let (target_idx, dots_row_opt) = match found {
+            Some((idx, row)) => (idx, Some(row)),
+            None => (clusters.len() - 1, None),
+        };
         let target = &clusters[target_idx];
-        let is_split = target_idx + 1 < clusters.len()
-            || (client_right - target.right) > split_right_tail_px;
-        let r_obs = if is_split {
+        let is_split = (client_right - target.right) > split_right_tail_px;
+        let r_obs = if dots_row_opt.is_some() || is_split {
             target.left
         } else {
             target.left.min(default_single_right_obs)
@@ -482,10 +520,11 @@ pub fn resolve_top_bar_slot_from_strip(
         } else {
             min_left_safe_x
         };
-        (l_obs, r_obs, is_split)
+        (l_obs, r_obs, is_split, dots_row_opt)
     };
+    let matched_three_dots = matched_dots_center_row.is_some();
 
-    // 4. 分栏锚定态下若掩码扫描未再见中部 `⋮`，先隐藏 1 拍做无遮挡重扫（防关闭分栏或快拖分栏线误跳）
+    // 4. 分栏锚定态下若掩码扫描未再见中部 `⋮`，先隐藏 1 拍做无遮挡重扫（防关闭右侧栏或快拖分栏线误跳）
     if visible_bar_span.is_some()
         && prev_slot.is_some_and(|p| p.split_anchored)
         && !split_anchored
@@ -510,7 +549,7 @@ pub fn resolve_top_bar_slot_from_strip(
         }
     }
 
-    let min_rm = if split_anchored {
+    let min_rm = if matched_three_dots || split_anchored {
         40.0
     } else {
         TOP_BAR_RIGHT_MARGIN_LOGICAL
@@ -522,12 +561,21 @@ pub fn resolve_top_bar_slot_from_strip(
     let available_width_logical = (((effective_bar_right - min_bar_left) as f64) / scale)
         .floor()
         .max(0.0);
+    let top_offset_logical = match matched_dots_center_row {
+        Some(center_row) => {
+            let dots_center_y_logical = strip_top_offset_logical + (center_row + 0.5) / scale;
+            let raw = dots_center_y_logical - BAR_OPTICAL_CENTER_OFFSET_LOGICAL;
+            ((raw * 2.0).round() / 2.0).clamp(3.0, 20.0)
+        }
+        None => default_top_offset,
+    };
 
     TopBarProbeOutcome::Slot {
         metrics: TopBarSlotMetrics {
             right_margin_logical,
             available_width_logical,
             split_anchored,
+            top_offset_logical,
         },
         bg_rgb,
         collided,
@@ -559,7 +607,6 @@ pub fn compute_tooltip_position(
 #[cfg(target_os = "windows")]
 mod win {
     use super::*;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::c_void;
     use std::mem;
     use std::ptr;
@@ -571,143 +618,93 @@ mod win {
     };
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetClientRect, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER, HWND_TOPMOST, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WS_EX_APPWINDOW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        GetClassNameW, GetClientRect, GetForegroundWindow, GetTopWindow, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, GWL_EXSTYLE, GW_HWNDNEXT, GW_OWNER, WS_EX_TRANSPARENT,
     };
 
     const CLR_INVALID: u32 = 0xFFFF_FFFF;
-    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-    const DWMWA_BORDER_COLOR: u32 = 34;
-    const DWMWCP_ROUND: u32 = 2;
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+    const DWMWA_CLOAKED: u32 = 14;
 
     #[link(name = "dwmapi")]
     extern "system" {
-        fn DwmSetWindowAttribute(
+        fn DwmGetWindowAttribute(
             hwnd: HWND,
             dw_attribute: u32,
-            pv_attribute: *const c_void,
+            pv_attribute: *mut c_void,
             cb_attribute: u32,
         ) -> i32;
     }
 
-    fn extract_hwnd(window: &slint::Window) -> Option<HWND> {
-        let binding = window.window_handle();
-        let handle = binding.window_handle().ok()?;
-        match handle.as_raw() {
-            RawWindowHandle::Win32(h) => Some(h.hwnd.get() as HWND),
-            _ => None,
+    #[inline]
+    fn rgb_close(a: (u8, u8, u8), b: (u8, u8, u8)) -> bool {
+        a.0.abs_diff(b.0)
+            .max(a.1.abs_diff(b.1))
+            .max(a.2.abs_diff(b.2))
+            <= 8
+    }
+
+    /// 轻量 3 点单像素中轴采样悬浮窗外缘紧邻顶栏处的真实背景 RGB（用于主题切换与窗口失焦变色实时零色差追色）
+    pub fn sample_top_bar_bg_rgb(
+        geom: TargetClientGeometry,
+        anchor: AnchorPlacement,
+    ) -> Option<(u8, u8, u8)> {
+        if geom.client_width < 8 || geom.client_height < 6 {
+            return None;
         }
-    }
+        let min_x = geom.client_left + 2;
+        let max_x = geom.client_left + geom.client_width - 3;
+        let sample_y = (anchor.y + anchor.height / 2).clamp(
+            geom.client_top + 1,
+            geom.client_top + geom.client_height - 2,
+        );
+        let candidates = [anchor.x - 4, anchor.x - 10, anchor.x + anchor.width + 4];
 
-    /// 为悬停提示气泡开启 Win11 原生平滑圆角、系统阴影与主题匹配的 1px 细边（Win10 安全无操作）
-    pub fn apply_tooltip_dwm_style(window: &slint::Window, dark_mode: bool) {
-        let Some(hwnd) = extract_hwnd(window) else {
-            return;
-        };
-        let corner = DWMWCP_ROUND;
-        // COLORREF 格式为 0x00BBGGRR：日间 #E4E4E7 / 夜间 #3F3F46
-        let border_color: u32 = if dark_mode { 0x0046_3F3F } else { 0x00E7_E4E4 };
-        unsafe {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&corner as *const u32).cast(),
-                mem::size_of::<u32>() as u32,
-            );
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_BORDER_COLOR,
-                (&border_color as *const u32).cast(),
-                mem::size_of::<u32>() as u32,
-            );
-        }
-    }
-
-    fn apply_ex_style(window: &slint::Window, click_through: bool) -> bool {
-        let Some(hwnd) = extract_hwnd(window) else {
-            return false;
-        };
-        unsafe {
-            let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            ex &= !(WS_EX_APPWINDOW as isize);
-            ex |= (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST) as isize;
-            if click_through {
-                ex |= WS_EX_TRANSPARENT as isize;
-            }
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
-        true
-    }
-
-    pub fn configure_floating_bar(window: &slint::Window) -> bool {
-        apply_ex_style(window, false)
-    }
-
-    pub fn configure_floating_tooltip(window: &slint::Window) -> bool {
-        apply_ex_style(window, true)
-    }
-
-    pub fn place_topmost_no_activate(window: &slint::Window, x: i32, y: i32, w: i32, h: i32) {
-        let Some(hwnd) = extract_hwnd(window) else {
-            return;
-        };
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
-    }
-
-    pub fn hide_without_activate(window: &slint::Window) {
-        if let Some(hwnd) = extract_hwnd(window) {
-            unsafe {
-                ShowWindow(hwnd, SW_HIDE);
-            }
-        } else {
-            let _ = window.hide();
-        }
-    }
-
-    /// 采样悬浮窗左缘外侧紧邻顶栏空白处的真实像素 RGB（自动兼容浅色 `#FAFAFA` 与任意官方深色主题）
-    pub fn sample_top_bar_bg_rgb(anchor: AnchorPlacement) -> Option<(u8, u8, u8)> {
-        let sample_x = anchor.x - 6;
-        let sample_y = anchor.y + 2;
         unsafe {
             let hdc = GetDC(ptr::null_mut());
             if hdc.is_null() {
                 return None;
             }
-            let colorref = GetPixel(hdc, sample_x, sample_y);
+            let mut samples: Vec<(u8, u8, u8)> = Vec::with_capacity(3);
+            for cx in candidates {
+                if cx < min_x || cx > max_x {
+                    continue;
+                }
+                let colorref = GetPixel(hdc, cx, sample_y);
+                if colorref == CLR_INVALID {
+                    continue;
+                }
+                let r = (colorref & 0xFF) as u8;
+                let g = ((colorref >> 8) & 0xFF) as u8;
+                let b = ((colorref >> 16) & 0xFF) as u8;
+                samples.push((r, g, b));
+            }
             ReleaseDC(ptr::null_mut(), hdc);
-            if colorref == CLR_INVALID {
+
+            if samples.is_empty() {
                 return None;
             }
-            let r = (colorref & 0xFF) as u8;
-            let g = ((colorref >> 8) & 0xFF) as u8;
-            let b = ((colorref >> 16) & 0xFF) as u8;
-            Some((r, g, b))
+            // 优先返回两点精确一致的原值 RGB，再回退近似匹配
+            for i in 0..samples.len() {
+                for j in (i + 1)..samples.len() {
+                    if samples[i] == samples[j] {
+                        return Some(samples[i]);
+                    }
+                }
+            }
+            for i in 0..samples.len() {
+                for j in (i + 1)..samples.len() {
+                    if rgb_close(samples[i], samples[j]) {
+                        return Some(samples[i]);
+                    }
+                }
+            }
+            Some(samples[0])
         }
     }
 
-    /// 通过单次 Win32 GDI `BitBlt` 扫描全宽顶栏第 2 行，统一识别单栏/分栏下的主对话栏 `⋮` 锚点与可用空白宽度
+    /// 通过单次 Win32 GDI `BitBlt` 扫描全宽单行顶栏（`y = 8..38px` 逻辑区间），统一识别单栏与分栏/右侧辅助侧栏下主对话栏 `⋮` 的横向锚点、垂直中心与可用空白宽度
     pub fn probe_top_bar_slot(
         geom: TargetClientGeometry,
         known_bg_rgb: Option<(u8, u8, u8)>,
@@ -715,19 +712,17 @@ mod win {
         prev_slot: Option<TopBarSlotMetrics>,
     ) -> Option<TopBarProbeOutcome> {
         let scale = (geom.dpi.max(96) as f64) / 96.0;
-        let offset_y = (TOP_BAR_OFFSET_Y_LOGICAL * scale).round() as i32;
-        let bar_h = (FLOATING_BAR_HEIGHT_LOGICAL * scale).round() as i32;
-        if geom.client_height < offset_y + bar_h + 16 {
+        let strip_top_px = (PROBE_STRIP_TOP_LOGICAL * scale).round() as i32;
+        let strip_h = (PROBE_STRIP_HEIGHT_LOGICAL * scale).round().max(12.0) as i32;
+        if geom.client_height < strip_top_px + strip_h + 12 {
             return None;
         }
-
-        let pad_y = (3.0 * scale).round() as i32;
-        let strip_y = geom.client_top + offset_y + pad_y;
-        let strip_h = (bar_h - pad_y * 2).max(8);
+        let strip_y = geom.client_top + strip_top_px;
+        let strip_top_offset_logical = (strip_top_px as f64) / scale;
 
         let client_right = geom.client_left + geom.client_width;
         let strip_x = geom.client_left + (8.0 * scale).round() as i32;
-        let scan_right = client_right - (10.0 * scale).round() as i32;
+        let scan_right = client_right - (8.0 * scale).round() as i32;
         let strip_w = scan_right - strip_x + 1;
         if strip_w < 24 || strip_h < 4 {
             return None;
@@ -807,6 +802,7 @@ mod win {
                         strip_x,
                         w_usize,
                         h_usize,
+                        strip_top_offset_logical,
                         geom.client_left,
                         geom.client_width,
                         geom.dpi,
@@ -890,11 +886,117 @@ mod win {
         }
     }
 
-    /// 探测当前前台是否为官方 Antigravity 主窗口（或其悬浮窗自身），若是则返回其客户区几何与 DPI
+    fn is_window_cloaked(hwnd: HWND) -> bool {
+        let mut cloaked: u32 = 0;
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                mem::size_of::<u32>() as u32,
+            )
+        };
+        hr == 0 && cloaked != 0
+    }
+
+    fn visible_window_bounds(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let dwm_ok = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut rect as *mut RECT).cast(),
+                mem::size_of::<RECT>() as u32,
+            ) == 0
+        };
+        if !dwm_ok && unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+            return None;
+        }
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return None;
+        }
+        Some((rect.left, rect.top, rect.right, rect.bottom))
+    }
+
+    fn is_visible_unminimized_antigravity(hwnd: HWND, antigravity_pids: &[u32]) -> bool {
+        if !is_antigravity_main_window(hwnd, antigravity_pids) {
+            return false;
+        }
+        unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && !is_window_cloaked(hwnd) }
+    }
+
+    fn find_topmost_visible_antigravity_window(antigravity_pids: &[u32]) -> Option<HWND> {
+        let mut cur = unsafe { GetTopWindow(ptr::null_mut()) };
+        let mut steps = 0usize;
+        while !cur.is_null() && steps < 256 {
+            if is_visible_unminimized_antigravity(cur, antigravity_pids) {
+                return Some(cur);
+            }
+            cur = unsafe { GetWindow(cur, GW_HWNDNEXT) };
+            steps += 1;
+        }
+        None
+    }
+
+    /// 沿 Win32 顶层 Z 序自顶向下检查：在 `target_hwnd` 之上是否存在其他可见实窗口遮挡了悬浮窗矩形
+    /// （跳过悬浮窗与气泡自身、Cloaked 隐藏幽灵窗以及 `WS_EX_TRANSPARENT` 鼠标穿透层）
+    pub fn is_rect_occluded_by_higher_window(
+        target_hwnd: isize,
+        anchor: AnchorPlacement,
+        bar_hwnd: Option<isize>,
+        tip_hwnd: Option<isize>,
+    ) -> bool {
+        if target_hwnd == 0 {
+            return true;
+        }
+        let target = target_hwnd as HWND;
+        let bar_hwnd = bar_hwnd.filter(|&h| h != 0).map(|h| h as HWND);
+        let tip_hwnd = tip_hwnd.filter(|&h| h != 0).map(|h| h as HWND);
+        let anchor_rect = (
+            anchor.x,
+            anchor.y,
+            anchor.x + anchor.width,
+            anchor.y + anchor.height,
+        );
+
+        let mut cur = unsafe { GetTopWindow(ptr::null_mut()) };
+        let mut steps = 0usize;
+        while !cur.is_null() && steps < 256 {
+            if cur == target {
+                return false;
+            }
+            if Some(cur) != bar_hwnd && Some(cur) != tip_hwnd {
+                let is_visible = unsafe { IsWindowVisible(cur) != 0 && IsIconic(cur) == 0 };
+                if is_visible && !is_window_cloaked(cur) {
+                    let ex = unsafe { GetWindowLongPtrW(cur, GWL_EXSTYLE) } as u32;
+                    let is_click_through = (ex & WS_EX_TRANSPARENT) != 0;
+                    if !is_click_through {
+                        if let Some(bounds) = visible_window_bounds(cur) {
+                            if rects_overlap(bounds, anchor_rect) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            cur = unsafe { GetWindow(cur, GW_HWNDNEXT) };
+            steps += 1;
+        }
+        false
+    }
+
+    /// 探测当前可见的官方 Antigravity 主窗口客户区几何与 DPI：
+    /// - 前台为 Antigravity 时立即锁定并标记 `is_foreground = true`；
+    /// - 打开 AgyKit 主窗口或切换其他窗口时，只要上次/最靠前的 Antigravity 主窗口仍可见且未最小化即持续追踪（配合 Z 序遮挡检测实现常驻不消失且不穿模）。
     pub fn resolve_foreground_antigravity_geometry(
         antigravity_pids: &[u32],
-        bar_window: Option<&slint::Window>,
-        tip_window: Option<&slint::Window>,
+        bar_hwnd: Option<isize>,
+        tip_hwnd: Option<isize>,
         last_antigravity_hwnd: &mut Option<isize>,
     ) -> Option<TargetClientGeometry> {
         if antigravity_pids.is_empty() {
@@ -902,26 +1004,29 @@ mod win {
             return None;
         }
         let fg = unsafe { GetForegroundWindow() };
-        if fg.is_null() {
-            return None;
-        }
+        let bar_hwnd = bar_hwnd.filter(|&h| h != 0).map(|h| h as HWND);
+        let tip_hwnd = tip_hwnd.filter(|&h| h != 0).map(|h| h as HWND);
 
-        let bar_hwnd = bar_window.and_then(extract_hwnd);
-        let tip_hwnd = tip_window.and_then(extract_hwnd);
-
-        let target_hwnd = if Some(fg) == bar_hwnd || Some(fg) == tip_hwnd {
-            let prev = (*last_antigravity_hwnd)? as HWND;
-            if !is_antigravity_main_window(prev, antigravity_pids) {
-                *last_antigravity_hwnd = None;
-                return None;
-            }
-            prev
-        } else {
-            if !is_antigravity_main_window(fg, antigravity_pids) {
-                return None;
-            }
+        let (target_hwnd, is_foreground) = if !fg.is_null()
+            && is_visible_unminimized_antigravity(fg, antigravity_pids)
+        {
             *last_antigravity_hwnd = Some(fg as isize);
-            fg
+            (fg, true)
+        } else if let Some(prev_raw) = *last_antigravity_hwnd {
+            let prev = prev_raw as HWND;
+            if is_visible_unminimized_antigravity(prev, antigravity_pids) {
+                let fg_is_bar = !fg.is_null() && (Some(fg) == bar_hwnd || Some(fg) == tip_hwnd);
+                (prev, fg_is_bar)
+            } else {
+                *last_antigravity_hwnd = None;
+                let found = find_topmost_visible_antigravity_window(antigravity_pids)?;
+                *last_antigravity_hwnd = Some(found as isize);
+                (found, false)
+            }
+        } else {
+            let found = find_topmost_visible_antigravity_window(antigravity_pids)?;
+            *last_antigravity_hwnd = Some(found as isize);
+            (found, false)
         };
 
         unsafe {
@@ -956,6 +1061,7 @@ mod win {
                 client_width,
                 client_height,
                 dpi,
+                is_foreground,
             })
         }
     }
@@ -978,18 +1084,10 @@ mod win {
 mod win {
     use super::*;
 
-    pub fn apply_tooltip_dwm_style(_window: &slint::Window, _dark_mode: bool) {}
-    pub fn configure_floating_bar(_window: &slint::Window) -> bool {
-        true
-    }
-    pub fn configure_floating_tooltip(_window: &slint::Window) -> bool {
-        true
-    }
-    pub fn place_topmost_no_activate(_window: &slint::Window, _x: i32, _y: i32, _w: i32, _h: i32) {}
-    pub fn hide_without_activate(window: &slint::Window) {
-        let _ = window.hide();
-    }
-    pub fn sample_top_bar_bg_rgb(_anchor: AnchorPlacement) -> Option<(u8, u8, u8)> {
+    pub fn sample_top_bar_bg_rgb(
+        _geom: TargetClientGeometry,
+        _anchor: AnchorPlacement,
+    ) -> Option<(u8, u8, u8)> {
         None
     }
     pub fn probe_top_bar_slot(
@@ -1000,10 +1098,18 @@ mod win {
     ) -> Option<TopBarProbeOutcome> {
         None
     }
+    pub fn is_rect_occluded_by_higher_window(
+        _target_hwnd: isize,
+        _anchor: AnchorPlacement,
+        _bar_hwnd: Option<isize>,
+        _tip_hwnd: Option<isize>,
+    ) -> bool {
+        false
+    }
     pub fn resolve_foreground_antigravity_geometry(
         _antigravity_pids: &[u32],
-        _bar_window: Option<&slint::Window>,
-        _tip_window: Option<&slint::Window>,
+        _bar_hwnd: Option<isize>,
+        _tip_hwnd: Option<isize>,
         _last_antigravity_hwnd: &mut Option<isize>,
     ) -> Option<TargetClientGeometry> {
         None
@@ -1014,8 +1120,7 @@ mod win {
 }
 
 pub use win::{
-    apply_tooltip_dwm_style, configure_floating_bar, configure_floating_tooltip,
-    hide_without_activate, place_topmost_no_activate, probe_top_bar_slot, read_window_title,
+    is_rect_occluded_by_higher_window, probe_top_bar_slot, read_window_title,
     resolve_foreground_antigravity_geometry, sample_top_bar_bg_rgb,
 };
 
@@ -1053,41 +1158,85 @@ mod tests {
         }
     }
 
-    #[test]
-    fn anchor_rect_aligns_right_on_100_and_125_and_150_dpi() {
-        // 100% DPI (96), 客户区 1280×800 从 (100, 50) 起，悬浮窗 260×28
-        let p100 = compute_top_bar_anchor_rect(100, 50, 1280, 800, 96, 260.0, 28.0).unwrap();
-        assert_eq!(p100.width, 260);
-        assert_eq!(p100.height, 28);
-        assert_eq!(p100.x, 100 + 1280 - 106 - 260);
-        assert_eq!(p100.y, 50 + 34);
+    fn paint_three_dots_at(
+        buf: &mut [u8],
+        strip_size: (usize, usize),
+        x_start: usize,
+        y_top: usize,
+        rgb: (u8, u8, u8),
+    ) {
+        // 绘出 3 个纵向分离的圆点（模拟官方 ⋮ 图标，总高 12px，中心位于 y_top + 5.5）
+        paint_rect(buf, strip_size, x_start..(x_start + 3), y_top..(y_top + 2), rgb);
+        paint_rect(
+            buf,
+            strip_size,
+            x_start..(x_start + 3),
+            (y_top + 5)..(y_top + 7),
+            rgb,
+        );
+        paint_rect(
+            buf,
+            strip_size,
+            x_start..(x_start + 3),
+            (y_top + 10)..(y_top + 12),
+            rgb,
+        );
+    }
 
-        // 125% DPI (120)
-        let p125 = compute_top_bar_anchor_rect(0, 0, 1600, 1000, 120, 260.0, 28.0).unwrap();
-        assert_eq!(p125.height, 35);
-        assert_eq!(p125.y, 42);
-
-        // 150% DPI (144)
-        let p150 = compute_top_bar_anchor_rect(0, 0, 1920, 1200, 144, 260.0, 28.0).unwrap();
-        assert_eq!(p150.width, 390);
-        assert_eq!(p150.height, 42);
-        assert_eq!(p150.x, 1920 - 159 - 390);
-        assert_eq!(p150.y, 50);
+    fn paint_three_dots(
+        buf: &mut [u8],
+        strip_size: (usize, usize),
+        x_start: usize,
+        rgb: (u8, u8, u8),
+    ) {
+        // 默认绘在 30px 条带中轴（y=10..22 -> center_row=15.5 -> 顶栏逻辑中心 8+16=24.0 -> top_offset=12.0）
+        paint_three_dots_at(buf, strip_size, x_start, 10, rgb);
     }
 
     #[test]
-    fn anchor_rect_respects_dynamic_right_margin() {
-        let p = compute_top_bar_anchor_rect_with_right_margin(
-            0, 0, 1280, 800, 96, 260.0, 28.0, 140.0,
+    fn anchor_rect_aligns_row1_across_100_125_150_dpi() {
+        // 100% DPI (96), 客户区 1280×800 从 (100, 50) 起，悬浮窗 200×26，默认 top=11.5 -> 12px
+        let p100 = compute_top_bar_anchor_rect(100, 50, 1280, 800, 96, 200.0, 26.0).unwrap();
+        assert_eq!(p100.width, 200);
+        assert_eq!(p100.height, 26);
+        assert_eq!(p100.x, 100 + 1280 - 186 - 200);
+        assert_eq!(p100.y, 50 + 12);
+
+        // 125% DPI (120): 11.5 * 1.25 = 14.375 -> 14px
+        let p125 = compute_top_bar_anchor_rect(0, 0, 1600, 1000, 120, 200.0, 26.0).unwrap();
+        assert_eq!(p125.height, 33);
+        assert_eq!(p125.y, 14);
+
+        // 150% DPI (144): 11.5 * 1.5 = 17.25 -> 17px
+        let p150 = compute_top_bar_anchor_rect(0, 0, 1920, 1200, 144, 200.0, 26.0).unwrap();
+        assert_eq!(p150.width, 300);
+        assert_eq!(p150.height, 39);
+        assert_eq!(p150.x, 1920 - 279 - 300);
+        assert_eq!(p150.y, 17);
+
+        // 窄单胶囊（52px）不被旧 72px 下限撑宽
+        let p_narrow = compute_top_bar_anchor_rect_with_right_margin(
+            0, 0, 1024, 600, 96, 52.0, 26.0, 186.0, 12.0,
         )
         .unwrap();
-        assert_eq!(p.x, 1280 - 140 - 260);
+        assert_eq!(p_narrow.width, 52);
+        assert_eq!(p_narrow.x, 1024 - 186 - 52);
     }
 
     #[test]
-    fn anchor_rect_hides_when_window_too_narrow() {
-        assert!(compute_top_bar_anchor_rect(0, 0, 360, 600, 96, 260.0, 28.0).is_none());
-        assert!(compute_top_bar_anchor_rect(0, 0, 1200, 60, 96, 260.0, 28.0).is_none());
+    fn anchor_rect_respects_dynamic_right_margin_and_top_offset() {
+        let p = compute_top_bar_anchor_rect_with_right_margin(
+            0, 0, 1280, 800, 96, 200.0, 26.0, 558.0, 11.5,
+        )
+        .unwrap();
+        assert_eq!(p.x, 1280 - 558 - 200);
+        assert_eq!(p.y, 12);
+    }
+
+    #[test]
+    fn anchor_rect_hides_when_window_too_narrow_or_short() {
+        assert!(compute_top_bar_anchor_rect(0, 0, 390, 600, 96, 200.0, 26.0).is_none());
+        assert!(compute_top_bar_anchor_rect(0, 0, 1200, 48, 96, 200.0, 26.0).is_none());
     }
 
     #[test]
@@ -1102,52 +1251,157 @@ mod tests {
     fn tooltip_position_centers_under_anchor_and_clamps() {
         let bar = AnchorPlacement {
             x: 800,
-            y: 84,
-            width: 280,
-            height: 28,
+            y: 12,
+            width: 200,
+            height: 26,
             scale_milli: 1000,
         };
-        let (tx, ty, tw, th) = compute_tooltip_position(bar, 140.0, 80.0);
-        assert_eq!((tx, ty, tw, th), (900, 118, 80, 26));
-    }
-
-    fn paint_three_dots(buf: &mut [u8], strip_size: (usize, usize), x_start: usize, rgb: (u8, u8, u8)) {
-        // 绘出 3 个纵向分离的圆点（模拟官方 ⋮ 图标）
-        paint_rect(buf, strip_size, x_start..(x_start + 3), 4..6, rgb);
-        paint_rect(buf, strip_size, x_start..(x_start + 3), 9..11, rgb);
-        paint_rect(buf, strip_size, x_start..(x_start + 3), 14..16, rgb);
+        let (tx, ty, tw, th) = compute_tooltip_position(bar, 100.0, 80.0);
+        assert_eq!((tx, ty, tw, th), (860, 44, 80, 26));
     }
 
     #[test]
-    fn dynamic_margin_detects_update_pill_on_unobstructed_scan() {
-        // 100% DPI，客户区 0..1000，深色顶栏
-        let bg = (18, 17, 19);
-        let blue = (43, 117, 225);
-        let icon = (188, 191, 197);
+    fn single_pane_row1_anchors_ten_px_left_of_three_dots_and_locks_vertical_center() {
+        // 场景 1：单栏 44px 顶栏常规 6 图标 [⋮ 📄 ◫ — ❐ ×]（客户区 0..1024，条带 y=8..38）
+        let bg = (250, 250, 250);
+        let icon = (75, 75, 80);
         let strip_x = 8;
-        let strip_w = 982;
-        let strip_h = 20;
+        let strip_w = 1008; // x = 8..1015
+        let strip_h = 30;
         let mut buf = make_bgra_strip(strip_w, strip_h, bg);
 
-        // 左侧导航与标题 (x=16..220)
-        paint_rect(&mut buf, (strip_w, strip_h), 8..212, 5..15, icon);
-        // 右侧 Update 按钮 (x=876..956) 与 ⋮ (x=978..981)
-        paint_rect(&mut buf, (strip_w, strip_h), 868..948, 2..18, blue);
-        paint_three_dots(&mut buf, (strip_w, strip_h), 970, icon);
+        // 左侧面包屑 x = 16..140
+        paint_rect(&mut buf, (strip_w, strip_h), 8..132, 10..20, icon);
+        // 右侧 [⋮ 📄 ◫ — ❐ ×]，⋮ 位于 x = 840..842（y=10..22 -> 逻辑中心 24.0 -> top_offset=12.0）
+        paint_three_dots(&mut buf, (strip_w, strip_h), 832, icon);
+        paint_rect(&mut buf, (strip_w, strip_h), 852..862, 10..22, icon); // 📄
+        paint_rect(&mut buf, (strip_w, strip_h), 878..888, 10..22, icon); // ◫
+        paint_rect(&mut buf, (strip_w, strip_h), 914..924, 15..17, icon); // —
+        paint_rect(&mut buf, (strip_w, strip_h), 960..970, 11..21, icon); // ❐
+        paint_rect(&mut buf, (strip_w, strip_h), 1000..1008, 11..21, icon); // ×
 
         assert_eq!(detect_dominant_bg_rgb(&buf, strip_w, strip_h), Some(bg));
 
-        let outcome = resolve_top_bar_slot_from_strip(
-            &buf, strip_x, strip_w, strip_h, 0, 1000, 96, bg, None, None,
+        let out1 = resolve_top_bar_slot_from_strip(
+            &buf,
+            strip_x,
+            strip_w,
+            strip_h,
+            PROBE_STRIP_TOP_LOGICAL,
+            0,
+            1024,
+            96,
+            bg,
+            None,
+            None,
         );
-        // Update 左缘在 x=876（距右缘 124px），加上 10px 间距 = 134px；左标题右缘 219，加 12px = 231，可用宽度 = 866 - 231 = 635
         assert_eq!(
-            outcome,
+            out1,
             TopBarProbeOutcome::Slot {
                 metrics: TopBarSlotMetrics {
-                    right_margin_logical: 134.0,
-                    available_width_logical: 635.0,
+                    right_margin_logical: 194.0,
+                    available_width_logical: 679.0,
                     split_anchored: false,
+                    top_offset_logical: 12.0,
+                },
+                bg_rgb: bg,
+                collided: false,
+            }
+        );
+
+        // 场景 2：单栏出现蓝色 Update 胶囊于 ⋮ 左侧（x = 748..820）
+        let blue = (43, 117, 225);
+        paint_rect(&mut buf, (strip_w, strip_h), 740..812, 8..24, blue);
+        let out2 = resolve_top_bar_slot_from_strip(
+            &buf,
+            strip_x,
+            strip_w,
+            strip_h,
+            PROBE_STRIP_TOP_LOGICAL,
+            0,
+            1024,
+            96,
+            bg,
+            None,
+            None,
+        );
+        assert_eq!(
+            out2,
+            TopBarProbeOutcome::Slot {
+                metrics: TopBarSlotMetrics {
+                    right_margin_logical: 286.0,
+                    available_width_logical: 587.0,
+                    split_anchored: false,
+                    top_offset_logical: 12.0,
+                },
+                bg_rgb: bg,
+                collided: false,
+            }
+        );
+
+        // 场景 3：验证较矮顶栏（⋮ 位于 y_top=4..16，逻辑中心 18.0）时动态锁定 top_offset = 6.0
+        let mut buf_compact = make_bgra_strip(strip_w, strip_h, bg);
+        paint_rect(&mut buf_compact, (strip_w, strip_h), 8..132, 4..14, icon);
+        paint_three_dots_at(&mut buf_compact, (strip_w, strip_h), 832, 4, icon);
+        paint_rect(&mut buf_compact, (strip_w, strip_h), 852..862, 4..16, icon);
+        let out3 = resolve_top_bar_slot_from_strip(
+            &buf_compact,
+            strip_x,
+            strip_w,
+            strip_h,
+            PROBE_STRIP_TOP_LOGICAL,
+            0,
+            1024,
+            96,
+            bg,
+            None,
+            None,
+        );
+        match out3 {
+            TopBarProbeOutcome::Slot { metrics, .. } => {
+                assert_eq!(metrics.top_offset_logical, 6.0);
+            }
+            _ => panic!("expected Slot"),
+        }
+    }
+
+    #[test]
+    fn aux_right_pane_and_left_sidebar_anchors_left_of_middle_three_dots() {
+        // 还原真实 4 集群布局：[左侧栏 A ◧ ← → 🔍] + [面包屑 AgyKit/1.3] + [中部 ⋮ 📄] + [最右 ⛶ ◨ — ❐ ×]
+        let bg = (250, 250, 250);
+        let icon = (75, 75, 80);
+        let strip_x = 8;
+        let strip_w = 1008; // x = 8..1015, client_width = 1024
+        let strip_h = 30;
+        let mut buf = make_bgra_strip(strip_w, strip_h, bg);
+
+        paint_rect(&mut buf, (strip_w, strip_h), 2..98, 10..22, icon);
+        paint_rect(&mut buf, (strip_w, strip_h), 160..208, 10..20, icon);
+        paint_three_dots(&mut buf, (strip_w, strip_h), 468, icon);
+        paint_rect(&mut buf, (strip_w, strip_h), 485..493, 10..22, icon);
+        paint_rect(&mut buf, (strip_w, strip_h), 920..1006, 10..22, icon);
+
+        let out = resolve_top_bar_slot_from_strip(
+            &buf,
+            strip_x,
+            strip_w,
+            strip_h,
+            PROBE_STRIP_TOP_LOGICAL,
+            0,
+            1024,
+            96,
+            bg,
+            None,
+            None,
+        );
+        assert_eq!(
+            out,
+            TopBarProbeOutcome::Slot {
+                metrics: TopBarSlotMetrics {
+                    right_margin_logical: 558.0,
+                    available_width_logical: 239.0,
+                    split_anchored: true,
+                    top_offset_logical: 12.0,
                 },
                 bg_rgb: bg,
                 collided: false,
@@ -1156,131 +1410,36 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_margin_keeps_default_for_standard_three_icons() {
-        let bg = (250, 250, 250);
-        let icon = (80, 80, 85);
-        let strip_x = 8;
-        let strip_w = 982;
-        let strip_h = 20;
-        let mut buf = make_bgra_strip(strip_w, strip_h, bg);
-
-        // 左侧标题 (x=16..180)
-        paint_rect(&mut buf, (strip_w, strip_h), 8..172, 5..15, icon);
-        // 常规 3 图标占据 x=906..982（距右缘 94px，加 10px = 104px <= 默认 106px）
-        paint_three_dots(&mut buf, (strip_w, strip_h), 898, icon);
-        paint_rect(&mut buf, (strip_w, strip_h), 920..932, 4..16, icon);
-        paint_rect(&mut buf, (strip_w, strip_h), 962..974, 4..16, icon);
-
-        let outcome = resolve_top_bar_slot_from_strip(
-            &buf, strip_x, strip_w, strip_h, 0, 1000, 96, bg, None, None,
-        );
-        match outcome {
-            TopBarProbeOutcome::Slot {
-                metrics, collided, ..
-            } => {
-                assert!(!metrics.split_anchored);
-                assert_eq!(metrics.right_margin_logical, TOP_BAR_RIGHT_MARGIN_LOGICAL);
-                assert!(!collided);
-            }
-            _ => panic!("expected Slot"),
-        }
-    }
-
-    #[test]
-    fn split_pane_anchors_left_of_middle_three_dots_with_and_without_right_tabs() {
+    fn closing_right_pane_triggers_unobstructed_reprobe() {
         let bg = (250, 250, 250);
         let icon = (75, 75, 80);
         let strip_x = 8;
-        let strip_w = 1006; // x = 8..1014, client_width = 1024
-        let strip_h = 20;
-
-        // 场景 A：右侧分栏带 Swarm / Compact Tab（对应截图 1）
-        let mut buf_tabs = make_bgra_strip(strip_w, strip_h, bg);
-        paint_rect(&mut buf_tabs, (strip_w, strip_h), 3..197, 5..15, icon); // 标题 x=11..204
-        paint_three_dots(&mut buf_tabs, (strip_w, strip_h), 447, icon); // ⋮ x=455..457
-        paint_rect(&mut buf_tabs, (strip_w, strip_h), 464..474, 4..16, icon); // [📄] x=472..481
-        paint_rect(&mut buf_tabs, (strip_w, strip_h), 490..740, 5..15, icon); // Swarm / Compact tabs
-        paint_rect(&mut buf_tabs, (strip_w, strip_h), 973..982, 4..16, icon); // [⛶]
-        paint_rect(&mut buf_tabs, (strip_w, strip_h), 993..1002, 4..16, icon); // [◨]
-
-        let out_tabs = resolve_top_bar_slot_from_strip(
-            &buf_tabs, strip_x, strip_w, strip_h, 0, 1024, 96, bg, None, None,
-        );
-        match out_tabs {
-            TopBarProbeOutcome::Slot {
-                metrics, collided, ..
-            } => {
-                assert!(metrics.split_anchored);
-                // ⋮ 左缘 x=455 -> bar_right=445 -> right_margin = 1024 - 445 = 579
-                assert_eq!(metrics.right_margin_logical, 579.0);
-                // 标题右缘 x=204 -> min_bar_left=216 -> avail = 445 - 216 = 229
-                assert_eq!(metrics.available_width_logical, 229.0);
-                assert!(!collided);
-            }
-            _ => panic!("expected split Slot"),
-        }
-
-        // 场景 B：右侧分栏为空白顶栏（对应截图 2）
-        let mut buf_empty_right = make_bgra_strip(strip_w, strip_h, bg);
-        paint_rect(&mut buf_empty_right, (strip_w, strip_h), 7..94, 5..15, icon); // 标题 x=15..101 (min_left_safe=120)
-        paint_three_dots(&mut buf_empty_right, (strip_w, strip_h), 444, icon); // ⋮ x=452..454
-        paint_rect(&mut buf_empty_right, (strip_w, strip_h), 464..475, 4..16, icon); // [📄] x=472..482
-        paint_rect(&mut buf_empty_right, (strip_w, strip_h), 966..976, 4..16, icon); // [⛶]
-        paint_rect(&mut buf_empty_right, (strip_w, strip_h), 989..1000, 4..16, icon); // [◨]
-
-        let out_empty = resolve_top_bar_slot_from_strip(
-            &buf_empty_right,
-            strip_x,
-            strip_w,
-            strip_h,
-            0,
-            1024,
-            96,
-            bg,
-            None,
-            None,
-        );
-        match out_empty {
-            TopBarProbeOutcome::Slot { metrics, .. } => {
-                assert!(metrics.split_anchored);
-                // ⋮ 左缘 x=452 -> bar_right=442 -> right_margin = 1024 - 442 = 582
-                assert_eq!(metrics.right_margin_logical, 582.0);
-                // left_obs = max(101, 120) = 120 -> min_bar_left = 132 -> avail = 442 - 132 = 310
-                assert_eq!(metrics.available_width_logical, 310.0);
-            }
-            _ => panic!("expected split Slot for empty right pane"),
-        }
-    }
-
-    #[test]
-    fn split_pane_requests_unobstructed_reprobe_when_middle_anchor_disappears_while_visible() {
-        let bg = (250, 250, 250);
-        let icon = (75, 75, 80);
-        let strip_x = 8;
-        let strip_w = 1006;
-        let strip_h = 20;
+        let strip_w = 1008;
+        let strip_h = 30;
         let mut buf = make_bgra_strip(strip_w, strip_h, bg);
-        paint_rect(&mut buf, (strip_w, strip_h), 7..160, 5..15, icon);
-        // 仅最右侧存在常规图标，中部 ⋮ 不见了（可能关闭分栏，也可能快拖进了悬浮窗掩码区）
-        paint_three_dots(&mut buf, (strip_w, strip_h), 920, icon);
-        paint_rect(&mut buf, (strip_w, strip_h), 942..954, 4..16, icon);
-        paint_rect(&mut buf, (strip_w, strip_h), 986..998, 4..16, icon);
+
+        paint_rect(&mut buf, (strip_w, strip_h), 8..132, 10..20, icon);
+        paint_three_dots(&mut buf, (strip_w, strip_h), 832, icon);
+        paint_rect(&mut buf, (strip_w, strip_h), 852..862, 10..22, icon);
+        paint_rect(&mut buf, (strip_w, strip_h), 960..1006, 10..22, icon);
 
         let prev = TopBarSlotMetrics {
-            right_margin_logical: 580.0,
-            available_width_logical: 240.0,
+            right_margin_logical: 558.0,
+            available_width_logical: 239.0,
             split_anchored: true,
+            top_offset_logical: 12.0,
         };
         let out = resolve_top_bar_slot_from_strip(
             &buf,
             strip_x,
             strip_w,
             strip_h,
+            PROBE_STRIP_TOP_LOGICAL,
             0,
             1024,
             96,
             bg,
-            Some((220, 444)),
+            Some((236, 466)),
             Some(prev),
         );
         assert_eq!(out, TopBarProbeOutcome::NeedsUnobstructedReprobe);
@@ -1292,29 +1451,32 @@ mod tests {
         let blue = (43, 117, 225);
         let icon = (188, 191, 197);
         let strip_x = 8;
-        let strip_w = 982;
-        let strip_h = 20;
+        let strip_w = 1008;
+        let strip_h = 30;
 
-        // 悬浮窗在 [580..894]，Update 按钮突然出现紧贴 bar_right=894（x=896..958）
         let mut buf = make_bgra_strip(strip_w, strip_h, bg);
-        paint_rect(&mut buf, (strip_w, strip_h), 8..180, 5..15, icon);
-        paint_rect(&mut buf, (strip_w, strip_h), 888..950, 2..18, blue);
-        paint_three_dots(&mut buf, (strip_w, strip_h), 970, icon);
+        paint_rect(&mut buf, (strip_w, strip_h), 8..180, 10..20, icon);
+        paint_rect(&mut buf, (strip_w, strip_h), 824..888, 8..24, blue);
+        paint_three_dots(&mut buf, (strip_w, strip_h), 902, icon);
+        paint_rect(&mut buf, (strip_w, strip_h), 920..930, 10..22, icon);
+        paint_rect(&mut buf, (strip_w, strip_h), 955..1006, 10..22, icon);
 
         let out = resolve_top_bar_slot_from_strip(
             &buf,
             strip_x,
             strip_w,
             strip_h,
+            PROBE_STRIP_TOP_LOGICAL,
             0,
-            1000,
+            1024,
             96,
             bg,
-            Some((580, 894)),
+            Some((600, 830)),
             Some(TopBarSlotMetrics {
-                right_margin_logical: 106.0,
+                right_margin_logical: 194.0,
                 available_width_logical: 600.0,
                 split_anchored: false,
+                top_offset_logical: 12.0,
             }),
         );
         match out {
@@ -1322,42 +1484,42 @@ mod tests {
                 metrics, collided, ..
             } => {
                 assert!(collided);
-                // bar_right=894 退让 48px -> 846 -> right_margin = 1000 - 846 = 154
-                assert_eq!(metrics.right_margin_logical, 154.0);
+                assert_eq!(metrics.right_margin_logical, 242.0);
             }
             _ => panic!("expected Slot with collision"),
         }
     }
 
     #[test]
-    fn opening_split_pane_while_bar_visible_on_right_jumps_directly_in_one_frame() {
+    fn opening_right_pane_while_bar_visible_on_right_jumps_directly_in_one_frame() {
         let bg = (250, 250, 250);
         let icon = (75, 75, 80);
         let strip_x = 8;
-        let strip_w = 1006; // x = 8..1014, client_width = 1024
-        let strip_h = 20;
+        let strip_w = 1008;
+        let strip_h = 30;
         let mut buf = make_bgra_strip(strip_w, strip_h, bg);
-        paint_rect(&mut buf, (strip_w, strip_h), 3..197, 5..15, icon); // 标题 x=11..204
-        paint_three_dots(&mut buf, (strip_w, strip_h), 447, icon); // 左侧主栏 ⋮ x=455..457
-        paint_rect(&mut buf, (strip_w, strip_h), 464..474, 4..16, icon);
-        paint_rect(&mut buf, (strip_w, strip_h), 973..982, 4..16, icon);
-        paint_rect(&mut buf, (strip_w, strip_h), 993..1002, 4..16, icon);
 
-        // 原单栏悬浮窗正位于右侧 [658..918]，不应将远在 x=455 的新 ⋮ 误判为右侧碰撞退让
+        paint_rect(&mut buf, (strip_w, strip_h), 160..208, 10..20, icon);
+        paint_three_dots(&mut buf, (strip_w, strip_h), 468, icon);
+        paint_rect(&mut buf, (strip_w, strip_h), 485..493, 10..22, icon);
+        paint_rect(&mut buf, (strip_w, strip_h), 920..1006, 10..22, icon);
+
         let out = resolve_top_bar_slot_from_strip(
             &buf,
             strip_x,
             strip_w,
             strip_h,
+            PROBE_STRIP_TOP_LOGICAL,
             0,
             1024,
             96,
             bg,
-            Some((658, 918)),
+            Some((600, 830)),
             Some(TopBarSlotMetrics {
-                right_margin_logical: 106.0,
-                available_width_logical: 700.0,
+                right_margin_logical: 194.0,
+                available_width_logical: 600.0,
                 split_anchored: false,
+                top_offset_logical: 12.0,
             }),
         );
         match out {
@@ -1366,8 +1528,7 @@ mod tests {
             } => {
                 assert!(metrics.split_anchored);
                 assert!(!collided);
-                // 第 1 帧一步到位跳至 x=445（right_margin = 1024 - 445 = 579），绝非 918 - 48 = 870
-                assert_eq!(metrics.right_margin_logical, 579.0);
+                assert_eq!(metrics.right_margin_logical, 558.0);
             }
             _ => panic!("expected direct split jump Slot"),
         }
@@ -1375,20 +1536,43 @@ mod tests {
 
     #[test]
     fn select_compact_level_downgrades_immediately_and_upgrades_with_hysteresis() {
-        let tiers = [320.0, 220.0, 140.0, 90.0];
-        // 空间充足 -> 全量 0 级
-        assert_eq!(select_compact_level(340.0, 0, tiers), Some((0, 320.0)));
-        // 缩窄到 250 -> 立刻降级到 1 级（4 项）
-        assert_eq!(select_compact_level(250.0, 0, tiers), Some((1, 220.0)));
-        // 缩窄到 180 -> 降级到 2 级（3 项）
-        assert_eq!(select_compact_level(180.0, 1, tiers), Some((2, 140.0)));
-        // 缩窄到 100 -> 降级到 3 级（2 项）
-        assert_eq!(select_compact_level(100.0, 2, tiers), Some((3, 90.0)));
-        // 极窄 80 -> 隐藏
-        assert_eq!(select_compact_level(80.0, 3, tiers), None);
-        // 升级滞回：当前 1 级，空间仅恢复到 326（< 320 + 12 = 332）时不升回 0 级
-        assert_eq!(select_compact_level(326.0, 1, tiers), Some((1, 220.0)));
-        // 空间达到 332（>= 320 + 12）时平稳升回 0 级
-        assert_eq!(select_compact_level(332.0, 1, tiers), Some((0, 320.0)));
+        let tiers = [202.0, 168.0, 96.0, 52.0];
+        assert_eq!(select_compact_level(210.0, 0, tiers), Some((0, 202.0)));
+        assert_eq!(select_compact_level(180.0, 0, tiers), Some((1, 168.0)));
+        assert_eq!(select_compact_level(120.0, 1, tiers), Some((2, 96.0)));
+        assert_eq!(select_compact_level(60.0, 2, tiers), Some((3, 52.0)));
+        assert_eq!(select_compact_level(40.0, 3, tiers), None);
+        assert_eq!(select_compact_level(208.0, 1, tiers), Some((1, 168.0)));
+        assert_eq!(select_compact_level(214.0, 1, tiers), Some((0, 202.0)));
+    }
+
+    #[test]
+    fn rects_overlap_detects_intersection_and_ignores_touching_edges() {
+        let bar = (800, 12, 1020, 38);
+        assert!(rects_overlap((750, 0, 900, 500), bar));
+        assert!(rects_overlap((900, 20, 1200, 400), bar));
+        // 居中打开的主窗口（y 从 140 开始）完全不遮挡顶栏 y=12..38
+        assert!(!rects_overlap((400, 140, 1200, 760), bar));
+        // 紧贴边界不构成重叠
+        assert!(!rects_overlap((800, 38, 1020, 400), bar));
+        assert!(!rects_overlap((1020, 0, 1300, 100), bar));
+    }
+
+    #[test]
+    fn detect_dominant_bg_rgb_keeps_exact_mode_without_averaging_drift() {
+        let strip_w = 100usize;
+        let strip_h = 30usize;
+        let true_bg = (250u8, 250u8, 250u8);
+        let mut buf = make_bgra_strip(strip_w, strip_h, true_bg);
+        // 在上中行混入 20% 相邻 2 色阶抗锯齿噪点，并在最底行填涂异色模拟下方卡片阴影
+        paint_rect(&mut buf, (strip_w, strip_h), 0..20, 0..strip_h, (248, 248, 248));
+        paint_rect(
+            &mut buf,
+            (strip_w, strip_h),
+            0..strip_w,
+            (strip_h - 1)..strip_h,
+            (236, 236, 236),
+        );
+        assert_eq!(detect_dominant_bg_rgb(&buf, strip_w, strip_h), Some(true_bg));
     }
 }

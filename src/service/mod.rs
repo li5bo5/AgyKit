@@ -13,12 +13,51 @@ use tokio::runtime::Runtime;
 
 static GLOBAL_RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static NATIVE_LOGIN_CANCEL: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
+static LAST_ACCOUNT_SWITCH_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+const ACCOUNT_SWITCH_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// 计算全渠道统一切号冷却剩余秒数（`None` 表示当前允许切号）
+fn compute_switch_cooldown_remaining_secs(
+    last_switch: Option<Instant>,
+    now: Instant,
+    cooldown: Duration,
+) -> Option<u64> {
+    let elapsed = now.saturating_duration_since(last_switch?);
+    if elapsed >= cooldown {
+        return None;
+    }
+    let rem = cooldown - elapsed;
+    let secs = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+    Some(secs.max(1))
+}
+
+/// 查询当前全渠道切号 60 秒冷却剩余秒数（供自动切号、Telegram 与主窗口共用）
+pub fn account_switch_cooldown_remaining_secs() -> Option<u64> {
+    let guard = LAST_ACCOUNT_SWITCH_AT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()?;
+    compute_switch_cooldown_remaining_secs(*guard, Instant::now(), ACCOUNT_SWITCH_COOLDOWN)
+}
+
+/// 原子校验并锁定全渠道 60 秒切号冷却窗口（1 分钟内严禁连续切号）
+fn try_reserve_account_switch_cooldown() -> Result<(), u64> {
+    let lock = LAST_ACCOUNT_SWITCH_AT.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if let Some(rem) = compute_switch_cooldown_remaining_secs(*guard, now, ACCOUNT_SWITCH_COOLDOWN)
+    {
+        return Err(rem);
+    }
+    *guard = Some(now);
+    Ok(())
+}
 
 /// 切号触发来源（用于全场景日志与 Telegram 切号结果通知）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchTriggerSource {
     MainUi,
-    Hook,
     Telegram,
     AutoRotate,
 }
@@ -27,13 +66,12 @@ impl SwitchTriggerSource {
     pub fn label(self) -> &'static str {
         match self {
             Self::MainUi => "主窗口手动",
-            Self::Hook => "本地 /acc",
             Self::Telegram => "Telegram 远程",
             Self::AutoRotate => "余额归零自动",
         }
     }
 
-    /// 本地手动切号（主窗口按钮与本地 `/acc`）保持静默不推送 TG；仅远程 TG 与自动切号发送通知
+    /// 本地主窗口手动切号保持静默不推送 TG；仅远程 TG 与自动切号发送通知
     pub fn should_notify_telegram(self) -> bool {
         matches!(self, Self::Telegram | Self::AutoRotate)
     }
@@ -228,9 +266,30 @@ pub async fn perform_switch_account_internal(
     trigger_source: SwitchTriggerSource,
 ) -> Result<models::Account, String> {
     let switch_t0 = Instant::now();
+    if trigger_source != SwitchTriggerSource::AutoRotate {
+        antigravity_capsule::abort_pending_auto_rotate_silent();
+    }
     let _permit =
         modules::account::try_begin_antigravity_switch(&modules::account::ANTIGRAVITY_SWITCH_GATE)
             .map_err(|_| "正在切换账号或原生登录中，请稍候...".to_string())?;
+
+    if let Some(rem_secs) = account_switch_cooldown_remaining_secs() {
+        let msg = format!(
+            "切号冷却中（1 分钟内禁止连续切号），请在 {} 秒后再试",
+            rem_secs
+        );
+        modules::logger::log_info(&format!(
+            "[Switch] 拦截连续切号: source={}, target_id={}, remaining={}s",
+            trigger_source.label(),
+            account_id,
+            rem_secs
+        ));
+        if trigger_source == SwitchTriggerSource::Telegram {
+            notify_switch_telegram(trigger_source, format!("⏳ {}", msg));
+        }
+        return Err(msg);
+    }
+
     antigravity_capsule::wake_capsule_now();
 
     let account = match modules::account::prepare_account_for_injection(&account_id).await {
@@ -243,6 +302,17 @@ pub async fn perform_switch_account_internal(
             return Err(err);
         }
     };
+
+    if let Err(rem_secs) = try_reserve_account_switch_cooldown() {
+        let msg = format!(
+            "切号冷却中（1 分钟内禁止连续切号），请在 {} 秒后再试",
+            rem_secs
+        );
+        if trigger_source == SwitchTriggerSource::Telegram {
+            notify_switch_telegram(trigger_source, format!("⏳ {}", msg));
+        }
+        return Err(msg);
+    }
     let previous_current_id = tokio::task::spawn_blocking(modules::get_current_account_id)
         .await
         .ok()
@@ -487,25 +557,6 @@ pub async fn switch_account(account_id: String) -> Result<models::Account, Strin
         perform_switch_account_internal(account_id, SwitchTriggerSource::MainUi).await?;
     events::emit(AppEvent::AccountsChanged);
     Ok(switched)
-}
-
-pub fn spawn_delayed_cli_account_switch(account_id: String) {
-    spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        modules::logger::log_info(&format!(
-            "[AgyCommand] 收到命令行切号指令，开始执行纯本地快照切号: account_id={}",
-            account_id
-        ));
-        match perform_switch_account_internal(account_id, SwitchTriggerSource::Hook).await {
-            Ok(acc) => {
-                modules::logger::log_info(&format!("[AgyCommand] 命令行切号完成: {}", acc.email));
-                events::emit(AppEvent::AccountsChanged);
-            }
-            Err(err) => {
-                modules::logger::log_warn(&format!("[AgyCommand] 命令行切号失败: {}", err));
-            }
-        }
-    });
 }
 
 pub fn list_accounts_sync() -> Result<Vec<models::Account>, String> {
@@ -981,17 +1032,11 @@ pub async fn save_app_settings(
         .await
         .map_err(|e| format!("写入配置文件任务失败: {}", e))??;
 
-    if prev.hook_account_enabled != saved.hook_account_enabled {
-        let hook_enabled = saved.hook_account_enabled;
-        tokio::task::spawn_blocking(move || {
-            modules::agy_command::sync_global_account_command_files(hook_enabled)
-        })
-        .await
-        .map_err(|e| format!("同步 /acc Hook 配置任务失败: {}", e))??;
-    }
-
     if prev.auto_switch_mode != saved.auto_switch_mode {
         antigravity_capsule::reset_auto_rotate_circuit_breaker();
+        if saved.auto_switch_mode == "off" {
+            antigravity_capsule::abort_pending_auto_rotate_silent();
+        }
     }
 
     modules::telegram::sync_telegram_runtime();
@@ -1000,6 +1045,10 @@ pub async fn save_app_settings(
         events::emit(AppEvent::CapsuleStatusChanged(status));
     }
     Ok(saved)
+}
+
+pub fn cancel_auto_switch_countdown() {
+    antigravity_capsule::cancel_pending_auto_rotate_by_user();
 }
 
 pub async fn test_telegram_notification(
@@ -1090,8 +1139,42 @@ mod tests {
     #[test]
     fn local_manual_switch_sources_suppress_telegram_notification() {
         assert!(!SwitchTriggerSource::MainUi.should_notify_telegram());
-        assert!(!SwitchTriggerSource::Hook.should_notify_telegram());
         assert!(SwitchTriggerSource::Telegram.should_notify_telegram());
         assert!(SwitchTriggerSource::AutoRotate.should_notify_telegram());
+    }
+
+    #[test]
+    fn account_switch_cooldown_enforces_full_60s_window() {
+        let base = Instant::now();
+        let cooldown = Duration::from_secs(60);
+        assert_eq!(compute_switch_cooldown_remaining_secs(None, base, cooldown), None);
+        assert_eq!(
+            compute_switch_cooldown_remaining_secs(Some(base), base, cooldown),
+            Some(60)
+        );
+        assert_eq!(
+            compute_switch_cooldown_remaining_secs(
+                Some(base),
+                base + Duration::from_secs(15) + Duration::from_millis(200),
+                cooldown
+            ),
+            Some(45)
+        );
+        assert_eq!(
+            compute_switch_cooldown_remaining_secs(
+                Some(base),
+                base + Duration::from_secs(59) + Duration::from_millis(500),
+                cooldown
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            compute_switch_cooldown_remaining_secs(
+                Some(base),
+                base + Duration::from_secs(60),
+                cooldown
+            ),
+            None
+        );
     }
 }

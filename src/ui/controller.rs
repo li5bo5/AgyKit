@@ -3,12 +3,17 @@
 use crate::events::AppEvent;
 use crate::models::Account;
 use crate::modules::antigravity_capsule::{
-    self, CapsuleRuntimeStatus, FloatingBarSnapshot,
+    self, AutoSwitchCountdownSnapshot, CapsuleRuntimeStatus, FloatingBarSnapshot,
 };
 use crate::modules::config::{self, UserConfig};
 use crate::modules::token_usage::UsageRange;
-use crate::modules::{agy_command, logger};
-use crate::platform::{floating_bar, tray::TrayController, window_state};
+use crate::modules::logger;
+use crate::platform::{
+    floating_bar,
+    native_floating_bar::{FloatingBarViewState, NativeFloatingOverlay},
+    tray::TrayController,
+    window_state,
+};
 use crate::service;
 use crate::ui::presenter::{
     self, AccountCardView, QuotaSlotView, UsageAccountGroupView, UsageOverviewView,
@@ -73,12 +78,27 @@ pub fn compute_grid_drag_target_index(
     (candidate != source_idx).then_some(candidate)
 }
 
-/// 精准截取版本号前两段 `major.minor`（对 `1.0`、`1.0.0`、`1.0.0-beta.1` 均返回 `"1.0"`）
+/// 按发布/调试语义格式化展示版本号：
+/// - 正式发版（`patch == 0` 或仅两位 `major.minor`）显示 2 位，如 `1.3.0` → `"1.3"`；
+/// - 内部调试版（`patch > 0`）显示完整 3 位，如 `1.3.5` → `"1.3.5"`。
 pub fn format_short_version(full: &str) -> String {
-    let core = full.split('-').next().unwrap_or(full).trim();
+    let core = full
+        .split(['-', '+'])
+        .next()
+        .unwrap_or(full)
+        .trim();
     let mut parts = core.split('.');
-    match (parts.next(), parts.next()) {
-        (Some(major), Some(minor)) if !major.is_empty() && !minor.is_empty() => {
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(major), Some(minor), Some(patch))
+            if !major.is_empty() && !minor.is_empty() && !patch.is_empty() =>
+        {
+            if patch == "0" {
+                format!("{}.{}", major, minor)
+            } else {
+                format!("{}.{}.{}", major, minor, patch)
+            }
+        }
+        (Some(major), Some(minor), None) if !major.is_empty() && !minor.is_empty() => {
             format!("{}.{}", major, minor)
         }
         _ => core.to_string(),
@@ -145,11 +165,8 @@ pub struct AppController {
     window_generation: u64,
     geometry_timer: Option<Timer>,
     countdown_timer: Option<Timer>,
-    // 顶栏 6 项原生跟随悬浮窗与悬停气泡
-    floating_bar: Option<FloatingBarWindow>,
-    floating_tooltip: Option<FloatingTooltipWindow>,
-    floating_bar_styled: bool,
-    floating_tooltip_styled: bool,
+    // 顶栏 4 项纯 Win32 真透明原生跟随悬浮窗与悬停气泡
+    floating_overlay: Option<NativeFloatingOverlay>,
     floating_bar_visible: bool,
     floating_bar_last_anchor: Option<floating_bar::AnchorPlacement>,
     floating_bar_sampled_bg: Option<(u8, u8, u8)>,
@@ -160,8 +177,7 @@ pub struct AppController {
     floating_bar_probe_tick: u8,
     floating_bar_probing_fast: bool,
     floating_bar_snapshot: FloatingBarSnapshot,
-    floating_bar_last_cache_render: (String, bool),
-    floating_bar_hover: Option<(String, f32)>,
+    auto_switch_countdown: Option<AutoSwitchCountdownSnapshot>,
     floating_bar_timer: Option<Timer>,
     cached_antigravity_pids: Vec<u32>,
     last_pid_refresh: Instant,
@@ -230,10 +246,7 @@ impl AppController {
             window_generation: 0,
             geometry_timer: None,
             countdown_timer: None,
-            floating_bar: None,
-            floating_tooltip: None,
-            floating_bar_styled: false,
-            floating_tooltip_styled: false,
+            floating_overlay: None,
             floating_bar_visible: false,
             floating_bar_last_anchor: None,
             floating_bar_sampled_bg: None,
@@ -244,8 +257,7 @@ impl AppController {
             floating_bar_probe_tick: 0,
             floating_bar_probing_fast: false,
             floating_bar_snapshot,
-            floating_bar_last_cache_render: (String::new(), false),
-            floating_bar_hover: None,
+            auto_switch_countdown: None,
             floating_bar_timer: None,
             cached_antigravity_pids: Vec::new(),
             last_pid_refresh: Instant::now() - Duration::from_secs(10),
@@ -334,102 +346,79 @@ impl AppController {
         }
     }
 
-    fn resolve_floating_bar_theme(&self) -> ((u8, u8, u8), bool) {
+    fn resolve_floating_bar_dark_mode(&self) -> bool {
         match self.floating_bar_sampled_bg {
-            Some((r, g, b)) => ((r, g, b), floating_bar::is_rgb_dark(r, g, b)),
-            None => {
-                let dark = self.resolve_dark_theme();
-                let rgb = if dark { (0x12, 0x12, 0x14) } else { (0xFA, 0xFA, 0xFA) };
-                (rgb, dark)
-            }
+            Some((r, g, b)) => floating_bar::is_rgb_dark(r, g, b),
+            None => self.resolve_dark_theme(),
         }
     }
 
-    fn refresh_floating_bar_cache_countdown_if_needed(&mut self) {
-        let Some(ref bar) = self.floating_bar else {
-            return;
-        };
-        let next = compute_cache_countdown_display(
-            self.floating_bar_snapshot.cache_updated_epoch_sec,
-            current_unix_epoch_sec(),
-        );
-        if next != self.floating_bar_last_cache_render {
-            bar.set_cache_countdown_text(SharedString::from(next.0.as_str()));
-            bar.set_cache_expiring(next.1);
-            self.floating_bar_last_cache_render = next;
-        }
-    }
-
-    fn sync_floating_bar_data(&mut self) {
-        let (bar_rgb, is_dark) = self.resolve_floating_bar_theme();
+    fn build_floating_bar_view_state(&self) -> FloatingBarViewState {
+        let is_dark = self.resolve_floating_bar_dark_mode();
         let next_cache = compute_cache_countdown_display(
             self.floating_bar_snapshot.cache_updated_epoch_sec,
             current_unix_epoch_sec(),
         );
-        if let Some(ref bar) = self.floating_bar {
-            bar.set_dark_mode(is_dark);
-            bar.set_bar_bg(slint::Color::from_rgb_u8(bar_rgb.0, bar_rgb.1, bar_rgb.2));
-            bar.set_compact_count_text(SharedString::from(
-                self.floating_bar_snapshot.compact_count.to_string(),
-            ));
-            let ctx = if self.floating_bar_snapshot.context_pct_text.trim().is_empty() {
-                "--%"
-            } else {
-                self.floating_bar_snapshot.context_pct_text.as_str()
-            };
-            bar.set_context_pct_text(SharedString::from(ctx));
-            bar.set_cache_countdown_text(SharedString::from(next_cache.0.as_str()));
-            bar.set_cache_expiring(next_cache.1);
-            let tps = if self.floating_bar_snapshot.tps_text.trim().is_empty() {
-                "-- tok/s"
-            } else {
-                self.floating_bar_snapshot.tps_text.as_str()
-            };
-            bar.set_tps_text(SharedString::from(tps));
-            let short_name = self.floating_bar_snapshot.account_short_name.trim();
-            let label = self.floating_bar_snapshot.account_label.trim();
-            let account_display = if short_name.is_empty() || short_name == "--" {
-                "--".to_string()
-            } else if label.is_empty() {
-                short_name.to_string()
-            } else {
-                format!("{} {}", short_name, label)
-            };
-            bar.set_account_display_text(SharedString::from(account_display));
-            self.floating_bar_last_cache_render = next_cache;
+
+        let ctx = if self.floating_bar_snapshot.context_pct_text.trim().is_empty() {
+            "--%"
+        } else {
+            self.floating_bar_snapshot.context_pct_text.as_str()
+        };
+        let tps = if self.floating_bar_snapshot.tps_text.trim().is_empty() {
+            "0 tok/s"
+        } else {
+            self.floating_bar_snapshot.tps_text.as_str()
+        };
+        let countdown_text = match &self.auto_switch_countdown {
+            Some(cd) => format!(
+                "{} 耗尽 · {}s 后切至 {}",
+                cd.exhausted_group, cd.remaining_secs, cd.target_display
+            ),
+            None => String::new(),
+        };
+
+        FloatingBarViewState {
+            dark_mode: is_dark,
+            compact_level: self.floating_bar_compact_level,
+            compact_count_text: self.floating_bar_snapshot.compact_count.to_string(),
+            context_pct_text: ctx.to_string(),
+            cache_countdown_text: next_cache.0,
+            cache_expiring: next_cache.1,
+            tps_text: tps.to_string(),
+            countdown_text,
         }
-        if let Some(ref tip) = self.floating_tooltip {
-            tip.set_dark_mode(is_dark);
-            floating_bar::apply_tooltip_dwm_style(tip.window(), is_dark);
+    }
+
+    fn sync_floating_bar_data(&mut self) {
+        if self.floating_overlay.is_none() {
+            return;
+        }
+        let view = self.build_floating_bar_view_state();
+        if let Some(ref mut overlay) = self.floating_overlay {
+            overlay.update_state_if_visible(&view);
         }
     }
 
     fn hide_floating_tooltip(&mut self) {
-        self.floating_bar_hover = None;
-        if let Some(ref tip) = self.floating_tooltip {
-            floating_bar::hide_without_activate(tip.window());
+        if let Some(ref mut overlay) = self.floating_overlay {
+            overlay.hide_tooltip();
         }
     }
 
     fn hide_floating_bar_only(&mut self) {
-        self.hide_floating_tooltip();
-        if self.floating_bar_visible {
-            if let Some(ref bar) = self.floating_bar {
-                floating_bar::hide_without_activate(bar.window());
-            }
-            self.floating_bar_visible = false;
-            self.floating_bar_last_anchor = None;
+        if let Some(ref mut overlay) = self.floating_overlay {
+            overlay.hide_bar_and_tooltip();
         }
-        self.floating_bar_slot = None;
+        self.floating_bar_visible = false;
+        self.floating_bar_last_anchor = None;
         self.floating_bar_shrink_ticks = 0;
         self.floating_bar_probe_tick = 0;
         self.floating_bar_probing_fast = false;
     }
 
-    fn take_floating_windows_for_drop(&mut self) -> (Option<FloatingBarWindow>, Option<FloatingTooltipWindow>) {
+    fn take_floating_overlay_for_drop(&mut self) -> Option<NativeFloatingOverlay> {
         self.floating_bar_visible = false;
-        self.floating_bar_styled = false;
-        self.floating_tooltip_styled = false;
         self.floating_bar_last_anchor = None;
         self.floating_bar_sampled_bg = None;
         self.floating_bar_target_hwnd = None;
@@ -438,9 +427,7 @@ impl AppController {
         self.floating_bar_shrink_ticks = 0;
         self.floating_bar_probe_tick = 0;
         self.floating_bar_probing_fast = false;
-        self.floating_bar_last_cache_render = (String::new(), false);
-        self.floating_bar_hover = None;
-        (self.floating_bar.take(), self.floating_tooltip.take())
+        self.floating_overlay.take()
     }
 
     fn refresh_antigravity_pids_if_needed(ctrl: &Rc<RefCell<Self>>, force: bool) {
@@ -473,86 +460,27 @@ impl AppController {
         });
     }
 
-    fn update_floating_tooltip(ctrl: &Rc<RefCell<Self>>, text: String, anchor_center_x: f32) {
-        if text.trim().is_empty() {
-            ctrl.borrow_mut().hide_floating_tooltip();
-            return;
-        }
-
-        let (anchor, is_dark, existing_tip) = {
-            let mut st = ctrl.borrow_mut();
-            if !st.floating_bar_visible {
-                st.hide_floating_tooltip();
-                return;
-            }
-            let Some(anchor) = st.floating_bar_last_anchor else {
-                return;
-            };
-            st.floating_bar_hover = Some((text.clone(), anchor_center_x));
-            let (_, is_dark) = st.resolve_floating_bar_theme();
-            (
-                anchor,
-                is_dark,
-                st.floating_tooltip.as_ref().map(|t| t.clone_strong()),
-            )
-        };
-
-        let tip = match existing_tip {
-            Some(t) => t,
-            None => match FloatingTooltipWindow::new() {
-                Ok(t) => {
-                    ctrl.borrow_mut().floating_tooltip = Some(t.clone_strong());
-                    ctrl.borrow_mut().floating_tooltip_styled = false;
-                    t
-                }
-                Err(err) => {
-                    logger::log_warn(&format!("[FloatingBar] 创建悬停提示气泡失败: {}", err));
-                    return;
-                }
-            },
-        };
-
-        tip.set_dark_mode(is_dark);
-        tip.set_tip_text(SharedString::from(text.as_str()));
-        let tip_w = (tip.get_content_width_px() as f64).max(54.0);
-        let (tx, ty, tw, th) =
-            floating_bar::compute_tooltip_position(anchor, anchor_center_x as f64, tip_w);
-
-        let _ = tip.show();
-        let need_style = !ctrl.borrow().floating_tooltip_styled;
-        if need_style && floating_bar::configure_floating_tooltip(tip.window()) {
-            ctrl.borrow_mut().floating_tooltip_styled = true;
-        }
-        floating_bar::apply_tooltip_dwm_style(tip.window(), is_dark);
-        floating_bar::place_topmost_no_activate(tip.window(), tx, ty, tw, th);
-    }
-
     fn sync_floating_bar_tick(ctrl: &Rc<RefCell<Self>>) {
-        let enabled = ctrl.borrow().settings.capsule_enabled;
-        if !enabled {
-            let (bar, tip) = {
+        let should_track = {
+            let st = ctrl.borrow();
+            st.settings.capsule_enabled || st.auto_switch_countdown.is_some()
+        };
+        if !should_track {
+            let overlay = {
                 let mut st = ctrl.borrow_mut();
                 st.floating_bar_timer = None;
-                st.take_floating_windows_for_drop()
+                st.take_floating_overlay_for_drop()
             };
-            if let Some(t) = tip {
-                let _ = t.hide();
-                drop(t);
-            }
-            if let Some(b) = bar {
-                let _ = b.hide();
-                drop(b);
-            }
+            drop(overlay);
             return;
         }
 
         Self::refresh_antigravity_pids_if_needed(ctrl, false);
 
-        // 读取当前 PID 列表、悬浮窗句柄与动态槽位状态
         let (
             pids,
-            existing_bar,
-            existing_tip,
+            bar_hwnd,
+            tip_hwnd,
             prev_target_hwnd,
             is_visible,
             last_anchor,
@@ -561,14 +489,15 @@ impl AppController {
             prev_compact_level,
             probing_fast,
             probe_tick,
+            countdown_active,
         ) = {
             let st = ctrl.borrow();
-            let bar = st.floating_bar.as_ref().map(|b| b.clone_strong());
-            let tip = st.floating_tooltip.as_ref().map(|t| t.clone_strong());
+            let bar_hwnd = st.floating_overlay.as_ref().and_then(|o| o.bar_hwnd());
+            let tip_hwnd = st.floating_overlay.as_ref().and_then(|o| o.tooltip_hwnd());
             (
                 st.cached_antigravity_pids.clone(),
-                bar,
-                tip,
+                bar_hwnd,
+                tip_hwnd,
                 st.floating_bar_target_hwnd,
                 st.floating_bar_visible,
                 st.floating_bar_last_anchor,
@@ -577,14 +506,15 @@ impl AppController {
                 st.floating_bar_compact_level,
                 st.floating_bar_probing_fast,
                 st.floating_bar_probe_tick,
+                st.auto_switch_countdown.is_some(),
             )
         };
 
         let mut last_target_hwnd = prev_target_hwnd;
         let geom_opt = floating_bar::resolve_foreground_antigravity_geometry(
             &pids,
-            existing_bar.as_ref().map(|b| b.window()),
-            existing_tip.as_ref().map(|t| t.window()),
+            bar_hwnd,
+            tip_hwnd,
             &mut last_target_hwnd,
         );
         ctrl.borrow_mut().floating_bar_target_hwnd = last_target_hwnd;
@@ -608,8 +538,11 @@ impl AppController {
             (prev_slot, prev_compact_level)
         };
 
-        let should_probe =
-            !is_visible || hwnd_changed || probing_fast || probe_tick.is_multiple_of(2);
+        let should_probe = if geom.is_foreground {
+            !is_visible || hwnd_changed || probing_fast || probe_tick.is_multiple_of(2)
+        } else {
+            effective_slot.is_none()
+        };
         ctrl.borrow_mut().floating_bar_probe_tick = probe_tick.wrapping_add(1);
 
         if should_probe {
@@ -671,10 +604,20 @@ impl AppController {
                                     .max(0.0);
                                 let avail =
                                     (client_logical_w - next_right_margin - left_used).max(0.0);
+                                let next_top_offset = if (metrics.top_offset_logical
+                                    - cur.top_offset_logical)
+                                    .abs()
+                                    >= 1.0
+                                {
+                                    metrics.top_offset_logical
+                                } else {
+                                    cur.top_offset_logical
+                                };
                                 floating_bar::TopBarSlotMetrics {
                                     right_margin_logical: next_right_margin,
                                     available_width_logical: avail,
                                     split_anchored: metrics.split_anchored,
+                                    top_offset_logical: next_top_offset,
                                 }
                             }
                             _ => {
@@ -691,7 +634,6 @@ impl AppController {
                             && st.floating_bar_sampled_bg != Some(bg_rgb)
                         {
                             st.floating_bar_sampled_bg = Some(bg_rgb);
-                            st.sync_floating_bar_data();
                         }
                     }
                 }
@@ -711,72 +653,70 @@ impl AppController {
             );
         }
 
-        // 主对话栏可用空白极窄（连最简 2 项也无法容下）时隐藏，避免创建多余窗口或遮挡左侧对话标题
-        if slot.available_width_logical < 76.0 {
+        // 按需创建纯 Win32 原生分层悬浮窗（所有回调经事件循环异步投递，杜绝 WndProc 内 RefCell 重入）
+        {
             let mut st = ctrl.borrow_mut();
-            st.floating_bar_compact_level = 3;
-            st.hide_floating_bar_only();
-            return;
-        }
-
-        // 按需创建悬浮窗并绑定仅面板按钮点击 + hover 提示回调
-        let bar = match existing_bar {
-            Some(b) => b,
-            None => match FloatingBarWindow::new() {
-                Ok(b) => {
-                    let weak_open = Rc::downgrade(ctrl);
-                    b.on_open_main_clicked(move || {
-                        if let Some(rc) = weak_open.upgrade() {
+            if st.floating_overlay.is_none() {
+                match NativeFloatingOverlay::new(
+                    || {
+                        on_ui_thread(|rc| {
                             rc.borrow_mut().hide_floating_tooltip();
-                            AppController::ensure_and_show_window(&rc);
-                        }
-                    });
-                    let weak_hover = Rc::downgrade(ctrl);
-                    b.on_hover_changed(move |tip, center_x| {
-                        if let Some(rc) = weak_hover.upgrade() {
-                            AppController::update_floating_tooltip(&rc, tip.to_string(), center_x);
-                        }
-                    });
-                    {
-                        let mut st = ctrl.borrow_mut();
-                        st.floating_bar = Some(b.clone_strong());
-                        st.floating_bar_styled = false;
-                        st.sync_floating_bar_data();
+                            AppController::ensure_and_show_window(rc);
+                        });
+                    },
+                    || {
+                        service::cancel_auto_switch_countdown();
+                    },
+                ) {
+                    Ok(overlay) => {
+                        st.floating_overlay = Some(overlay);
                     }
-                    b
+                    Err(err) => {
+                        logger::log_warn(&format!("[FloatingBar] 创建原生顶栏悬浮窗失败: {}", err));
+                        return;
+                    }
                 }
-                Err(err) => {
-                    logger::log_warn(&format!("[FloatingBar] 创建顶栏悬浮窗失败: {}", err));
-                    return;
-                }
-            },
-        };
-
-        // 仅在悬浮窗可见期间按整秒变化增量刷新缓存倒计时，并确保测算各紧凑等级宽度前文案已同步
-        ctrl.borrow_mut().refresh_floating_bar_cache_countdown_if_needed();
-
-        // 同步测算 4 个紧凑等级的真实逻辑宽度，按可用空白自动择优（带 12px 升级滞回防抖）
-        let mut tier_widths = [0.0f64; 4];
-        for (lvl, slot_w) in tier_widths.iter_mut().enumerate() {
-            bar.set_compact_level(lvl as i32);
-            *slot_w = (bar.get_content_width_px() as f64).ceil();
+            }
         }
-        let Some((chosen_lvl, exact_w)) = floating_bar::select_compact_level(
-            slot.available_width_logical,
-            cur_compact_level,
-            tier_widths,
-        ) else {
-            let mut st = ctrl.borrow_mut();
-            st.floating_bar_compact_level = 3;
-            st.hide_floating_bar_only();
-            return;
+
+        let mut view_state = ctrl.borrow().build_floating_bar_view_state();
+
+        let (exact_w, effective_right_margin) = if countdown_active {
+            let cd_w = ctrl
+                .borrow()
+                .floating_overlay
+                .as_ref()
+                .map(|o| o.measure_countdown_width(&view_state.countdown_text, geom.dpi))
+                .unwrap_or(180.0);
+            let scale = (geom.dpi.max(96) as f64) / 96.0;
+            let client_logical_w = (geom.client_width as f64) / scale;
+            let max_rm = (client_logical_w - cd_w - 12.0).max(40.0);
+            (cd_w, slot.right_margin_logical.min(max_rm))
+        } else {
+            let tier_widths = ctrl
+                .borrow()
+                .floating_overlay
+                .as_ref()
+                .map(|o| o.measure_tier_widths(&view_state, geom.dpi))
+                .unwrap_or([200.0, 168.0, 96.0, 52.0]);
+            let Some((chosen_lvl, chosen_w)) = floating_bar::select_compact_level(
+                slot.available_width_logical,
+                cur_compact_level,
+                tier_widths,
+            ) else {
+                let mut st = ctrl.borrow_mut();
+                st.floating_bar_compact_level = 3;
+                st.hide_floating_bar_only();
+                return;
+            };
+            view_state.compact_level = chosen_lvl;
+            if chosen_lvl != cur_compact_level {
+                let mut st = ctrl.borrow_mut();
+                st.floating_bar_compact_level = chosen_lvl;
+                st.hide_floating_tooltip();
+            }
+            (chosen_w, slot.right_margin_logical)
         };
-        bar.set_compact_level(chosen_lvl as i32);
-        if chosen_lvl != cur_compact_level {
-            let mut st = ctrl.borrow_mut();
-            st.floating_bar_compact_level = chosen_lvl;
-            st.hide_floating_tooltip();
-        }
 
         let Some(final_anchor) = floating_bar::compute_top_bar_anchor_rect_with_right_margin(
             geom.client_left,
@@ -786,7 +726,8 @@ impl AppController {
             geom.dpi,
             exact_w,
             floating_bar::FLOATING_BAR_HEIGHT_LOGICAL,
-            slot.right_margin_logical,
+            effective_right_margin,
+            slot.top_offset_logical,
         ) else {
             let mut st = ctrl.borrow_mut();
             st.floating_bar_compact_level = 3;
@@ -794,45 +735,39 @@ impl AppController {
             return;
         };
 
-        // 降频采样紧邻 Antigravity 顶栏空白处 1px 背景 RGB（首次显示/窗口移动即时采样，稳态约 480ms 一次）
-        let should_sample_bg = !is_visible
-            || hwnd_changed
-            || last_anchor != Some(final_anchor)
-            || probe_tick.is_multiple_of(4);
-        if should_sample_bg {
-            if let Some(sampled) = floating_bar::sample_top_bar_bg_rgb(final_anchor) {
+        let (cur_bar_hwnd, cur_tip_hwnd) = {
+            let st = ctrl.borrow();
+            (
+                st.floating_overlay.as_ref().and_then(|o| o.bar_hwnd()),
+                st.floating_overlay.as_ref().and_then(|o| o.tooltip_hwnd()),
+            )
+        };
+
+        // 打开主窗口或分屏时浮窗保持常驻，但一旦顶栏胶囊矩形被更高 Z 序实窗口真正盖住则自动避让隐藏，防止穿模
+        if floating_bar::is_rect_occluded_by_higher_window(
+            geom.hwnd,
+            final_anchor,
+            cur_bar_hwnd,
+            cur_tip_hwnd,
+        ) {
+            ctrl.borrow_mut().hide_floating_bar_only();
+            return;
+        }
+
+        // 稳态轻量 3 点中轴单像素亮度采样（用于浅/深色主题自动切换，真透明背景零色差）
+        if !is_visible || hwnd_changed || probe_tick.is_multiple_of(4) || sampled_bg.is_none() {
+            if let Some(sampled) = floating_bar::sample_top_bar_bg_rgb(geom, final_anchor) {
                 let mut st = ctrl.borrow_mut();
                 if st.floating_bar_sampled_bg != Some(sampled) {
                     st.floating_bar_sampled_bg = Some(sampled);
-                    st.sync_floating_bar_data();
+                    view_state.dark_mode = floating_bar::is_rgb_dark(sampled.0, sampled.1, sampled.2);
                 }
             }
         }
 
-        let (need_show, need_style, need_move) = {
-            let st = ctrl.borrow();
-            (
-                !st.floating_bar_visible,
-                !st.floating_bar_styled,
-                st.floating_bar_last_anchor != Some(final_anchor),
-            )
-        };
-
-        if need_show {
-            let _ = bar.show();
-        }
-        if need_style && floating_bar::configure_floating_bar(bar.window()) {
-            ctrl.borrow_mut().floating_bar_styled = true;
-        }
-        if need_show || need_move {
-            floating_bar::place_topmost_no_activate(
-                bar.window(),
-                final_anchor.x,
-                final_anchor.y,
-                final_anchor.width,
-                final_anchor.height,
-            );
-            let mut st = ctrl.borrow_mut();
+        let mut st = ctrl.borrow_mut();
+        if let Some(ref mut overlay) = st.floating_overlay {
+            overlay.sync_and_place(&view_state, final_anchor);
             st.floating_bar_visible = true;
             st.floating_bar_last_anchor = Some(final_anchor);
         }
@@ -942,7 +877,6 @@ impl AppController {
             self.settings.auto_switch_mode.as_str(),
         ));
         win.set_setting_capsule_enabled(self.settings.capsule_enabled);
-        win.set_setting_hook_account_enabled(self.settings.hook_account_enabled);
         win.set_setting_telegram_enabled(self.settings.telegram_enabled);
         win.set_testing_telegram(self.testing_telegram);
         win.set_setting_hide_tray(self.settings.hide_tray);
@@ -1258,6 +1192,30 @@ impl AppController {
                 st.floating_bar_snapshot = snapshot;
                 st.sync_floating_bar_data();
             }
+            AppEvent::AutoSwitchCountdownChanged(next_cd) => {
+                let (should_start, drop_overlay) = {
+                    let mut st = ctrl.borrow_mut();
+                    st.auto_switch_countdown = next_cd;
+                    st.hide_floating_tooltip();
+                    st.sync_floating_bar_data();
+                    if st.auto_switch_countdown.is_some() {
+                        (true, None)
+                    } else if !st.settings.capsule_enabled {
+                        st.floating_bar_timer = None;
+                        (false, st.take_floating_overlay_for_drop())
+                    } else {
+                        (false, None)
+                    }
+                };
+                if let Some(overlay) = drop_overlay {
+                    drop(overlay);
+                } else if should_start {
+                    Self::start_floating_bar_tracker(ctrl);
+                    Self::sync_floating_bar_tick(ctrl);
+                } else {
+                    Self::sync_floating_bar_tick(ctrl);
+                }
+            }
             AppEvent::SystemThemeChanged => {
                 let mut st = ctrl.borrow_mut();
                 if st.settings.theme == "system" {
@@ -1266,9 +1224,6 @@ impl AppController {
             }
             AppEvent::ShowMainWindow => {
                 Self::ensure_and_show_window(ctrl);
-            }
-            AppEvent::SwitchFromCli { account_id } => {
-                service::spawn_delayed_cli_account_switch(account_id);
             }
             AppEvent::LaunchAntigravity => {
                 service::spawn(async {
@@ -1281,7 +1236,7 @@ impl AppController {
                 });
             }
             AppEvent::QuitRequested => {
-                let (win_to_drop, bar_to_drop, tip_to_drop) = {
+                let (win_to_drop, overlay_to_drop) = {
                     let mut st = ctrl.borrow_mut();
                     st.geometry_timer = None;
                     st.countdown_timer = None;
@@ -1294,17 +1249,10 @@ impl AppController {
                     st.last_rendered_usage_groups.clear();
                     st.usage_account_groups_model.set_vec(Vec::new());
                     st.tray = None;
-                    let (bar, tip) = st.take_floating_windows_for_drop();
-                    (st.window.take(), bar, tip)
+                    let overlay = st.take_floating_overlay_for_drop();
+                    (st.window.take(), overlay)
                 };
-                if let Some(tip) = tip_to_drop {
-                    let _ = tip.hide();
-                    drop(tip);
-                }
-                if let Some(bar) = bar_to_drop {
-                    let _ = bar.hide();
-                    drop(bar);
-                }
+                drop(overlay_to_drop);
                 if let Some(win) = win_to_drop {
                     window_state::capture_and_save(win.window());
                     let _ = win.hide();
@@ -2275,24 +2223,6 @@ fn bind_window_callbacks(win: &AppWindow, ctrl: &Rc<RefCell<AppController>>) {
     }
     {
         let weak = Rc::downgrade(ctrl);
-        win.on_toggle_hook_account(move |enabled| {
-            if let Some(rc) = weak.upgrade() {
-                let mut next = rc.borrow().settings.clone();
-                next.hook_account_enabled = enabled;
-                apply_settings(
-                    &rc,
-                    next,
-                    Some(if enabled {
-                        "已启用对话框 /acc 零 Token Hook 拦截"
-                    } else {
-                        "已关闭并摘除对话框 /acc Hook 条目"
-                    }),
-                );
-            }
-        });
-    }
-    {
-        let weak = Rc::downgrade(ctrl);
         win.on_save_telegram_config(move |enabled, token, chat_id| {
             let Some(rc) = weak.upgrade() else { return };
             let tok = token.trim().to_string();
@@ -2452,13 +2382,11 @@ pub fn run_desktop_app(raw_args: Vec<String>) {
     let launch_antigravity_mode = raw_args
         .iter()
         .any(|arg| arg == crate::platform::single_instance::LAUNCH_ANTIGRAVITY_ARG);
-    let initial_switch_account_id = agy_command::parse_switch_account_arg(&raw_args);
 
     logger::log_info(&format!(
-        "AgyKit v{} (Slint 纯 Rust 原生版) 启动... (follow_launch={}, cli_switch={})",
+        "AgyKit v{} (Slint 纯 Rust 原生版) 启动... (follow_launch={})",
         env!("CARGO_PKG_VERSION"),
         launch_antigravity_mode,
-        initial_switch_account_id.is_some()
     ));
 
     // 2. 初始化极简系统托盘（位于主线程，随事件循环持续响应；若客户端未运行则自动显露防失联）
@@ -2487,14 +2415,11 @@ pub fn run_desktop_app(raw_args: Vec<String>) {
         AppController::start_floating_bar_tracker(&ctrl);
     }
 
-    // 5. 启动期串行合并同步快捷方式（含剥离历史调试端口残留）、按开关同步纯 Hook、清理过期崩溃临时文件并拉起后台服务
+    // 5. 启动期串行同步快捷方式（剥离历史调试端口残留）、静默清理历史本地 /acc Hook 残留、清理过期崩溃临时文件
     let follow_launch = cfg.launch_with_antigravity;
-    let hook_enabled = cfg.hook_account_enabled;
     std::thread::spawn(move || {
         crate::modules::process::sync_startup_shortcuts(follow_launch);
-        if let Err(err) = agy_command::sync_global_account_command_files(hook_enabled) {
-            logger::log_warn(&format!("[AgyCommand] 同步全局 /account Hook 配置失败: {}", err));
-        }
+        crate::modules::account::cleanup_legacy_local_account_hook_files();
         if let Ok(data_dir) = crate::modules::data_paths::resolve_data_dir() {
             let max_age = Duration::from_secs(86_400);
             let _ = crate::modules::atomic_write::cleanup_stale_temp_files(&data_dir, max_age);
@@ -2508,10 +2433,8 @@ pub fn run_desktop_app(raw_args: Vec<String>) {
     crate::modules::antigravity_capsule::start_capsule_service();
     service::start_background_schedulers();
 
-    // 6. 处理启动模式：命令行切号 / 跟随启动（静默后台）或正常显窗
-    if let Some(account_id) = initial_switch_account_id {
-        service::spawn_delayed_cli_account_switch(account_id);
-    } else if launch_antigravity_mode {
+    // 6. 处理启动模式：跟随启动（静默后台）或正常显窗
+    if launch_antigravity_mode {
         service::spawn(async {
             if let Err(err) = service::launch_antigravity_client().await {
                 logger::log_warn(&format!(
@@ -2543,11 +2466,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_short_version_handles_two_three_and_prerelease() {
+    fn format_short_version_distinguishes_release_and_debug_patch_versions() {
         assert_eq!(format_short_version("1.0"), "1.0");
         assert_eq!(format_short_version("1.0.0"), "1.0");
         assert_eq!(format_short_version("1.0.0-beta.1"), "1.0");
         assert_eq!(format_short_version("2.1.0"), "2.1");
+        assert_eq!(format_short_version("1.3.5"), "1.3.5");
+        assert_eq!(format_short_version("1.3.5-rc.1"), "1.3.5");
     }
 
     #[test]

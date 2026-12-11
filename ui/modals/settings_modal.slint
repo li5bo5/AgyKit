@@ -8,21 +8,6 @@ import {
     KitSwitch,
 } from "../components/controls.slint";
 
-component SectionHeader inherits VerticalLayout {
-    in property <string> title;
-    in property <bool> first: false;
-
-    padding-top: first ? 2px : 14px;
-    padding-bottom: 4px;
-
-    Text {
-        text: root.title;
-        font-size: Theme.fs-body;
-        font-weight: 600;
-        color: Theme.text-muted;
-    }
-}
-
 component SettingRow inherits VerticalLayout {
     in property <string> label;
     in property <length> label-width: 88px;
@@ -65,7 +50,6 @@ export component SettingsModal inherits Rectangle {
     in property <int> quota-refresh-minutes: 3;
     in property <string> auto-switch-mode: "off";
     in property <bool> capsule-enabled: true;
-    in property <bool> hook-account-enabled: true;
     in property <bool> telegram-enabled: false;
     in-out property <string> telegram-bot-token: "";
     in-out property <string> telegram-chat-id: "";
@@ -81,7 +65,6 @@ export component SettingsModal inherits Rectangle {
     callback change-quota-refresh-minutes(int);
     callback change-auto-switch-mode(string);
     callback toggle-capsule(bool);
-    callback toggle-hook-account(bool);
     callback save-telegram-clicked(bool, string, string);
     callback test-telegram-clicked(string, string);
     callback toggle-hide-tray(bool);
@@ -121,9 +104,13 @@ export component SettingsModal inherits Rectangle {
             scroll-event(_) => { accept }
         }
 
-        Rectangle {
+        modal-card := Rectangle {
+            property <length> natural-card-height:
+                Theme.sp-2xl * 2 + Theme.sp-md * 2 + 26px + 16px + rows-col.preferred-height;
+            property <length> max-card-height: Math.max(150px, root.height - 24px);
+
             width: Math.min(588px, root.width - 32px);
-            height: Math.min(rows-col.preferred-height + 92px, root.height - 48px);
+            height: Math.min(self.natural-card-height, self.max-card-height);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-radius: Theme.r-card;
@@ -142,10 +129,13 @@ export component SettingsModal inherits Rectangle {
             }
 
             VerticalLayout {
-                padding: Theme.sp-2xl;
+                padding-top: Theme.sp-2xl;
+                padding-bottom: Theme.sp-2xl;
                 spacing: Theme.sp-md;
 
                 HorizontalLayout {
+                    padding-left: Theme.sp-2xl;
+                    padding-right: Theme.sp-2xl;
                     alignment: space-between;
                     height: 26px;
 
@@ -176,24 +166,24 @@ export component SettingsModal inherits Rectangle {
                     }
                 }
 
-                ScrollView {
+                HorizontalLayout {
                     vertical-stretch: 1;
-                    content-width: Math.max(1px, self.width - 14px);
-                    content-height: rows-col.preferred-height;
+                    padding-right: 2px;
 
-                    rows-col := VerticalLayout {
-                        x: 0px;
-                        y: 0px;
-                        width: Math.max(1px, parent.width - 14px);
-                        height: self.preferred-height;
-                        padding-right: 4px;
+                    ScrollView {
+                        horizontal-stretch: 1;
+                        content-width: Math.max(1px, modal-card.width - Theme.sp-2xl);
+                        content-height: rows-col.preferred-height;
 
-                        SectionHeader {
-                            title: "外观与同步";
-                            first: true;
-                        }
+                        rows-col := VerticalLayout {
+                            x: 0px;
+                            y: 0px;
+                            width: Math.max(1px, modal-card.width - Theme.sp-2xl);
+                            height: self.preferred-height;
+                            padding-left: Theme.sp-2xl;
+                            padding-right: 0px;
 
-                        SettingRow {
+                            SettingRow {
                             label: "显示模式";
                             label-width: root.label-col-width;
                             KitSegmented {
@@ -226,10 +216,6 @@ export component SettingsModal inherits Rectangle {
                             }
                         }
 
-                        SectionHeader {
-                            title: "桌面与远程";
-                        }
-
                         SettingRow {
                             label: "顶栏悬浮窗";
                             label-width: root.label-col-width;
@@ -237,16 +223,6 @@ export component SettingsModal inherits Rectangle {
                                 checked: capsule-enabled;
                                 disabled: saving;
                                 toggled(en) => { root.toggle-capsule(en); }
-                            }
-                        }
-
-                        SettingRow {
-                            label: "切号命令";
-                            label-width: root.label-col-width;
-                            KitSwitch {
-                                checked: hook-account-enabled;
-                                disabled: saving;
-                                toggled(en) => { root.toggle-hook-account(en); }
                             }
                         }
 
@@ -394,10 +370,6 @@ export component SettingsModal inherits Rectangle {
                             }
                         }
 
-                        SectionHeader {
-                            title: "系统";
-                        }
-
                         SettingRow {
                             label: "隐藏托盘";
                             label-width: root.label-col-width;
@@ -429,10 +401,14 @@ export component SettingsModal inherits Rectangle {
                                 clicked => { root.quit-app-clicked(); }
                             }
                         }
+                        }
                     }
                 }
 
                 HorizontalLayout {
+                    padding-left: Theme.sp-2xl;
+                    padding-right: Theme.sp-2xl;
+                    height: 16px;
                     alignment: end;
                     spacing: 0px;
 

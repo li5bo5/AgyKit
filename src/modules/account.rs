@@ -853,3 +853,122 @@ pub async fn prepare_account_for_injection(account_id: &str) -> Result<Account, 
     Ok(account)
 }
 
+/// 供 Telegram 远程切号指令（`/account <序号|关键词>`）使用的账号匹配结果
+#[derive(Debug)]
+pub enum AccountLookupResult<'a> {
+    Matched(&'a Account),
+    NoAccounts,
+    OutOfRange { index: usize, total: usize },
+    NotFound(String),
+    Ambiguous(String, Vec<(usize, &'a Account)>),
+}
+
+pub fn lookup_account_by_arg<'a>(
+    accounts: &'a [Account],
+    raw_arg: &str,
+) -> AccountLookupResult<'a> {
+    if accounts.is_empty() {
+        return AccountLookupResult::NoAccounts;
+    }
+    let arg = raw_arg.trim();
+    if let Ok(num) = arg.parse::<usize>() {
+        if num >= 1 && num <= accounts.len() {
+            return AccountLookupResult::Matched(&accounts[num - 1]);
+        }
+        return AccountLookupResult::OutOfRange {
+            index: num,
+            total: accounts.len(),
+        };
+    }
+
+    let needle = arg.to_ascii_lowercase();
+    let exact: Vec<(usize, &Account)> = accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            let email_lower = a.email.to_ascii_lowercase();
+            let prefix = email_lower.split('@').next().unwrap_or("");
+            let note_lower = a
+                .notes
+                .as_deref()
+                .map(|n| n.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            email_lower == needle
+                || prefix == needle
+                || (!note_lower.is_empty() && note_lower == needle)
+        })
+        .collect();
+    if exact.len() == 1 {
+        return AccountLookupResult::Matched(exact[0].1);
+    }
+    if exact.len() > 1 {
+        return AccountLookupResult::Ambiguous(arg.to_string(), exact);
+    }
+
+    let fuzzy: Vec<(usize, &Account)> = accounts
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            let email_lower = a.email.to_ascii_lowercase();
+            let note_lower = a
+                .notes
+                .as_deref()
+                .map(|n| n.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let id_lower = a.id.to_ascii_lowercase();
+            email_lower.contains(&needle)
+                || (!note_lower.is_empty() && note_lower.contains(&needle))
+                || id_lower.starts_with(&needle)
+        })
+        .collect();
+    match fuzzy.len() {
+        0 => AccountLookupResult::NotFound(arg.to_string()),
+        1 => AccountLookupResult::Matched(fuzzy[0].1),
+        _ => AccountLookupResult::Ambiguous(arg.to_string(), fuzzy),
+    }
+}
+
+/// 幂等静默清理历史版本遗留的本地 `/acc` Hook 配置（`~/.gemini/config/hooks.json` 中的 `agykit-account` 项、
+/// `agykit-hook.cmd` 及历史 `SKILL.md`），防止升级后客户端调用已移除的本地 Hook 脚本。
+pub fn cleanup_legacy_local_account_hook_files() {
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let config_dir = home.join(".gemini").join("config");
+
+    for legacy_name in ["account", "acc"] {
+        let skill_dir = config_dir.join("skills").join(legacy_name);
+        let skill_path = skill_dir.join("SKILL.md");
+        if skill_path.exists() {
+            let _ = modules::atomic_write::remove_file_locked(&skill_path);
+            let _ = fs::remove_file(skill_dir.join("SKILL.md.bak"));
+            let _ = fs::remove_dir(&skill_dir);
+        }
+    }
+
+    let wrapper_path = config_dir.join("agykit-hook.cmd");
+    if wrapper_path.exists() {
+        let _ = modules::atomic_write::remove_file_locked(&wrapper_path);
+    }
+
+    let hooks_path = config_dir.join("hooks.json");
+    let Ok(raw) = fs::read_to_string(&hooks_path) else {
+        return;
+    };
+    let Ok(serde_json::Value::Object(mut root_map)) = serde_json::from_str::<serde_json::Value>(&raw)
+    else {
+        return;
+    };
+    if root_map.remove("agykit-account").is_some() {
+        if let Ok(formatted) = serde_json::to_string_pretty(&serde_json::Value::Object(root_map)) {
+            if modules::atomic_write::write_string_atomic_no_backup(&hooks_path, &formatted).is_ok()
+            {
+                modules::logger::log_info(
+                    "[HookCleanup] 已自动清理历史本地 /acc Hook 配置（hooks.json 与 agykit-hook.cmd）",
+                );
+            }
+        }
+    }
+}
+
+

@@ -1,6 +1,5 @@
 pub mod account;
 pub mod account_index_repair;
-pub mod agy_command;
 pub mod antigravity_capsule;
 pub mod antigravity_credential;
 pub mod antigravity_paths;

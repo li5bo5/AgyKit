@@ -6,7 +6,7 @@
 //! - 严格校验 `Chat ID` 白名单；所有通知与回执采用纯文本按 3800 字符安全分片，规避 MarkdownV2 转义报错丢消息；
 //! - 支持 `/acc`（兼容 `/account`）、`/acc <序号|关键词>`、`/refresh`、`/enable_all`、`/status`（兼容 `/statue`）、`/restart`、`/logs`。
 
-use crate::modules::{agy_command, antigravity_capsule, config, logger, process, quota};
+use crate::modules::{account, antigravity_capsule, config, logger, process, quota};
 use serde::Deserialize;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -524,8 +524,8 @@ async fn handle_account_cmd(token: &str, chat_id: i64, arg: &str) {
     let lookup_res = tokio::task::spawn_blocking(move || {
         let accounts = crate::modules::list_accounts()?;
         let current_id = crate::modules::get_current_account_id().ok().flatten();
-        match agy_command::lookup_account_by_arg(&accounts, &arg_owned) {
-            agy_command::AccountLookupResult::Matched(acc) => {
+        match account::lookup_account_by_arg(&accounts, &arg_owned) {
+            account::AccountLookupResult::Matched(acc) => {
                 if current_id.as_deref() == Some(acc.id.as_str()) {
                     return Err(format!("当前已在使用 {}，无需切换。", acc.email));
                 }
@@ -537,16 +537,16 @@ async fn handle_account_cmd(token: &str, chat_id: i64, arg: &str) {
                 }
                 Ok((acc.id.clone(), acc.email.clone()))
             }
-            agy_command::AccountLookupResult::NoAccounts => {
+            account::AccountLookupResult::NoAccounts => {
                 Err("暂无已保存账号。".to_string())
             }
-            agy_command::AccountLookupResult::OutOfRange { index, total } => {
+            account::AccountLookupResult::OutOfRange { index, total } => {
                 Err(format!("序号 {} 超出范围（有效范围 1..={}）。", index, total))
             }
-            agy_command::AccountLookupResult::NotFound(kw) => {
+            account::AccountLookupResult::NotFound(kw) => {
                 Err(format!("未找到匹配 {} 的账号，可发送 /account 查看列表。", kw))
             }
-            agy_command::AccountLookupResult::Ambiguous(kw, hits) => {
+            account::AccountLookupResult::Ambiguous(kw, hits) => {
                 let items: Vec<String> = hits
                     .into_iter()
                     .map(|(i, a)| format!("[{}] {}", i + 1, a.email))
@@ -570,6 +570,19 @@ async fn handle_account_cmd(token: &str, chat_id: i64, arg: &str) {
             return;
         }
     };
+
+    if let Some(rem_secs) = crate::service::account_switch_cooldown_remaining_secs() {
+        let _ = send_plain_message(
+            token,
+            chat_id,
+            &format!(
+                "⏳ 切号冷却中（1 分钟内禁止连续切号），请在 {} 秒后再试。",
+                rem_secs
+            ),
+        )
+        .await;
+        return;
+    }
 
     let _ = send_plain_message(
         token,
@@ -638,7 +651,7 @@ async fn handle_enable_all_cmd(token: &str, chat_id: i64) {
 }
 
 async fn handle_status_cmd(token: &str, chat_id: i64) {
-    let text = tokio::task::spawn_blocking(|| antigravity_capsule::collect_status_summary(true))
+    let text = tokio::task::spawn_blocking(antigravity_capsule::collect_status_summary)
         .await
         .unwrap_or_else(|_| "采集运行状态失败".to_string());
 
@@ -742,16 +755,6 @@ fn compact_tg_info_message(msg: &str) -> String {
             "已同步"
         };
         return format!("[启动] 跟随启动快捷方式已同步（{}）", state);
-    }
-    if let Some(rest) = msg.strip_prefix("[AgyCommand] 已同步固定 Hook 转发脚本:") {
-        let exe_name = rest
-            .rsplit("->")
-            .next()
-            .map(str::trim)
-            .and_then(|p| p.rsplit(['\\', '/']).next())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("AgyKit.exe");
-        return format!("[Hook] 已更新转发脚本 → {}", exe_name);
     }
     msg.to_string()
 }

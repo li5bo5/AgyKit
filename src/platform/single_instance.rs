@@ -6,7 +6,7 @@
 //! - `SingleInstanceGuard::drop` 优雅停止监听线程，避免退出期竞态。
 
 use crate::events::{self, AppEvent};
-use crate::modules::{agy_command, logger};
+use crate::modules::logger;
 
 pub const LAUNCH_ANTIGRAVITY_ARG: &str = "--launch-antigravity";
 
@@ -116,11 +116,10 @@ mod win {
         }
         let pipe_name = session_pipe_name();
         if already_exists {
-            let needs_foreground = agy_command::parse_switch_account_arg(args).is_none()
-                && !args.iter().any(|arg| arg == LAUNCH_ANTIGRAVITY_ARG);
+            let needs_foreground = !args.iter().any(|arg| arg == LAUNCH_ANTIGRAVITY_ARG);
             unsafe {
                 CloseHandle(handle);
-                // 仅在需要唤醒主窗口时才放宽前台权限，后台切号/跟随启动不放宽
+                // 仅在需要唤醒主窗口时才放宽前台权限，跟随启动不放宽
                 if needs_foreground {
                     let _ = AllowSetForegroundWindow(ASFW_ANY);
                 }
@@ -305,9 +304,7 @@ mod win {
 pub use win::acquire_or_forward;
 
 pub fn dispatch_forwarded_args(args: &[String]) {
-    if let Some(account_id) = agy_command::parse_switch_account_arg(args) {
-        events::emit(AppEvent::SwitchFromCli { account_id });
-    } else if args.iter().any(|arg| arg == LAUNCH_ANTIGRAVITY_ARG) {
+    if args.iter().any(|arg| arg == LAUNCH_ANTIGRAVITY_ARG) {
         events::emit(AppEvent::LaunchAntigravity);
     } else {
         events::emit(AppEvent::ShowMainWindow);
@@ -319,15 +316,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn forwarded_arg_parsing_matches_cli_contract() {
-        let args = vec![
+    fn launch_antigravity_arg_constant_matches_contract() {
+        let args = [
             "AgyKit.exe".to_string(),
-            "--switch-account".to_string(),
-            "acc_1".to_string(),
+            LAUNCH_ANTIGRAVITY_ARG.to_string(),
         ];
-        assert_eq!(
-            agy_command::parse_switch_account_arg(&args).as_deref(),
-            Some("acc_1")
-        );
+        assert!(args.iter().any(|arg| arg == LAUNCH_ANTIGRAVITY_ARG));
     }
 }

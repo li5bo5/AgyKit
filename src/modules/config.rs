@@ -43,9 +43,6 @@ pub struct UserConfig {
     /// 活跃热账号定时强刷间隔（分钟）：0(关闭) | 1 | 3 | 5 | 10
     #[serde(default = "default_quota_refresh_minutes")]
     pub quota_refresh_minutes: u32,
-    /// 是否启用本地对话框 `/acc` 纯 PreInvocation Hook
-    #[serde(default = "default_true")]
-    pub hook_account_enabled: bool,
     /// 是否启用内置 Telegram 控制面与切号通知（关闭时不启动轮询协程、不占运行内存）
     #[serde(default)]
     pub telegram_enabled: bool,
@@ -70,7 +67,6 @@ impl Default for UserConfig {
             capsule_enabled: true,
             auto_switch_mode: default_auto_switch_mode(),
             quota_refresh_minutes: default_quota_refresh_minutes(),
-            hook_account_enabled: true,
             telegram_enabled: false,
             telegram_chat_id: String::new(),
             hide_tray: false,
@@ -272,14 +268,13 @@ mod tests {
 
     #[test]
     fn legacy_auto_refresh_minutes_is_ignored_and_new_defaults_apply() {
-        let legacy_json = r#"{"theme":"dark","autoRefreshMinutes":5,"capsuleEnabled":false,"autoResumeAfterSwitch":true,"autoUpdateOnIdle":true}"#;
+        let legacy_json = r#"{"theme":"dark","autoRefreshMinutes":5,"hookAccountEnabled":true,"capsuleEnabled":false,"autoResumeAfterSwitch":true,"autoUpdateOnIdle":true}"#;
         let parsed: UserConfig = serde_json::from_str(legacy_json).unwrap();
         let cfg = sanitize_config(parsed);
         assert_eq!(cfg.theme, "dark");
         assert!(!cfg.capsule_enabled);
         assert_eq!(cfg.auto_switch_mode, "off");
         assert_eq!(cfg.quota_refresh_minutes, 3);
-        assert!(cfg.hook_account_enabled);
         assert!(!cfg.telegram_enabled);
     }
 
