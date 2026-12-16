@@ -146,7 +146,6 @@ impl ExhaustedQuotaTarget {
 pub(crate) struct AutoRotateSelection {
     pub account_id: String,
     pub account_email: String,
-    pub target: ExhaustedQuotaTarget,
     pub reason: String,
 }
 
@@ -174,11 +173,20 @@ pub(crate) fn detect_exhausted_target_for_mode(
     } else if trimmed.eq_ignore_ascii_case("claude") {
         claude_zero.then_some(ExhaustedQuotaTarget::Claude)
     } else if trimmed.eq_ignore_ascii_case("both") {
-        match (gemini_zero, claude_zero) {
-            (true, true) => Some(ExhaustedQuotaTarget::Both),
-            (true, false) => Some(ExhaustedQuotaTarget::Gemini),
-            (false, true) => Some(ExhaustedQuotaTarget::Claude),
-            (false, false) => None,
+        let has_gemini = d.gemini_5h.is_some() || d.gemini_weekly.is_some();
+        let has_claude = d.claude_5h.is_some() || d.claude_weekly.is_some();
+        let all_present_exhausted = (has_gemini || has_claude)
+            && (!has_gemini || gemini_zero)
+            && (!has_claude || claude_zero);
+        if !all_present_exhausted {
+            None
+        } else {
+            match (has_gemini, has_claude) {
+                (true, true) => Some(ExhaustedQuotaTarget::Both),
+                (true, false) => Some(ExhaustedQuotaTarget::Gemini),
+                (false, true) => Some(ExhaustedQuotaTarget::Claude),
+                (false, false) => None,
+            }
         }
     } else {
         None
@@ -285,7 +293,6 @@ pub(crate) fn select_best_auto_rotate_candidate(
                 AutoRotateSelection {
                     account_id: acc.id.clone(),
                     account_email: acc.email.clone(),
-                    target,
                     reason,
                 },
             ));
@@ -594,6 +601,38 @@ mod tests {
         );
         assert_eq!(
             detect_exhausted_target_for_mode(cur.quota.as_ref().unwrap(), "both", now),
+            None
+        );
+        assert_eq!(
+            detect_exhausted_target_for_mode(cur.quota.as_ref().unwrap(), "gemini", now),
+            Some(ExhaustedQuotaTarget::Gemini)
+        );
+        let pro_both_zero = make_acc(
+            "pro_both_zero",
+            "PRO",
+            Some(false),
+            Some("Pro"),
+            Some((0, "2026-11-30T14:00:00Z")),
+            Some((30, "2026-12-03T10:00:00Z")),
+            Some((0, "2026-11-30T14:00:00Z")),
+            Some((50, "2026-12-03T10:00:00Z")),
+        );
+        assert_eq!(
+            detect_exhausted_target_for_mode(pro_both_zero.quota.as_ref().unwrap(), "both", now),
+            Some(ExhaustedQuotaTarget::Both)
+        );
+        let edu_zero = make_acc(
+            "edu_zero",
+            "PRO",
+            Some(true),
+            Some("Edu"),
+            Some((0, "2026-11-30T14:00:00Z")),
+            Some((30, "2026-12-03T10:00:00Z")),
+            None,
+            None,
+        );
+        assert_eq!(
+            detect_exhausted_target_for_mode(edu_zero.quota.as_ref().unwrap(), "both", now),
             Some(ExhaustedQuotaTarget::Gemini)
         );
         let edu_enabled_sooner = make_acc(
@@ -643,13 +682,27 @@ mod tests {
         assert_eq!(picked_gemini.account_id, "edu_soon");
 
         let picked_claude = select_best_auto_rotate_candidate(
-            &[cur, edu_enabled_sooner, pro_paused, pro_later_wk],
+            &[
+                cur,
+                edu_enabled_sooner.clone(),
+                pro_paused.clone(),
+                pro_later_wk.clone(),
+            ],
             "cur",
             ExhaustedQuotaTarget::Claude,
             now,
         )
         .expect("should pick pro_later_wk for Claude");
         assert_eq!(picked_claude.account_id, "pro_later_wk");
+
+        let picked_both_from_edu = select_best_auto_rotate_candidate(
+            &[edu_zero, edu_enabled_sooner, pro_paused, pro_later_wk],
+            "edu_zero",
+            ExhaustedQuotaTarget::Both,
+            now,
+        )
+        .expect("should prioritize dual-group pro_later_wk for Both");
+        assert_eq!(picked_both_from_edu.account_id, "pro_later_wk");
     }
 
     #[test]

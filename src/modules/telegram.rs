@@ -627,12 +627,7 @@ async fn handle_refresh_cmd(token: &str, chat_id: i64) {
             let list_text = tokio::task::spawn_blocking(format_telegram_accounts_list)
                 .await
                 .unwrap_or_else(|_| "读取账号列表失败".to_string());
-            let prefix = if msg.contains("稍后") {
-                format!("⏳ {}", msg)
-            } else {
-                format!("✅ {}", msg)
-            };
-            format!("{}\n\n{}", prefix, list_text)
+            format!("✅ {}\n\n{}", msg, list_text)
         }
         Err(err) => format!("❌ 刷新额度失败：{}", err),
     };

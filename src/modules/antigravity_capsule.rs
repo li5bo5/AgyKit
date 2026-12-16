@@ -134,6 +134,7 @@ static LAST_QUOTA_UNALIGNED_ATTEMPT: OnceLock<Mutex<Option<Instant>>> = OnceLock
 static LAST_FLOATING_SNAP: OnceLock<Mutex<FloatingBarSnapshot>> = OnceLock::new();
 static AUTO_ROTATE_STATE: OnceLock<Mutex<AutoRotateState>> = OnceLock::new();
 static AUTO_ROTATE_CANCEL_NOTIFY: OnceLock<Notify> = OnceLock::new();
+static QUOTA_SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const LS_QUOTA_SYNC_INTERVAL: Duration = Duration::from_secs(3);
 const LS_QUOTA_IDLE_BACKOFF_INTERVAL: Duration = Duration::from_secs(20);
@@ -144,7 +145,6 @@ const AUTO_ROTATE_COUNTDOWN_SECS: u8 = 10;
 const HUB_RPC_DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
 const HUB_RPC_FORCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(8);
 const HUB_RPC_SWITCH_FLUSH_FORCE_TIMEOUT: Duration = Duration::from_secs(3);
-const MANUAL_FORCE_REFRESH_SYNC_WAIT: Duration = Duration::from_secs(5);
 
 struct ForceRefreshGuard;
 
@@ -1727,10 +1727,100 @@ fn update_floor_slot(slot: &mut Option<(i32, String)>, pct: i32, reset_time: &st
     }
 }
 
-/// 从 `GetUserStatus` 提取套餐档位、Pro 模型锁态，以及按 5h/周窗口（阈值 5h + 5min）归类的模型实时额度下限
+#[derive(Debug, Default, Clone, Copy)]
+struct SummaryGroupWindowHint {
+    weekly_pct: Option<i32>,
+    weekly_reset_ts: Option<i64>,
+    five_hour_pct: Option<i32>,
+    five_hour_reset_ts: Option<i64>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SummaryWindowHints {
+    gemini: SummaryGroupWindowHint,
+    claude: SummaryGroupWindowHint,
+}
+
+fn parse_rfc3339_ts(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .map(|dt| dt.timestamp())
+}
+
+fn extract_summary_window_hints(
+    incoming: &[(String, Option<String>, i32, String)],
+) -> SummaryWindowHints {
+    let mut hints = SummaryWindowHints::default();
+    for (bucket_id, _, pct, rt) in incoming {
+        let lower = bucket_id.trim().to_ascii_lowercase();
+        let ts = parse_rfc3339_ts(rt);
+        match lower.as_str() {
+            "gemini-weekly" | "gemini:weekly" => {
+                hints.gemini.weekly_pct = Some(*pct);
+                hints.gemini.weekly_reset_ts = ts;
+            }
+            "gemini-5h" | "gemini:5h" => {
+                hints.gemini.five_hour_pct = Some(*pct);
+                hints.gemini.five_hour_reset_ts = ts;
+            }
+            "3p-weekly" | "claude:weekly" => {
+                hints.claude.weekly_pct = Some(*pct);
+                hints.claude.weekly_reset_ts = ts;
+            }
+            "3p-5h" | "claude:5h" => {
+                hints.claude.five_hour_pct = Some(*pct);
+                hints.claude.five_hour_reset_ts = ts;
+            }
+            _ => {}
+        }
+    }
+    hints
+}
+
+/// 归类 `GetUserStatus` 单模型实时额度下限所属窗口：
+/// 大于 `5h 5min` 必为周窗口；落入 `<= 5h 5min` 时优先比对汇总桶 `weekly` / `5h` 真实 `resetTime`（120s 容差），
+/// 防止周周期最后 5 小时内把周瓶颈误压到 `5h` 桶。
+fn classify_live_floor_is_long(
+    reset_ts: Option<i64>,
+    now_ts: i64,
+    hint: SummaryGroupWindowHint,
+) -> bool {
+    const FIVE_HOUR_WINDOW_THRESHOLD_SECS: i64 = 5 * 3600 + 300;
+    const RESET_TIME_MATCH_TOLERANCE_SECS: i64 = 120;
+
+    let Some(ts) = reset_ts else {
+        return false;
+    };
+    if ts - now_ts > FIVE_HOUR_WINDOW_THRESHOLD_SECS {
+        return true;
+    }
+    let matches_wk = hint
+        .weekly_reset_ts
+        .is_some_and(|wk_ts| (ts - wk_ts).abs() <= RESET_TIME_MATCH_TOLERANCE_SECS);
+    if !matches_wk {
+        return false;
+    }
+    let matches_h5 = hint
+        .five_hour_reset_ts
+        .is_some_and(|h5_ts| (ts - h5_ts).abs() <= RESET_TIME_MATCH_TOLERANCE_SECS);
+    if !matches_h5 {
+        return true;
+    }
+    match (hint.weekly_pct, hint.five_hour_pct) {
+        (Some(wk_pct), Some(h5_pct)) => wk_pct <= h5_pct,
+        _ => true,
+    }
+}
+
+/// 从 `GetUserStatus` 提取套餐档位、Pro 模型锁态，以及按 5h/周窗口归类的模型实时额度下限
 fn extract_live_user_tier_info_at(
     user_status: Option<&serde_json::Value>,
     now_ts: i64,
+    window_hints: SummaryWindowHints,
 ) -> LiveUserTierInfo {
     let Some(root) = user_status.and_then(|v| v.get("userStatus").or(Some(v))) else {
         return LiveUserTierInfo::default();
@@ -1844,8 +1934,12 @@ fn extract_live_user_tier_info_at(
                         if let Some(frac) = frac_opt {
                             let pct = crate::modules::quota::fraction_to_percentage(frac);
                             if pct < 100 {
-                                let is_long =
-                                    reset_ts.is_some_and(|ts| ts - now_ts > 5 * 3600 + 300);
+                                let hint = if is_gemini_model {
+                                    window_hints.gemini
+                                } else {
+                                    window_hints.claude
+                                };
+                                let is_long = classify_live_floor_is_long(reset_ts, now_ts, hint);
                                 if is_gemini_model {
                                     if is_long {
                                         update_floor_slot(&mut quota_floors.gemini_long, pct, rt);
@@ -2069,7 +2163,8 @@ fn build_quota_data_from_ls_summary_items(
         return None;
     }
     let now_ts = chrono::Utc::now().timestamp();
-    let live_tier = extract_live_user_tier_info_at(user_status, now_ts);
+    let window_hints = extract_summary_window_hints(&incoming);
+    let live_tier = extract_live_user_tier_info_at(user_status, now_ts, window_hints);
     Some(merge_ls_summary_into_quota(None, incoming, &live_tier, now_ts))
 }
 
@@ -2113,6 +2208,14 @@ pub async fn flush_current_hot_account_quota_before_switch() {
         .ok()
         .flatten()
     else {
+        return;
+    };
+    let Ok(_sync_guard) =
+        tokio::time::timeout(HUB_RPC_SWITCH_FLUSH_FORCE_TIMEOUT, QUOTA_SYNC_LOCK.lock()).await
+    else {
+        crate::modules::logger::log_warn(
+            "[Switch] 等待配额同步锁超时（3s），跳过切前刷盘以免阻断切号",
+        );
         return;
     };
     let allow_force = crate::modules::config::get_user_config().quota_refresh_minutes > 0;
@@ -2183,7 +2286,8 @@ const RESET_FULL_MIN_TIME_ADVANCE_SECS: i64 = 300;
 const RESET_SURGE_MIN_TIME_ADVANCE_SECS: i64 = 600;
 const RESET_SURGE_MIN_NEW_WINDOW_SECS: i64 = 6 * 86_400;
 /// 谷歌提前重置仅针对 Gemini 周限额（Claude 额度独立计算，不参与检测与冷号联动）
-const EARLY_RESET_WEEKLY_BUCKETS: [&str; 1] = ["gemini-weekly"];
+const EARLY_RESET_WEEKLY_BUCKET_GROUPS: [(&str, &[&str]); 1] =
+    [("gemini-weekly", &["gemini-weekly", "gemini:weekly"])];
 
 fn effective_tier_rank(quota: &crate::models::QuotaData) -> u8 {
     if crate::modules::quota::is_ultra_quota(quota) {
@@ -2223,19 +2327,17 @@ fn detect_early_reset_buckets(
         return Vec::new();
     }
     let mut triggered = Vec::new();
-    for bucket in EARLY_RESET_WEEKLY_BUCKETS {
-        let Some(prev_slot) = prev
-            .models
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(bucket))
-        else {
+    for &(canonical_bucket, aliases) in &EARLY_RESET_WEEKLY_BUCKET_GROUPS {
+        let Some(prev_slot) = prev.models.iter().find(|m| {
+            let trimmed = m.name.trim();
+            aliases.iter().any(|a| trimmed.eq_ignore_ascii_case(a))
+        }) else {
             continue;
         };
-        let Some(next_slot) = next
-            .models
-            .iter()
-            .find(|m| m.name.eq_ignore_ascii_case(bucket))
-        else {
+        let Some(next_slot) = next.models.iter().find(|m| {
+            let trimmed = m.name.trim();
+            aliases.iter().any(|a| trimmed.eq_ignore_ascii_case(a))
+        }) else {
             continue;
         };
         let prev_pct = prev_slot.percentage.clamp(0, 100);
@@ -2273,7 +2375,7 @@ fn detect_early_reset_buckets(
             })
         };
         if is_valid_reset {
-            triggered.push(bucket);
+            triggered.push(canonical_bucket);
         }
     }
     triggered
@@ -2419,7 +2521,8 @@ fn apply_ls_summary_items_to_account(
     let prev_lock = prev_quota.and_then(|q| q.has_paid_pro_lock);
     let prev_model_count = prev_quota.map(|q| q.models.len()).unwrap_or(0);
 
-    let live_tier = extract_live_user_tier_info_at(user_status, now_ts);
+    let window_hints = extract_summary_window_hints(&incoming_buckets);
+    let live_tier = extract_live_user_tier_info_at(user_status, now_ts, window_hints);
     let next_quota = merge_ls_summary_into_quota(prev_quota, incoming_buckets, &live_tier, now_ts);
 
     let mut confirmed_reset_buckets: Vec<&'static str> = Vec::new();
@@ -2504,20 +2607,31 @@ fn apply_ls_summary_items_to_account(
     })
 }
 
-/// 判断所有应生效的 5h 桶是否均满额（100%），用于决定是否退避至 20s 慢轮询。
-/// 防止空洞为真：`gemini_5h` 必须存在且满额；具备 Claude 能力时 `claude_5h` 也必须存在且满额。
+/// 判断所有应生效的短周期额度桶是否均满额（100%），用于决定无对话活动时是否退避至 20s 慢轮询：
+/// 存在 `gemini_5h` 时检查 `gemini_5h`，无 `gemini_5h` 时（如 Free 账号）回退检查 `gemini_weekly`；
+/// 具备 Claude 能力时 `claude_5h` 必须存在且满额。
 fn is_quota_all_5h_full(quota: &crate::models::QuotaData, now_ts: i64) -> bool {
     let dq = crate::modules::quota::extract_display_quotas(quota);
-    let g5_full = dq.gemini_5h.as_ref().is_some_and(|m| {
+    let gemini_full = if let Some(ref g5) = dq.gemini_5h {
         crate::modules::quota::project_bucket(
             crate::modules::quota::BucketKind::FiveHour,
-            m,
+            g5,
             now_ts,
         )
         .percentage
             >= 100
-    });
-    if !g5_full {
+    } else {
+        dq.gemini_weekly.as_ref().is_some_and(|gw| {
+            crate::modules::quota::project_bucket(
+                crate::modules::quota::BucketKind::Weekly,
+                gw,
+                now_ts,
+            )
+            .percentage
+                >= 100
+        })
+    };
+    if !gemini_full {
         return false;
     }
     let expects_claude = dq.claude_weekly.is_some()
@@ -2575,13 +2689,18 @@ async fn maybe_trigger_auto_rotate_if_exhausted(
         }
     }
 
+    let selection_target = if mode == "both" {
+        crate::modules::quota::ExhaustedQuotaTarget::Both
+    } else {
+        exhausted_target
+    };
     let current_id_owned = current_id.to_string();
     let candidate = tokio::task::spawn_blocking(move || {
         let accounts = crate::modules::list_accounts().ok()?;
         let selection = crate::modules::quota::select_best_auto_rotate_candidate(
             &accounts,
             &current_id_owned,
-            exhausted_target,
+            selection_target,
             now_ts,
         )?;
         let label_states = crate::modules::quota::resolve_account_label_states(&accounts);
@@ -2665,7 +2784,7 @@ async fn maybe_trigger_auto_rotate_if_exhausted(
     let target_email = selection.account_email.clone();
     let from_id = current_id.to_string();
     let from_email = current_email.to_string();
-    let exhausted_label = selection.target.label().to_string();
+    let exhausted_label = exhausted_target.label().to_string();
     crate::modules::logger::log_info(&format!(
         "[AutoRotate] 检测到 {} {} 组余额归零 (mode={})，优选已启用账号 {}（{}），启动 {}s 顶栏倒计时",
         from_email,
@@ -2789,7 +2908,135 @@ async fn maybe_trigger_auto_rotate_if_exhausted(
     });
 }
 
-/// 触发强刷后不调用 `invalidate_ls_quota_cache()` 也不直接写库，仅清 `LAST_QUOTA_SYNC` 唤醒主循环统一对齐落盘（保留 `PENDING_LIVE_RESET` 与已核验邮箱）。
+enum HotQuotaBundleOutcome {
+    Synced,
+    NoManagedAccount,
+    IdentityUnaligned,
+    EmptyQuotaBuckets,
+}
+
+fn mark_quota_unaligned_backoff_now() {
+    if let Ok(mut guard) = LAST_QUOTA_UNALIGNED_ATTEMPT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        *guard = Some(Instant::now());
+    }
+}
+
+fn clear_quota_unaligned_backoff() {
+    if let Ok(mut guard) = LAST_QUOTA_UNALIGNED_ATTEMPT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        *guard = None;
+    }
+}
+
+async fn apply_hub_bundle_to_hot_account(
+    bundle: &serde_json::Value,
+    cur_brief: Option<(String, String)>,
+    active_conv_fp: Option<&str>,
+) -> HotQuotaBundleOutcome {
+    let Some((cur_id, cur_email_raw)) = cur_brief else {
+        if let Some(ls_email) = extract_single_aligned_ls_email(bundle) {
+            set_verified_ls_email(&ls_email);
+        }
+        mark_quota_unaligned_backoff_now();
+        return HotQuotaBundleOutcome::NoManagedAccount;
+    };
+    let cur_email = cur_email_raw.trim().to_string();
+
+    let single_ls_email = extract_single_aligned_ls_email(bundle);
+    let aligned_current =
+        is_bundle_aligned_with_local_fallback(bundle, &cur_email, single_ls_email.as_deref()).await;
+
+    let (target_acc_id, target_email, aligned) = if aligned_current {
+        (cur_id, cur_email, true)
+    } else if let Some(ref ls_email) = single_ls_email {
+        let ls_email_owned = ls_email.clone();
+        let matched_local = tokio::task::spawn_blocking(move || {
+            let list = crate::modules::list_accounts().ok()?;
+            let found = list
+                .into_iter()
+                .find(|a| a.email.eq_ignore_ascii_case(&ls_email_owned))?;
+            if !found.enabled {
+                let _ = crate::modules::account::set_account_enabled(&found.id, true);
+            }
+            let _ = crate::modules::account::restore_current_account_id(Some(found.id.clone()));
+            Some((found.id, found.email))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some((id, em)) = matched_local {
+            crate::modules::logger::log_info(&format!(
+                "[HubTelemetry] 检测到官方客户端当前登录账号为 {}，已自动对齐本地活跃账号",
+                em
+            ));
+            events::emit(AppEvent::AccountsChanged);
+            (id, em, true)
+        } else {
+            (cur_id, cur_email, false)
+        }
+    } else {
+        (cur_id, cur_email, false)
+    };
+
+    if !aligned {
+        mark_quota_unaligned_backoff_now();
+        return HotQuotaBundleOutcome::IdentityUnaligned;
+    }
+
+    set_verified_ls_email(&target_email);
+    let Some(items) = extract_quota_groups_array(bundle.get("quotaSummary")).cloned() else {
+        mark_quota_unaligned_backoff_now();
+        return HotQuotaBundleOutcome::EmptyQuotaBuckets;
+    };
+
+    let user_status = bundle.get("userStatus").cloned();
+    let acc_id = target_acc_id.clone();
+    let synced = tokio::task::spawn_blocking(move || {
+        apply_ls_summary_items_to_account(
+            &acc_id,
+            &items,
+            user_status.as_ref(),
+            QuotaApplyMode::LiveSessionPoll,
+        )
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some(outcome) = synced else {
+        mark_quota_unaligned_backoff_now();
+        return HotQuotaBundleOutcome::EmptyQuotaBuckets;
+    };
+
+    clear_quota_unaligned_backoff();
+    // 提前重置待二次复检时禁用 20s 满额退避，确保 3s 后立即执行复检
+    let all_5h_full = !outcome.pending_recheck
+        && is_quota_all_5h_full(&outcome.latest_quota, chrono::Utc::now().timestamp());
+    if let Ok(mut guard) = LAST_QUOTA_SYNC.get_or_init(|| Mutex::new(None)).lock() {
+        let conv_fp = match active_conv_fp {
+            Some(fp) => fp.to_string(),
+            None => guard
+                .as_ref()
+                .filter(|(_, cached_email, _, _)| cached_email.eq_ignore_ascii_case(&target_email))
+                .map(|(_, _, fp, _)| fp.clone())
+                .unwrap_or_default(),
+        };
+        *guard = Some((Instant::now(), target_email.clone(), conv_fp, all_5h_full));
+    }
+    if outcome.changed {
+        events::emit(AppEvent::AccountsChanged);
+    }
+    maybe_trigger_auto_rotate_if_exhausted(&target_acc_id, &target_email, &outcome.latest_quota)
+        .await;
+    HotQuotaBundleOutcome::Synced
+}
+
+/// 持 `QUOTA_SYNC_LOCK` 直接发起强刷并复用统一对齐落盘与自动切号判定，消除与后台轮询竞态
 pub async fn request_force_quota_refresh() -> Result<String, String> {
     if crate::modules::account::ANTIGRAVITY_SWITCH_GATE.available_permits() == 0 {
         return Err("正在切换账号或原生登录中，请稍后再试".to_string());
@@ -2801,20 +3048,24 @@ pub async fn request_force_quota_refresh() -> Result<String, String> {
     else {
         return Err("客户端未运行".to_string());
     };
-    let Some(_guard) = try_acquire_force_refresh_guard() else {
+    let Some(_force_guard) = try_acquire_force_refresh_guard() else {
         return Err("正在刷新额度，请稍候".to_string());
     };
+    let _sync_guard = QUOTA_SYNC_LOCK.lock().await;
+    if crate::modules::account::ANTIGRAVITY_SWITCH_GATE.available_permits() == 0 {
+        return Err("正在切换账号或原生登录中，请稍后再试".to_string());
+    }
 
-    let Some((status, _)) = call_hub_rpc_with_timeout(
-        &hub,
-        "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
-        serde_json::json!({ "forceRefresh": true }),
-        HUB_RPC_FORCE_REFRESH_TIMEOUT,
-    )
-    .await
-    else {
+    let Some(bundle) = fetch_hub_quota_summary_bundle(&hub, true).await else {
         return Err("强刷请求超时或本地服务未响应".to_string());
     };
+    let status = bundle
+        .get("quotaHttpStatus")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if status == 0 {
+        return Err("强刷请求超时或本地服务未响应".to_string());
+    }
     if status != 200 {
         return Err(format!("刷新额度失败（HTTP {}）", status));
     }
@@ -2825,31 +3076,37 @@ pub async fn request_force_quota_refresh() -> Result<String, String> {
     {
         *guard = Some(Instant::now());
     }
-    if let Ok(mut guard) = LAST_QUOTA_SYNC.get_or_init(|| Mutex::new(None)).lock() {
-        *guard = None;
-    }
-    wake_capsule_now();
+    clear_quota_unaligned_backoff();
 
-    let deadline = Instant::now() + MANUAL_FORCE_REFRESH_SYNC_WAIT;
-    while Instant::now() < deadline {
-        let synced = LAST_QUOTA_SYNC
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .ok()
-            .is_some_and(|guard| guard.is_some());
-        if synced {
-            return Ok("额度已刷新".to_string());
+    let cur_brief = tokio::task::spawn_blocking(|| {
+        crate::modules::account::get_current_account_brief().ok().flatten()
+    })
+    .await
+    .ok()
+    .flatten();
+
+    set_runtime_state(true);
+    match apply_hub_bundle_to_hot_account(&bundle, cur_brief, None).await {
+        HotQuotaBundleOutcome::Synced => Ok("额度已刷新".to_string()),
+        HotQuotaBundleOutcome::NoManagedAccount => Err("尚未导入或选择本地账号".to_string()),
+        HotQuotaBundleOutcome::IdentityUnaligned => {
+            Err("当前客户端登录账号未与本地账号库对齐".to_string())
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        HotQuotaBundleOutcome::EmptyQuotaBuckets => Err("本地服务未返回有效额度数据".to_string()),
     }
-
-    Ok("已发出强刷，数据稍后更新".to_string())
 }
 
 async fn sync_hot_account_quota_via_hub(hub: &HubDaemonInfo, active_conv_fp: &str) -> bool {
     if crate::modules::account::ANTIGRAVITY_SWITCH_GATE.available_permits() == 0 {
         return false;
     }
+
+    let Ok(_sync_guard) = QUOTA_SYNC_LOCK.try_lock() else {
+        return runtime_state()
+            .lock()
+            .map(|s| s.hub_connected)
+            .unwrap_or(false);
+    };
 
     let cur_brief = tokio::task::spawn_blocking(|| {
         crate::modules::account::get_current_account_brief().ok().flatten()
@@ -2947,121 +3204,11 @@ async fn sync_hot_account_quota_via_hub(hub: &HubDaemonInfo, active_conv_fp: &st
     drop(force_guard);
 
     let Some(bundle) = bundle_opt else {
-        if let Ok(mut guard) = LAST_QUOTA_UNALIGNED_ATTEMPT
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-        {
-            *guard = Some(Instant::now());
-        }
+        mark_quota_unaligned_backoff_now();
         return false;
     };
 
-    let Some((cur_id, _)) = cur_brief else {
-        if let Some(ls_email) = extract_single_aligned_ls_email(&bundle) {
-            set_verified_ls_email(&ls_email);
-        }
-        if let Ok(mut guard) = LAST_QUOTA_UNALIGNED_ATTEMPT
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-        {
-            *guard = Some(Instant::now());
-        }
-        return true;
-    };
-
-    let single_ls_email = extract_single_aligned_ls_email(&bundle);
-    let aligned_current =
-        is_bundle_aligned_with_local_fallback(&bundle, &cur_email, single_ls_email.as_deref())
-            .await;
-
-    let (target_acc_id, target_email, aligned) = if aligned_current {
-        (cur_id.clone(), cur_email.clone(), true)
-    } else if let Some(ref ls_email) = single_ls_email {
-        let ls_email_owned = ls_email.clone();
-        let matched_local = tokio::task::spawn_blocking(move || {
-            let list = crate::modules::list_accounts().ok()?;
-            let found = list
-                .into_iter()
-                .find(|a| a.email.eq_ignore_ascii_case(&ls_email_owned))?;
-            if !found.enabled {
-                let _ = crate::modules::account::set_account_enabled(&found.id, true);
-            }
-            let _ = crate::modules::account::restore_current_account_id(Some(found.id.clone()));
-            Some((found.id, found.email))
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some((id, em)) = matched_local {
-            crate::modules::logger::log_info(&format!(
-                "[HubTelemetry] 检测到官方客户端当前登录账号为 {}，已自动对齐本地活跃账号",
-                em
-            ));
-            events::emit(AppEvent::AccountsChanged);
-            (id, em, true)
-        } else {
-            (cur_id.clone(), cur_email.clone(), false)
-        }
-    } else {
-        (cur_id.clone(), cur_email.clone(), false)
-    };
-
-    if !aligned {
-        if let Ok(mut guard) = LAST_QUOTA_UNALIGNED_ATTEMPT
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-        {
-            *guard = Some(Instant::now());
-        }
-        return true;
-    }
-
-    if let Ok(mut guard) = LAST_QUOTA_UNALIGNED_ATTEMPT
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-    {
-        *guard = None;
-    }
-
-    set_verified_ls_email(&target_email);
-    if let Some(items) = extract_quota_groups_array(bundle.get("quotaSummary")).cloned() {
-        let user_status = bundle.get("userStatus").cloned();
-        let acc_id = target_acc_id.clone();
-        let synced = tokio::task::spawn_blocking(move || {
-            apply_ls_summary_items_to_account(
-                &acc_id,
-                &items,
-                user_status.as_ref(),
-                QuotaApplyMode::LiveSessionPoll,
-            )
-        })
-        .await
-        .ok()
-        .flatten();
-
-        if let Some(outcome) = synced {
-            // 提前重置待二次复检时禁用 20s 满额退避，确保 3s 后立即执行复检
-            let all_5h_full = !outcome.pending_recheck
-                && is_quota_all_5h_full(&outcome.latest_quota, chrono::Utc::now().timestamp());
-            if let Ok(mut guard) = LAST_QUOTA_SYNC.get_or_init(|| Mutex::new(None)).lock() {
-                *guard = Some((
-                    Instant::now(),
-                    target_email.clone(),
-                    active_conv_fp.to_string(),
-                    all_5h_full,
-                ));
-            }
-            if outcome.changed {
-                events::emit(AppEvent::AccountsChanged);
-            }
-            maybe_trigger_auto_rotate_if_exhausted(
-                &target_acc_id,
-                &target_email,
-                &outcome.latest_quota,
-            )
-            .await;
-        }
-    }
+    let _ = apply_hub_bundle_to_hot_account(&bundle, cur_brief, Some(active_conv_fp)).await;
     true
 }
 
@@ -3418,7 +3565,11 @@ mod tests {
         });
 
         let now = chrono::Utc::now().timestamp();
-        let live_tier = extract_live_user_tier_info_at(Some(&user_status), now);
+        let live_tier = extract_live_user_tier_info_at(
+            Some(&user_status),
+            now,
+            extract_summary_window_hints(&incoming),
+        );
         assert_eq!(live_tier.subscription_tier.as_deref(), Some("free-tier"));
         assert_eq!(live_tier.has_paid_pro_lock, Some(true));
 
@@ -3452,7 +3603,11 @@ mod tests {
                 }
             }
         });
-        let info = extract_live_user_tier_info_at(Some(&user_status), chrono::Utc::now().timestamp());
+        let info = extract_live_user_tier_info_at(
+            Some(&user_status),
+            chrono::Utc::now().timestamp(),
+            SummaryWindowHints::default(),
+        );
         assert_eq!(info.subscription_tier.as_deref(), Some("g1-pro-tier"));
         assert_eq!(info.has_paid_pro_lock, Some(false));
     }
@@ -3656,7 +3811,11 @@ mod tests {
                 }
             }
         });
-        let live_tier = extract_live_user_tier_info_at(Some(&user_status), now);
+        let live_tier = extract_live_user_tier_info_at(
+            Some(&user_status),
+            now,
+            extract_summary_window_hints(&lagging_incoming),
+        );
         let merged = merge_ls_summary_into_quota(None, lagging_incoming, &live_tier, now);
         let dq = crate::modules::quota::extract_display_quotas(&merged);
         assert_eq!(dq.gemini_5h.as_ref().unwrap().percentage, 0);
@@ -3735,7 +3894,11 @@ mod tests {
                 }
             }
         });
-        let live_exhausted = extract_live_user_tier_info_at(Some(&user_status_exhausted), now);
+        let live_exhausted = extract_live_user_tier_info_at(
+            Some(&user_status_exhausted),
+            now,
+            extract_summary_window_hints(&lagging_incoming),
+        );
         assert_eq!(live_exhausted.has_paid_pro_lock, Some(false));
         let merged = merge_ls_summary_into_quota(None, lagging_incoming.clone(), &live_exhausted, now);
         let dq = crate::modules::quota::extract_display_quotas(&merged);
@@ -3765,7 +3928,11 @@ mod tests {
                 }
             }
         });
-        let live_locked = extract_live_user_tier_info_at(Some(&user_status_locked), now);
+        let live_locked = extract_live_user_tier_info_at(
+            Some(&user_status_locked),
+            now,
+            extract_summary_window_hints(&lagging_incoming),
+        );
         assert_eq!(live_locked.has_paid_pro_lock, Some(true));
         let merged_locked = merge_ls_summary_into_quota(None, lagging_incoming, &live_locked, now);
         let dq_locked = crate::modules::quota::extract_display_quotas(&merged_locked);
@@ -3970,5 +4137,144 @@ mod tests {
 
         let empty = crate::models::QuotaData::new();
         assert!(!is_quota_all_5h_full(&empty, now_ts));
+
+        let mut free_full = crate::models::QuotaData::new();
+        free_full.subscription_tier = Some("free-tier".to_string());
+        free_full.add_model("gemini-weekly".to_string(), None, 100, String::new());
+        assert!(is_quota_all_5h_full(&free_full, now_ts));
+
+        let mut free_used = crate::models::QuotaData::new();
+        free_used.subscription_tier = Some("free-tier".to_string());
+        free_used.add_model(
+            "gemini-weekly".to_string(),
+            None,
+            95,
+            chrono::DateTime::from_timestamp(now_ts + 86400, 0)
+                .unwrap()
+                .to_rfc3339(),
+        );
+        assert!(!is_quota_all_5h_full(&free_used, now_ts));
+    }
+
+    #[test]
+    fn weekly_reset_under_five_hours_clamps_weekly_instead_of_five_hour_bucket() {
+        let now = 1_750_000_000i64;
+        let wk_in_4h = chrono::DateTime::from_timestamp(now + 4 * 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+        let h5_in_4h50m = chrono::DateTime::from_timestamp(now + 4 * 3600 + 50 * 60, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        // 1. 周限额距重置仅剩 4h（< 5h 5min）且为 20%，5h 满额未使用（100%，无 resetTime）：不得误压 5h 桶
+        let incoming_idle_5h = vec![
+            ("gemini-weekly".to_string(), None, 20, wk_in_4h.clone()),
+            ("gemini-5h".to_string(), None, 100, String::new()),
+            ("3p-weekly".to_string(), None, 100, String::new()),
+            ("3p-5h".to_string(), None, 100, String::new()),
+        ];
+        let user_status_wk_bottleneck = serde_json::json!({
+            "userStatus": {
+                "userTier": { "id": "g1-pro-tier", "name": "Google AI Pro" },
+                "cascadeModelConfigData": {
+                    "clientModelConfigs": [
+                        {
+                            "label": "Gemini 4 Carbon (High)",
+                            "quotaInfo": { "remainingFraction": 0.20, "resetTime": wk_in_4h }
+                        }
+                    ]
+                }
+            }
+        });
+        let live_idle = extract_live_user_tier_info_at(
+            Some(&user_status_wk_bottleneck),
+            now,
+            extract_summary_window_hints(&incoming_idle_5h),
+        );
+        let merged_idle = merge_ls_summary_into_quota(None, incoming_idle_5h, &live_idle, now);
+        let dq_idle = crate::modules::quota::extract_display_quotas(&merged_idle);
+        assert_eq!(dq_idle.gemini_weekly.as_ref().unwrap().percentage, 20);
+        assert_eq!(dq_idle.gemini_5h.as_ref().unwrap().percentage, 100);
+        assert!(dq_idle.gemini_5h.as_ref().unwrap().reset_time.is_empty());
+
+        // 2. 周限额最后 4h 内实际已耗尽归零（汇总滞后仍为 5%），5h 仍为 80%：应精准下压 weekly 至 0% 且保留 5h=80%
+        let incoming_lagging_wk = vec![
+            ("gemini-weekly".to_string(), None, 5, wk_in_4h.clone()),
+            ("gemini-5h".to_string(), None, 80, h5_in_4h50m),
+        ];
+        let user_status_wk_zero = serde_json::json!({
+            "userStatus": {
+                "userTier": { "id": "g1-pro-tier", "name": "Google AI Pro" },
+                "cascadeModelConfigData": {
+                    "clientModelConfigs": [
+                        {
+                            "label": "Gemini 4 Carbon (High)",
+                            "quotaInfo": { "resetTime": wk_in_4h }
+                        }
+                    ]
+                }
+            }
+        });
+        let live_zero = extract_live_user_tier_info_at(
+            Some(&user_status_wk_zero),
+            now,
+            extract_summary_window_hints(&incoming_lagging_wk),
+        );
+        let merged_zero = merge_ls_summary_into_quota(None, incoming_lagging_wk, &live_zero, now);
+        let dq_zero = crate::modules::quota::extract_display_quotas(&merged_zero);
+        assert_eq!(dq_zero.gemini_weekly.as_ref().unwrap().percentage, 0);
+        assert_eq!(dq_zero.gemini_5h.as_ref().unwrap().percentage, 80);
+
+        // 3. 若服务端把 5h 重置时间截齐到与周重置一致（均在 4h 后），按瓶颈侧（weekly=20% <= 5h=85%）归属 weekly
+        let incoming_same_rt = vec![
+            ("gemini-weekly".to_string(), None, 20, wk_in_4h.clone()),
+            ("gemini-5h".to_string(), None, 85, wk_in_4h.clone()),
+        ];
+        let user_status_same_rt = serde_json::json!({
+            "userStatus": {
+                "userTier": { "id": "g1-pro-tier", "name": "Google AI Pro" },
+                "cascadeModelConfigData": {
+                    "clientModelConfigs": [
+                        {
+                            "label": "Gemini 4 Carbon (High)",
+                            "quotaInfo": { "remainingFraction": 0.18, "resetTime": wk_in_4h }
+                        }
+                    ]
+                }
+            }
+        });
+        let live_same = extract_live_user_tier_info_at(
+            Some(&user_status_same_rt),
+            now,
+            extract_summary_window_hints(&incoming_same_rt),
+        );
+        let merged_same = merge_ls_summary_into_quota(None, incoming_same_rt, &live_same, now);
+        let dq_same = crate::modules::quota::extract_display_quotas(&merged_same);
+        assert_eq!(dq_same.gemini_weekly.as_ref().unwrap().percentage, 18);
+        assert_eq!(dq_same.gemini_5h.as_ref().unwrap().percentage, 85);
+    }
+
+    #[test]
+    fn early_reset_detects_colon_alias_gemini_weekly() {
+        let now = 1_750_000_000i64;
+        let far_future = chrono::DateTime::from_timestamp(now + 4 * 86400, 0)
+            .unwrap()
+            .to_rfc3339();
+        let extended_future = chrono::DateTime::from_timestamp(now + 7 * 86400, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        let mut prev = crate::models::QuotaData::new();
+        prev.subscription_tier = Some("g1-pro-tier".to_string());
+        prev.add_model("gemini:weekly".to_string(), None, 60, far_future);
+
+        let mut next = crate::models::QuotaData::new();
+        next.subscription_tier = Some("g1-pro-tier".to_string());
+        next.add_model("gemini:weekly".to_string(), None, 100, extended_future);
+
+        assert_eq!(
+            detect_early_reset_buckets(&prev, &next, now),
+            vec!["gemini-weekly"]
+        );
     }
 }

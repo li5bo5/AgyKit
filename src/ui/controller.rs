@@ -2135,12 +2135,7 @@ fn bind_window_callbacks(win: &AppWindow, ctrl: &Rc<RefCell<AppController>>) {
                     match res {
                         Ok(msg) => {
                             AppController::reload_accounts_async(rc);
-                            let kind = if msg.contains("稍后") {
-                                ToastKind::Info
-                            } else {
-                                ToastKind::Success
-                            };
-                            AppController::show_toast(rc, kind, msg);
+                            AppController::show_toast(rc, ToastKind::Success, msg);
                         }
                         Err(err) => AppController::show_toast(rc, ToastKind::Error, err),
                     }
