@@ -1,9 +1,3 @@
-//! AgyKit 用户配置模块
-//!
-//! - 仅保留核心运行时配置项，自动向后兼容忽略历史版本冗余字段（如 `autoRefreshMinutes`）；
-//! - 配置文件损坏时先尝试从 `.bak` 自动恢复，仍失败则进入 `Degraded` 熔断态并禁止覆写原磁盘文件；
-//! - Telegram Bot Token 独立经 AES-256-GCM 加密存储，不进入明文 `config.json` 与 `.bak`。
-
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,31 +25,28 @@ fn default_quota_refresh_minutes() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserConfig {
-    /// 显示模式："light" | "dark" | "system"
+    /// "light" | "dark" | "system"
     #[serde(default = "default_theme")]
     pub theme: String,
-    /// 是否显示 Antigravity 顶栏原生跟随悬浮窗（字段名沿用 capsuleEnabled 保持历史配置兼容）
+    /// 顶栏悬浮窗开关（序列化名沿用 capsuleEnabled 保持历史配置兼容）
     #[serde(default = "default_true")]
     pub capsule_enabled: bool,
-    /// 余额归零自动切号模式："off" | "gemini" | "claude" | "both"
+    /// "off" | "gemini" | "claude" | "both"
     #[serde(default = "default_auto_switch_mode")]
     pub auto_switch_mode: String,
-    /// 活跃热账号定时强刷间隔（分钟）：0(关闭) | 1 | 3 | 5 | 10
+    /// 定时强刷间隔（分钟）：0（关闭）| 1 | 3 | 5 | 10
     #[serde(default = "default_quota_refresh_minutes")]
     pub quota_refresh_minutes: u32,
-    /// 是否启用内置 Telegram 控制面与切号通知（关闭时不启动轮询协程、不占运行内存）
     #[serde(default)]
     pub telegram_enabled: bool,
-    /// Telegram 白名单 Chat ID（支持逗号/空白分隔多个 ID）
+    /// 白名单 Chat ID，支持逗号、分号或空白分隔多个 ID
     #[serde(default)]
     pub telegram_chat_id: String,
-    /// 是否隐藏系统托盘图标
     #[serde(default)]
     pub hide_tray: bool,
-    /// 是否通过桌面快捷方式跟随 Antigravity 客户端启动
     #[serde(default)]
     pub launch_with_antigravity: bool,
-    /// 自定义 Antigravity.exe 路径（为空时自动探测）
+    /// 为空时自动探测 Antigravity.exe 路径
     #[serde(default)]
     pub antigravity_app_path: String,
 }
@@ -173,7 +164,7 @@ pub fn get_user_config() -> UserConfig {
 
 pub fn save_user_config(config: &UserConfig) -> Result<UserConfig, String> {
     let path = config_file_path()?;
-    // 若尚未加载，先检查磁盘原文件是否完好，避免未加载直接覆盖已损坏但可抢救的配置
+    // 未加载时先校验磁盘原文件，损坏则熔断禁覆写以保留可抢救配置
     let is_degraded = {
         let state_opt = config_cache().read().ok().map(|g| g.clone());
         match state_opt {
@@ -206,9 +197,6 @@ pub fn save_user_config(config: &UserConfig) -> Result<UserConfig, String> {
     }
 
     let sanitized = sanitize_config(config.clone());
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {}", e))?;
-    }
     let content = serde_json::to_string_pretty(&sanitized)
         .map_err(|e| format!("序列化配置失败: {}", e))?;
     crate::modules::atomic_write::write_string_atomic(&path, &content)
@@ -219,7 +207,6 @@ pub fn save_user_config(config: &UserConfig) -> Result<UserConfig, String> {
     Ok(sanitized)
 }
 
-/// 读取独立加密存储的 Telegram Bot Token（不存在或为空返回空字符串）
 pub fn get_telegram_bot_token() -> String {
     let Ok(path) = telegram_token_file_path() else {
         return String::new();
@@ -237,7 +224,7 @@ pub fn get_telegram_bot_token() -> String {
     }
 }
 
-/// 使用 AES-256-GCM 密文保存 Telegram Bot Token（不写入明文 config.json 也不生成 .bak）
+/// 独立 AES-256-GCM 密文落盘且不生成 .bak，避免写入明文 config.json
 pub fn save_telegram_bot_token(token: &str) -> Result<(), String> {
     let path = telegram_token_file_path()?;
     crate::modules::secure_account_storage::write_encrypted_secret_string(
@@ -247,7 +234,6 @@ pub fn save_telegram_bot_token(token: &str) -> Result<(), String> {
     )
 }
 
-/// 解析白名单 Chat ID 列表（支持逗号、分号或空白分隔）
 pub fn parse_telegram_chat_ids(raw: &str) -> Vec<i64> {
     let mut ids = Vec::new();
     for part in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {

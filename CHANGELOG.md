@@ -1,5 +1,30 @@
 # AgyKit 更新日志
 
+## v1.5.0 (2026-12-16) — 切前 5h 额度精准同步 · 用量统计清空 · 依赖瘦身与全仓代码简化
+
+自 `v1.4.0` 以来的全部核心升级、缺陷修复与架构精简记录如下：
+
+### 一、切前 `5h` 额度精准同步与耗尽模型下压修复
+- **切号前跟随「额度强刷」开关同步**：切换账号关端前，若设置页开启了「额度强刷」（`quota_refresh_minutes > 0`），自动以 `3s` 短超时先向本机 `language_server` 发起 `RetrieveUserQuotaSummary({"forceRefresh": true})` 并在完成后再读取 `GetUserStatus` 等本地状态，彻底消除强刷并发读到旧缓存导致切出冷号残留非零余量（如 `5%`）的问题（超时或失败自动降级读缓存不拖慢切号）；当「额度强刷」设为「关闭」时保持 0 额外云端请求。
+- **修复耗尽禁用模型被跳过问题**：`extract_live_user_tier_info_at` 精确区分「套餐锁定禁用（`Paid Pro` / `allowedTiers`）」与「因额度耗尽置灰（`disabled: true` 且携带未过期 `resetTime`）」，放行耗尽模型参与 `0%` 实时下压，同时为 `3p` 桶补齐 `GPT` 模型标签归组。
+
+### 二、用量统计一键清空与本地日志零拷贝脱敏
+- **用量统计新增「清空」**：支持二次确认一键重置本地 Token 用量账本并保留当前会话游标，防止旧对话被重复补算；补充基础模型展示名规范化与宽窄布局控件复用。
+- **零拷贝日志脱敏与配置加固**：移除 `regex` 依赖，以纯字节扫描实现邮箱与 Telegram Bot Token 零拷贝日志脱敏，降低常驻内存与运行时开销。
+
+### 三、大幅依赖瘦身与全仓代码架构简化
+- **移除 8 个冗余第三方依赖**：精简 `Cargo.toml` 移除 `png`、`open`、`dirs`、`url`、`regex`、`rand`、`fs2`、`junction` 并裁剪 `reqwest` / `tokio` / `chrono` / `sysinfo` / `tracing-subscriber` 非必要特性；移除历史 `.antigravity_cockpit` 后台建链线程（保留零依赖只读兼容）。
+- **核心链路去重与性能提升**：
+  - 移除 `save_account` 冗余二次 AES-256-GCM 解密合并层，直接原子加密落盘；
+  - 统一三端黑盒快照构建、本地邮箱提取与「本机导入 / 原生登录」收尾落库，切号写凭据复用外层备份消除重复系统凭据读取；
+  - 新增零 `HashMap` 分配的单遍容错 Protobuf 解码器（`step_type = 15`）并归口 `.gemini/antigravity` 路径与 WAL 指纹至 [antigravity_paths.rs](src/modules/antigravity_paths.rs)；
+  - 移除平行忙碌标志 `NATIVE_LOGIN_CAPTURE_ACTIVE`，进程探测复用单次缓存快照，关闭「跟随启动」时冷启动少拉起 1 个 `powershell.exe`；
+  - 抽取 Win32 32 位顶向下 `TopDownDibSection` RAII 守卫替换 3 处裸 GDI 句柄样板；
+  - 账号卡片拖拽收拢为单轨索引并补齐越界校验，`AccountRowData` 重构为动态行切片消除 4 份重复槽位绑定；清理废弃 `session_id`、旧窗高 `620 -> 520` 强制重置及历史非汇总单模型校准兼容代码。
+- **文档与指令说明同步**：补齐 README Telegram `/refresh`、`/enable_all` 指令及 `/logs` 30 条精简日志说明。
+
+---
+
 ## v1.4.0 (2026-12-11) — 原生真透明低内存顶栏浮窗 · 10 秒可取消自动切号 · 体验与架构精简
 
 自 `v1.3.0` 以来的全部核心升级与修复记录如下：

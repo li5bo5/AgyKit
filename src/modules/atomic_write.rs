@@ -42,9 +42,10 @@ fn build_backup_path(path: &Path) -> Result<PathBuf, String> {
     let parent = path.parent().ok_or("无法定位目标目录")?;
     let file_name = path
         .file_name()
-        .and_then(|item| item.to_str())
         .ok_or_else(|| format!("无法解析目标文件名: {}", path.display()))?;
-    Ok(parent.join(format!("{}.bak", file_name)))
+    let mut backup_name = file_name.to_os_string();
+    backup_name.push(".bak");
+    Ok(parent.join(backup_name))
 }
 
 fn build_temp_file_path(parent: &Path, target: &Path, suffix: &str) -> PathBuf {
@@ -138,13 +139,7 @@ fn write_string_atomic_internal(
 }
 
 fn remove_secret_backup(path: &Path) -> Result<(), String> {
-    let parent = path.parent().ok_or("无法定位目标目录")?;
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| format!("无法解析目标文件名: {}", path.display()))?;
-    let mut backup_name = file_name.to_os_string();
-    backup_name.push(".bak");
-    let backup_path = parent.join(backup_name);
+    let backup_path = build_backup_path(path)?;
     match fs::remove_file(&backup_path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -175,7 +170,7 @@ pub fn write_string_atomic(path: &Path, content: &str) -> Result<(), String> {
     write_string_atomic_internal(path, content, true)
 }
 
-/// 原子替换目标文件且不生成 `.bak`（适用于外部官方客户端目录，如 `app_storage.json` / `hooks.json`，顺手清理历史残留 `.bak`）
+/// 不生成 `.bak` 并顺手清理历史残留 `.bak`，适用于外部客户端目录（如 `app_storage.json`、`hooks.json`）
 pub fn write_string_atomic_no_backup(path: &Path, content: &str) -> Result<(), String> {
     let lock = path_write_lock(path)?;
     let _guard = lock.lock().map_err(|_| "文件写入锁已损坏".to_string())?;
@@ -184,7 +179,6 @@ pub fn write_string_atomic_no_backup(path: &Path, content: &str) -> Result<(), S
     Ok(())
 }
 
-/// 清理指定目录下超过指定时长的崩溃残留 `.*.tmp.*` 临时文件
 pub fn cleanup_stale_temp_files(dir: &Path, max_age: std::time::Duration) -> usize {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
@@ -214,53 +208,19 @@ pub fn cleanup_stale_temp_files(dir: &Path, max_age: std::time::Duration) -> usi
     removed
 }
 
-/// Read, merge and replace under the same path lock used by ordinary writers.
-pub(crate) fn update_string_atomic<F>(path: &Path, build_content: F) -> Result<(), String>
-where
-    F: FnOnce(Option<&str>) -> Result<String, String>,
-{
-    let lock = path_write_lock(path)?;
-    let _guard = lock.lock().map_err(|_| "文件写入锁已损坏".to_string())?;
-    let current = match fs::read_to_string(path) {
-        Ok(content) => Some(content),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(format_io_error("读取待更新文件", path, &error)),
-    };
-    let content = build_content(current.as_deref())?;
-    if current.as_deref() == Some(content.as_str()) {
-        return Ok(());
-    }
-    write_string_atomic_internal(path, &content, true)
-}
-
-/// Atomically replace credential material without creating a plaintext .bak file.
+/// 原子替换敏感凭据文件，不生成并主动清理 `.bak` 防明文残留
 pub fn write_secret_string_atomic(path: &Path, content: &str) -> Result<(), String> {
     let lock = path_write_lock(path)?;
     let _guard = lock.lock().map_err(|_| "文件写入锁已损坏".to_string())?;
     write_secret_string_atomic_internal(path, content)
 }
 
-/// Restore an already validated snapshot without replacing the recovery backup
-/// with the damaged source, even if writing the replacement fails.
+/// 仅当目标文件 SHA-256 仍匹配 expected_hash 时原子写回已校验快照，且不覆写 `.bak`（防损坏源文件污染备份）
 pub(crate) fn restore_string_atomic_if_hash_matches(
     path: &Path,
     expected_hash: [u8; 32],
     content: &str,
 ) -> Result<bool, String> {
-    write_string_atomic_if_hash_matches_internal(path, expected_hash, false, || {
-        Ok(content.to_owned())
-    })
-}
-
-fn write_string_atomic_if_hash_matches_internal<F>(
-    path: &Path,
-    expected_hash: [u8; 32],
-    create_backup: bool,
-    build_content: F,
-) -> Result<bool, String>
-where
-    F: FnOnce() -> Result<String, String>,
-{
     let lock = path_write_lock(path)?;
     let _guard = lock.lock().map_err(|_| "文件写入锁已损坏".to_string())?;
     let current = match fs::read(path) {
@@ -272,8 +232,7 @@ where
     if current_hash != expected_hash {
         return Ok(false);
     }
-    let content = build_content()?;
-    write_string_atomic_internal(path, &content, create_backup)?;
+    write_string_atomic_internal(path, content, false)?;
     Ok(true)
 }
 
@@ -293,8 +252,7 @@ pub fn restore_from_backup(path: &Path) -> Result<bool, String> {
         return Ok(false);
     }
 
-    // Hold the same per-path write lock as normal writes so restore cannot race a
-    // concurrent CAS migration or delete on this path.
+    // 复用同路径写锁，防止回滚与并发写入、CAS 恢复或删除产生竞态
     let lock = path_write_lock(path)?;
     let _guard = lock.lock().map_err(|_| "文件写入锁已损坏".to_string())?;
 

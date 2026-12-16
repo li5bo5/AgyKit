@@ -9,7 +9,6 @@ pub const MIN_WIDTH: f64 = 560.0;
 pub const MIN_HEIGHT: f64 = 290.0;
 pub const DEFAULT_WIDTH: f64 = 1280.0;
 pub const DEFAULT_HEIGHT: f64 = 520.0;
-const LEGACY_DEFAULT_HEIGHT: f64 = 620.0;
 const MIN_VISIBLE_WIDTH: f64 = 64.0;
 const MIN_VISIBLE_HEIGHT: f64 = 48.0;
 const RESIZE_EDGE_LOGICAL_PX: f64 = 6.0;
@@ -24,7 +23,7 @@ pub const HT_BOTTOM: isize = 15;
 pub const HT_BOTTOMLEFT: isize = 16;
 pub const HT_BOTTOMRIGHT: isize = 17;
 
-/// 纯函数：按窗口物理外框与 DPI 计算 8 向缩放热区命中（四周 6px 边宽 + 四角 12px 延伸角区）
+/// 按窗口物理外框与 DPI 计算 8 向缩放热区命中（四周 6px 边宽、四角 12px 角区）
 pub fn hit_test_resize_border(px: i32, py: i32, rect: PhysicalRect, dpi: u32) -> Option<isize> {
     if px < rect.left || px >= rect.right || py < rect.top || py >= rect.bottom {
         return None;
@@ -150,7 +149,7 @@ pub fn clamp_size(width: f64, height: f64) -> (f64, f64) {
     (w, h)
 }
 
-/// 将窗口物理宽高与左上角位置钳制在目标显示器可用工作区 `rcWork` 内，避免高分屏/缩放溢出任务栏
+/// 将窗口物理尺寸与位置钳制在目标显示器可用工作区 `rcWork` 内（无预设位置时居中），避免溢出任务栏
 pub fn clamp_geometry_to_work_area(
     desired_x: Option<i32>,
     desired_y: Option<i32>,
@@ -185,14 +184,6 @@ fn has_visible_overlap(window: Rect2D, monitor: Rect2D, min_width: f64, min_heig
     overlap_width >= min_width && overlap_height >= min_height
 }
 
-fn normalize_loaded_height(height: f64) -> f64 {
-    if height.is_finite() && (height - LEGACY_DEFAULT_HEIGHT).abs() < 0.5 {
-        DEFAULT_HEIGHT
-    } else {
-        height
-    }
-}
-
 pub fn load_main_window_state() -> Option<MainWindowState> {
     let path = state_path().ok()?;
     if !path.exists() {
@@ -200,7 +191,7 @@ pub fn load_main_window_state() -> Option<MainWindowState> {
     }
     let content = std::fs::read_to_string(&path).ok()?;
     let mut state: MainWindowState = serde_json::from_str(&content).ok()?;
-    let (width, height) = clamp_size(state.width, normalize_loaded_height(state.height));
+    let (width, height) = clamp_size(state.width, state.height);
     state.width = width;
     state.height = height;
     if let Some(x) = state.x {
@@ -539,8 +530,8 @@ mod win {
         })
     }
 
-    /// 触发原生 Win32 标题栏拖动（保留 Aero Snap 且绝不吞掉双击最大化），
-    /// 拖动结束后立即无防抖落盘并返回最新最大化状态（修复 Aero Snap 拖顶后标题栏图标不同步）
+    /// 触发原生 Win32 标题栏拖动（保留 Aero Snap 且不吞掉双击最大化）；
+    /// 拖动结束后立即落盘并返回最新最大化状态，以同步 Aero Snap 拖顶触发的最大化图标
     pub fn start_drag(window: &slint::Window) -> bool {
         if let Some(hwnd) = extract_hwnd(window) {
             unsafe {
@@ -607,20 +598,18 @@ mod win {
     }
 
     /// 在 `show()` 之前预置 Slint 逻辑尺寸，避免首帧闪跳
-    pub fn preset_initial_size(window: &slint::Window) {
-        let state = load_main_window_state().unwrap_or_default();
+    pub fn preset_initial_size(window: &slint::Window, state: &MainWindowState) {
         let (w, h) = clamp_size(state.width, state.height);
         window.set_size(slint::LogicalSize::new(w as f32, h as f32));
     }
 
-    /// 当底层 `HWND` 就绪后恢复真实物理窗口位置、按目标显示器 `rcWork` 钳制宽高、多屏可见性校验与最大化状态
-    pub fn apply_hwnd_geometry(window: &slint::Window) -> bool {
+    /// 底层 `HWND` 就绪后挂载 8 向缩放子类化，并恢复物理位置、按 `rcWork` 钳制尺寸及最大化状态
+    pub fn apply_hwnd_geometry(window: &slint::Window, state: &MainWindowState) -> bool {
         let Some(hwnd) = extract_hwnd(window) else {
             return false;
         };
         install_resize_subclass(hwnd);
         let scale = (window.scale_factor() as f64).max(0.1);
-        let state = load_main_window_state().unwrap_or_default();
         let (w, h) = clamp_size(state.width, state.height);
         let raw_pw = (w * scale).round() as i32;
         let raw_ph = (h * scale).round() as i32;
@@ -763,12 +752,11 @@ mod win {
         next
     }
     pub fn bring_to_front(_window: &slint::Window) {}
-    pub fn preset_initial_size(window: &slint::Window) {
-        let state = load_main_window_state().unwrap_or_default();
+    pub fn preset_initial_size(window: &slint::Window, state: &MainWindowState) {
         let (w, h) = clamp_size(state.width, state.height);
         window.set_size(slint::LogicalSize::new(w as f32, h as f32));
     }
-    pub fn apply_hwnd_geometry(_window: &slint::Window) -> bool {
+    pub fn apply_hwnd_geometry(_window: &slint::Window, _state: &MainWindowState) -> bool {
         true
     }
     pub fn capture_and_save(_window: &slint::Window) {}
@@ -790,8 +778,6 @@ mod tests {
         assert_eq!(w, MIN_WIDTH);
         assert_eq!(h, 290.0);
         assert_eq!(DEFAULT_HEIGHT, 520.0);
-        assert_eq!(normalize_loaded_height(620.0), 520.0);
-        assert_eq!(normalize_loaded_height(480.0), 480.0);
     }
 
     #[test]
@@ -803,7 +789,7 @@ mod tests {
 
     #[test]
     fn clamp_geometry_respects_high_dpi_work_area_and_centers() {
-        // 模拟 1920x1080 在 150% 缩放下（实际工作区含任务栏 1920x1032），1280x800*1.5 = 1920x1200 超出高度
+        // 模拟 1920x1080 在 150% 缩放下（扣除任务栏后工作区 1920x1032），1280x800*1.5 = 1920x1200 超出高度
         let work = PhysicalRect {
             left: 0,
             top: 0,
@@ -901,7 +887,7 @@ mod tests {
         assert_eq!(hit_test_resize_border(500, 697, rect, 96), Some(HT_BOTTOM));
         assert_eq!(hit_test_resize_border(102, 450, rect, 96), Some(HT_LEFT));
         assert_eq!(hit_test_resize_border(897, 450, rect, 96), Some(HT_RIGHT));
-        // 内部点（含关闭按钮核心区域）绝不触发缩放
+        // 内部点（含关闭按钮核心区域）不触发缩放
         assert_eq!(hit_test_resize_border(500, 450, rect, 96), None);
         assert_eq!(hit_test_resize_border(890, 210, rect, 96), None);
         // 150% DPI (144): edge=9px, corner=18px

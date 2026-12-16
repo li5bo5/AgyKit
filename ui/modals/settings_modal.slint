@@ -44,7 +44,6 @@ component SettingRow inherits VerticalLayout {
     }
 }
 
-/// 设置弹窗（所有二选一开关统一为 KitSwitch 左关右开、多选一沿用 KitSegmented、键盘焦点与 SVG 图标全覆盖）
 export component SettingsModal inherits Rectangle {
     in property <string> theme-mode: "system";
     in property <int> quota-refresh-minutes: 3;
@@ -54,11 +53,12 @@ export component SettingsModal inherits Rectangle {
     in-out property <string> telegram-bot-token: "";
     in-out property <string> telegram-chat-id: "";
     in property <bool> testing-telegram: false;
+    in property <bool> telegram-token-loading: false;
     in property <bool> hide-tray: false;
     in property <bool> launch-with-antigravity: false;
     in property <bool> saving: false;
 
-    in-out property <bool> telegram-expanded: false;
+    private property <bool> telegram-expanded: false;
 
     callback close-clicked();
     callback change-theme(string);
@@ -97,9 +97,7 @@ export component SettingsModal inherits Rectangle {
             width: 100%;
             height: 100%;
             clicked => {
-                if !root.saving {
-                    root.close-clicked();
-                }
+                root.close-clicked();
             }
             scroll-event(_) => { accept }
         }
@@ -187,9 +185,9 @@ export component SettingsModal inherits Rectangle {
                             label: "显示模式";
                             label-width: root.label-col-width;
                             KitSegmented {
-                                KitSegmentOption { text: "日间"; selected: theme-mode == "light"; disabled: saving; clicked => { root.change-theme("light"); } }
-                                KitSegmentOption { text: "夜间"; selected: theme-mode == "dark"; disabled: saving; clicked => { root.change-theme("dark"); } }
-                                KitSegmentOption { text: "跟随系统"; selected: theme-mode == "system"; disabled: saving; clicked => { root.change-theme("system"); } }
+                                KitSegmentOption { text: "日间"; selected: theme-mode == "light"; clicked => { root.change-theme("light"); } }
+                                KitSegmentOption { text: "夜间"; selected: theme-mode == "dark"; clicked => { root.change-theme("dark"); } }
+                                KitSegmentOption { text: "跟随系统"; selected: theme-mode == "system"; clicked => { root.change-theme("system"); } }
                             }
                         }
 
@@ -197,11 +195,11 @@ export component SettingsModal inherits Rectangle {
                             label: "额度强刷";
                             label-width: root.label-col-width;
                             KitSegmented {
-                                KitSegmentOption { text: "关闭"; pad-x: 8px; selected: quota-refresh-minutes == 0; disabled: saving; clicked => { root.change-quota-refresh-minutes(0); } }
-                                KitSegmentOption { text: "1分钟"; pad-x: 8px; selected: quota-refresh-minutes == 1; disabled: saving; clicked => { root.change-quota-refresh-minutes(1); } }
-                                KitSegmentOption { text: "3分钟"; pad-x: 8px; selected: quota-refresh-minutes == 3; disabled: saving; clicked => { root.change-quota-refresh-minutes(3); } }
-                                KitSegmentOption { text: "5分钟"; pad-x: 8px; selected: quota-refresh-minutes == 5; disabled: saving; clicked => { root.change-quota-refresh-minutes(5); } }
-                                KitSegmentOption { text: "10分钟"; pad-x: 8px; selected: quota-refresh-minutes == 10; disabled: saving; clicked => { root.change-quota-refresh-minutes(10); } }
+                                KitSegmentOption { text: "关闭"; pad-x: 8px; selected: quota-refresh-minutes == 0; clicked => { root.change-quota-refresh-minutes(0); } }
+                                KitSegmentOption { text: "1分钟"; pad-x: 8px; selected: quota-refresh-minutes == 1; clicked => { root.change-quota-refresh-minutes(1); } }
+                                KitSegmentOption { text: "3分钟"; pad-x: 8px; selected: quota-refresh-minutes == 3; clicked => { root.change-quota-refresh-minutes(3); } }
+                                KitSegmentOption { text: "5分钟"; pad-x: 8px; selected: quota-refresh-minutes == 5; clicked => { root.change-quota-refresh-minutes(5); } }
+                                KitSegmentOption { text: "10分钟"; pad-x: 8px; selected: quota-refresh-minutes == 10; clicked => { root.change-quota-refresh-minutes(10); } }
                             }
                         }
 
@@ -209,10 +207,10 @@ export component SettingsModal inherits Rectangle {
                             label: "自动切号";
                             label-width: root.label-col-width;
                             KitSegmented {
-                                KitSegmentOption { text: "关闭"; selected: auto-switch-mode == "off"; disabled: saving; clicked => { root.change-auto-switch-mode("off"); } }
-                                KitSegmentOption { text: "Gemini"; selected: auto-switch-mode == "gemini"; disabled: saving; clicked => { root.change-auto-switch-mode("gemini"); } }
-                                KitSegmentOption { text: "Claude"; selected: auto-switch-mode == "claude"; disabled: saving; clicked => { root.change-auto-switch-mode("claude"); } }
-                                KitSegmentOption { text: "双组监控"; selected: auto-switch-mode == "both"; disabled: saving; clicked => { root.change-auto-switch-mode("both"); } }
+                                KitSegmentOption { text: "关闭"; selected: auto-switch-mode == "off"; clicked => { root.change-auto-switch-mode("off"); } }
+                                KitSegmentOption { text: "Gemini"; selected: auto-switch-mode == "gemini"; clicked => { root.change-auto-switch-mode("gemini"); } }
+                                KitSegmentOption { text: "Claude"; selected: auto-switch-mode == "claude"; clicked => { root.change-auto-switch-mode("claude"); } }
+                                KitSegmentOption { text: "双组监控"; selected: auto-switch-mode == "both"; clicked => { root.change-auto-switch-mode("both"); } }
                             }
                         }
 
@@ -221,12 +219,11 @@ export component SettingsModal inherits Rectangle {
                             label-width: root.label-col-width;
                             KitSwitch {
                                 checked: capsule-enabled;
-                                disabled: saving;
                                 toggled(en) => { root.toggle-capsule(en); }
                             }
                         }
 
-                        // Telegram 主行（锁定 42px 高度与所有设置行严格一致）+ 可折叠配置表单
+                        // Telegram 含可折叠配置区且共享底部分隔线，未复用 SettingRow，主行保持 42px 与其余设置行对齐
                         VerticalLayout {
                             HorizontalLayout {
                                 height: 42px;
@@ -254,7 +251,7 @@ export component SettingsModal inherits Rectangle {
                                             alignment: center;
                                             KitSwitch {
                                                 checked: telegram-enabled;
-                                                disabled: saving;
+                                                disabled: telegram-token-loading;
                                                 toggled(en) => {
                                                     if en && (root.telegram-bot-token == "" || root.telegram-chat-id == "") {
                                                         root.telegram-expanded = true;
@@ -340,7 +337,7 @@ export component SettingsModal inherits Rectangle {
                                         KitButton {
                                             compact: true;
                                             text: testing-telegram ? "测试中..." : "测试推送";
-                                            enabled: !testing-telegram && !saving && telegram-bot-token != "" && telegram-chat-id != "";
+                                            enabled: !testing-telegram && !telegram-token-loading && telegram-bot-token != "" && telegram-chat-id != "";
                                             clicked => {
                                                 root.test-telegram-clicked(root.telegram-bot-token, root.telegram-chat-id);
                                             }
@@ -349,8 +346,8 @@ export component SettingsModal inherits Rectangle {
                                         KitButton {
                                             compact: true;
                                             variant: "primary";
-                                            text: saving ? "保存中..." : "保存配置";
-                                            enabled: !saving;
+                                            text: telegram-token-loading ? "读取中..." : "保存配置";
+                                            enabled: !telegram-token-loading;
                                             clicked => {
                                                 root.save-telegram-clicked(root.telegram-enabled, root.telegram-bot-token, root.telegram-chat-id);
                                             }
@@ -375,7 +372,6 @@ export component SettingsModal inherits Rectangle {
                             label-width: root.label-col-width;
                             KitSwitch {
                                 checked: hide-tray;
-                                disabled: saving;
                                 toggled(h) => { root.toggle-hide-tray(h); }
                             }
                         }
@@ -385,7 +381,6 @@ export component SettingsModal inherits Rectangle {
                             label-width: root.label-col-width;
                             KitSwitch {
                                 checked: launch-with-antigravity;
-                                disabled: saving;
                                 toggled(f) => { root.toggle-launch-with-antigravity(f); }
                             }
                         }

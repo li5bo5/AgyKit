@@ -1,8 +1,3 @@
-//! 账号视图投影层（纯函数，可直接单元测试）
-//!
-//! 复用 `modules::quota` 中的单一事实源（`resolve_account_label_states`、
-//! `extract_display_quotas` 与 `project_bucket`），保证主界面、顶栏悬浮窗、`/acc` 与 Telegram 口径严格一致。
-
 use crate::models::{quota::ModelQuota, Account};
 use crate::modules::quota::{self, BucketKind};
 use crate::modules::token_usage::{UsageSummary, UNATTRIBUTED_ACCOUNT_KEY};
@@ -39,6 +34,7 @@ pub struct AccountCardView {
     pub enabled: bool,
     pub is_current: bool,
     pub is_switching: bool,
+    pub switching_stage: String,
     pub display_label: String,
     pub label_verified: bool,
     pub any_depleted: bool,
@@ -48,23 +44,28 @@ pub struct AccountCardView {
     pub claude_5h: QuotaSlotView,
 }
 
+/// 按 RFC 3986 §2.3 对查询参数字节做无状态百分号编码（仅保留 `A-Z a-z 0-9 - . _ ~`）
+fn encode_rfc3986_bytes(input: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len() + 8);
+    for &b in input {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
 pub fn country_association_url(email: &str) -> String {
-    let encoded: String = url::form_urlencoded::byte_serialize(email.trim().as_bytes()).collect();
+    let encoded = encode_rfc3986_bytes(email.trim().as_bytes());
     format!(
         "https://policies.google.com/country-association-form?source=policies-site&pageId=none&authuser={}&Email={}",
         encoded, encoded
     )
-}
-
-/// 严格校验外链协议，仅允许 `https://` 或 `http://`，防止 `ShellExecuteW` 执行任意本地路径
-pub fn is_safe_http_url(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    url::Url::parse(trimmed)
-        .map(|u| matches!(u.scheme(), "https" | "http"))
-        .unwrap_or(false)
 }
 
 pub fn split_email(email: &str) -> (String, String) {
@@ -74,16 +75,8 @@ pub fn split_email(email: &str) -> (String, String) {
     }
 }
 
-/// 将周额度缓存按系统当前时间投影为展示槽位，并同步返回原始投影供同组 5h 联动压制复用
-fn to_weekly_slot(
-    model: Option<&ModelQuota>,
-    now_ts: i64,
-) -> (QuotaSlotView, Option<quota::BucketProjection>) {
-    let Some(m) = model else {
-        return (QuotaSlotView::default(), None);
-    };
-    let proj = quota::project_bucket(BucketKind::Weekly, m, now_ts);
-    let slot = if proj.is_reset {
+fn projection_to_slot_view(proj: &quota::BucketProjection) -> QuotaSlotView {
+    if proj.is_reset {
         QuotaSlotView {
             present: true,
             percentage: 100,
@@ -103,12 +96,23 @@ fn to_weekly_slot(
             },
             depleted: proj.percentage == 0,
         }
+    }
+}
+
+/// 返回周额度展示槽位及原始投影，供同组 5h 槽位判断是否隐藏
+fn to_weekly_slot(
+    model: Option<&ModelQuota>,
+    now_ts: i64,
+) -> (QuotaSlotView, Option<quota::BucketProjection>) {
+    let Some(m) = model else {
+        return (QuotaSlotView::default(), None);
     };
+    let proj = quota::project_bucket(BucketKind::Weekly, m, now_ts);
+    let slot = projection_to_slot_view(&proj);
     (slot, Some(proj))
 }
 
-/// 将 5h 额度投影为展示槽位：
-/// 当同组周额度耗尽为 `0%` 或处于「已重置」休眠态时，5h 限额停止生效/待切号同步，直接隐藏（`present: false`）。
+/// 同组周额度耗尽（0%）或处于「已重置」待切号同步态时，5h 限额不生效，直接隐藏（`present: false`）
 fn to_five_hour_slot(
     model: Option<&ModelQuota>,
     weekly_proj: Option<&quota::BucketProjection>,
@@ -121,45 +125,39 @@ fn to_five_hour_slot(
         return QuotaSlotView::default();
     };
     let proj = quota::project_bucket(BucketKind::FiveHour, m, now_ts);
-    if proj.is_reset {
-        return QuotaSlotView {
-            present: true,
-            percentage: 100,
-            text: "100%".to_string(),
-            reset_text: " (已重置)".to_string(),
-            depleted: false,
-        };
-    }
-    QuotaSlotView {
-        present: true,
-        percentage: proj.percentage,
-        text: format!("{}%", proj.percentage),
-        reset_text: if proj.countdown_text.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", proj.countdown_text)
-        },
-        depleted: proj.percentage == 0,
-    }
+    projection_to_slot_view(&proj)
 }
 
 pub fn build_account_cards(
     accounts: &[Account],
     current_id: Option<&str>,
     switching_id: Option<&str>,
+    switching_stage: Option<&str>,
 ) -> Vec<AccountCardView> {
-    build_account_cards_at(
+    build_account_cards_inner(
         accounts,
         current_id,
         switching_id,
+        switching_stage,
         chrono::Utc::now().timestamp(),
     )
 }
 
+#[cfg(test)]
 pub fn build_account_cards_at(
     accounts: &[Account],
     current_id: Option<&str>,
     switching_id: Option<&str>,
+    now_ts: i64,
+) -> Vec<AccountCardView> {
+    build_account_cards_inner(accounts, current_id, switching_id, None, now_ts)
+}
+
+fn build_account_cards_inner(
+    accounts: &[Account],
+    current_id: Option<&str>,
+    switching_id: Option<&str>,
+    switching_stage: Option<&str>,
     now_ts: i64,
 ) -> Vec<AccountCardView> {
     let label_states = quota::resolve_account_label_states(accounts);
@@ -207,6 +205,14 @@ pub fn build_account_cards_at(
                 enabled: acc.enabled || is_current,
                 is_current,
                 is_switching,
+                switching_stage: if is_switching {
+                    switching_stage
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("切换中...")
+                        .to_string()
+                } else {
+                    String::new()
+                },
                 display_label,
                 label_verified,
                 any_depleted,
@@ -218,8 +224,6 @@ pub fn build_account_cards_at(
         })
         .collect()
 }
-
-// ======================= Token 用量统计视图投影 =======================
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageOverviewView {
@@ -469,7 +473,7 @@ pub fn build_usage_view(
         }
     };
 
-    // 1) 完整纳入当前账号池全部账号（0 消耗周期补零展示），按「使用中置顶 → 最近使用顺序倒序 → 池顺位」逐个下移
+    // 纳入当前账号池全部账号（0 消耗周期补零展示），按「使用中置顶 → 最近使用顺序 → 最近切换/使用时间降序 → 池顺位」排序
     struct PoolAccountEntry {
         is_current: bool,
         timeline_rank: usize,
@@ -514,7 +518,7 @@ pub fn build_usage_view(
     let mut account_groups: Vec<UsageAccountGroupView> =
         pool_entries.into_iter().map(|e| e.view).collect();
 
-    // 2) 追加不在当前账号池但周期内存在非零消耗的历史账号（按最近使用顺序，再按消耗降序）
+    // 追加已不在当前账号池但周期内存在消耗的历史账号（按最近使用顺序，再按实际消耗降序）
     let mut historical: Vec<(usize, u64, UsageAccountGroupView)> = Vec::new();
     let mut unattributed_view: Option<UsageAccountGroupView> = None;
     for group in &summary.account_groups {
@@ -549,7 +553,6 @@ pub fn build_usage_view(
     historical.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
     account_groups.extend(historical.into_iter().map(|(_, _, v)| v));
 
-    // 3) 非零「未归属」固定沉底
     if let Some(unattr) = unattributed_view {
         account_groups.push(unattr);
     }
@@ -569,7 +572,6 @@ mod tests {
             3600,
             Some(email.to_string()),
             None,
-            None,
         );
         Account::new(id.to_string(), email.to_string(), token)
     }
@@ -587,12 +589,27 @@ mod tests {
     }
 
     #[test]
-    fn safe_http_url_blocks_non_http_schemes() {
-        assert!(is_safe_http_url("https://accounts.google.com/verify"));
-        assert!(is_safe_http_url("http://localhost:8080/ok"));
-        assert!(!is_safe_http_url("file:///C:/Windows/System32/calc.exe"));
-        assert!(!is_safe_http_url(r"\\evil\share\payload.exe"));
-        assert!(!is_safe_http_url("javascript:alert(1)"));
+    fn rfc3986_percent_encoding_and_country_url_handle_reserved_and_utf8_bytes() {
+        assert_eq!(
+            encode_rfc3986_bytes(b"Az09-._~"),
+            "Az09-._~"
+        );
+        assert_eq!(
+            encode_rfc3986_bytes("alice+tag@gmail.com".as_bytes()),
+            "alice%2Btag%40gmail.com"
+        );
+        assert_eq!(
+            encode_rfc3986_bytes("a b&c=d#e/f".as_bytes()),
+            "a%20b%26c%3Dd%23e%2Ff"
+        );
+        assert_eq!(
+            encode_rfc3986_bytes("中".as_bytes()),
+            "%E4%B8%AD"
+        );
+        assert_eq!(
+            country_association_url("  user+1@gmail.com  "),
+            "https://policies.google.com/country-association-form?source=policies-site&pageId=none&authuser=user%2B1%40gmail.com&Email=user%2B1%40gmail.com"
+        );
     }
 
     #[test]
@@ -671,10 +688,8 @@ mod tests {
 
         let mut acc = sample_account("a4", "capped@gmail.com");
         let mut q = QuotaData::new();
-        // Gemini：周额度 0%（未到期）-> 隐藏 5h 行，仅保留周额度恢复倒计时
         q.add_model("gemini-weekly".to_string(), None, 0, wk_future);
         q.add_model("gemini-5h".to_string(), None, 100, past.clone());
-        // Claude：周额度已到期/触发重置 -> 仅展示 Week (已重置) 100%，继续隐藏 5h 行直至切号同步
         q.add_model("3p-weekly".to_string(), None, 0, past);
         q.add_model("3p-5h".to_string(), None, 88, String::new());
         acc.quota = Some(q);
@@ -891,7 +906,6 @@ mod tests {
                     is_unknown_model: false,
                 }],
             }],
-            // 使用顺序：先用 a，再切 b，最后切到 c（但 c 和 b 今日暂为 0 消耗）
             recent_account_order: vec![
                 "c@gmail.com".to_string(),
                 "b@gmail.com".to_string(),

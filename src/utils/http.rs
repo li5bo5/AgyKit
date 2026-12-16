@@ -5,23 +5,26 @@ use std::time::Duration;
 static SHARED_CLIENT: OnceLock<Client> = OnceLock::new();
 static LOOPBACK_CLIENT: OnceLock<Client> = OnceLock::new();
 
-/// 获取复用的全局 HTTP 客户端（自动遵循系统网络/代理环境，默认 30 秒超时）
-pub fn shared_client() -> &'static Client {
+pub(crate) fn shared_client() -> &'static Client {
     SHARED_CLIENT.get_or_init(|| {
         Client::builder()
             .timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(60))
             .build()
-            .unwrap_or_else(|_| Client::new())
+            .expect("初始化共享 HTTP 客户端失败")
     })
 }
 
-/// 获取复用的本地回环 HTTP 客户端（强制禁用代理，2 秒超时，供 2B 本机 LanguageServer 只读查询复用）
-pub fn loopback_client() -> &'static Client {
+/// 供本机 LanguageServer 回环查询复用：强制 no_proxy 避免系统代理劫持 127.0.0.1 请求
+pub(crate) fn loopback_client() -> &'static Client {
     LOOPBACK_CLIENT.get_or_init(|| {
         Client::builder()
             .timeout(Duration::from_secs(2))
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(30))
             .no_proxy()
             .build()
-            .unwrap_or_else(|_| Client::new())
+            .expect("初始化本机回环 HTTP 客户端失败")
     })
 }

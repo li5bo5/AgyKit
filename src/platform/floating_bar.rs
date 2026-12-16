@@ -1,30 +1,25 @@
-//! Win32 顶栏悬浮窗原生跟随定位、新版单行顶栏 `⋮` 动态避让与主题亮度采样模块
-//!
-//! 职责：
-//! 1. 实时追踪前台可见的官方 Antigravity 主窗口客户区坐标、DPI 与 Z 序遮挡关系；
-//! 2. 基于 Win32 GDI 新版单行标题栏（Row 1）小条带像素扫描，统一识别单栏右端 `⋮ 📄 ◫ — ❐ ×`（含 `Update` 按钮）与分栏/右侧辅助侧栏下中部 `⋮ 📄` 的左边界，精准贴靠其左侧空白区；
-//! 3. 实时采样顶栏真实背景亮度，自动驱动原生真透明悬浮窗与悬停气泡在浅/深色主题间无缝切换。
+//! Win32 顶栏悬浮窗跟随定位、顶栏 `⋮` 动态避让与背景亮度采样
 
-/// Antigravity 新版单行顶栏（44px 逻辑高）默认垂直偏移（逻辑像素）：26px 浮窗数字视觉中心与 `⋮` 中轴（~23.6px）同线对齐
+/// Antigravity 44px 顶栏的默认垂直偏移（逻辑像素），使 26px 浮窗数字视觉中心与 `⋮` 中轴（~23.6px）对齐
 pub const TOP_BAR_OFFSET_Y_LOGICAL: f64 = 11.5;
-/// 单行顶栏未匹配到 `⋮` 工具栏集群时的安全右缘回退宽度（逻辑像素，避开 `⋮ 📄 ◫ — ❐ ×`）
+/// 未匹配到 `⋮` 工具栏集群时的安全右缘回退宽度（逻辑像素，避开 `⋮ 📄 ◫ — ❐ ×`）
 pub const TOP_BAR_RIGHT_MARGIN_LOGICAL: f64 = 186.0;
 /// 顶栏左侧 Logo + 导航按钮最小避让宽度（逻辑像素）
 pub const TOP_BAR_LEFT_SAFE_LOGICAL: f64 = 120.0;
-/// 悬浮窗固定逻辑高度（逻辑像素，底部留足余量永不侵入下方圆角对话卡片）
+/// 悬浮窗固定逻辑高度（逻辑像素），底部留余量避免侵入下方对话卡片
 pub const FLOATING_BAR_HEIGHT_LOGICAL: f64 = 26.0;
 /// 可见状态下判定右侧空间可向右回收的最小变化阈值（逻辑像素）
 pub const SHRINK_HYSTERESIS_LOGICAL: f64 = 6.0;
 
-/// 顶栏条带扫描顶部偏移与高度（逻辑像素：`y = 8..38px`，覆盖整个 44px 顶栏且避开上下边界与下方卡片）
+/// 顶栏条带扫描的逻辑纵向范围（`y = 8..38px`），覆盖 44px 顶栏主体并避开上下边界与下方卡片
 const PROBE_STRIP_TOP_LOGICAL: f64 = 8.0;
 const PROBE_STRIP_HEIGHT_LOGICAL: f64 = 30.0;
-/// 26px 悬浮窗内数字视觉中心距顶缘的逻辑偏移（微软雅黑数字光学中心略高于几何中心 13.0px 约 0.8px）
+/// 26px 悬浮窗内数字视觉中心距顶缘的逻辑偏移（`Segoe UI` 12px 数字光学中心略高于几何中心 13.0px 约 0.8px）
 const BAR_OPTICAL_CENTER_OFFSET_LOGICAL: f64 = 12.2;
 
-/// 悬浮窗右缘与右侧官方按钮（`⋮` 或更新胶囊）之间的目标自然间距（逻辑像素）
+/// 悬浮窗右缘与右侧按钮（`⋮` 或更新胶囊）的目标间距（逻辑像素）
 const RIGHT_OBSTACLE_GAP_LOGICAL: f64 = 10.0;
-/// 悬浮窗左缘与左侧对话标题右缘之间的最小呼吸间距（逻辑像素）
+/// 悬浮窗左缘与左侧标题右缘的最小间距（逻辑像素）
 const LEFT_TITLE_GAP_LOGICAL: f64 = 12.0;
 /// 顶栏相邻集群间的最小空白分隔阈值（逻辑像素）：防止 100% DPI 下窗口控制按钮 `— ❐ ×` 内部空白拆裂集群
 const CLUSTER_BREAK_GAP_LOGICAL: f64 = 42.0;
@@ -33,7 +28,7 @@ const COLLISION_STEP_LEFT_LOGICAL: f64 = 48.0;
 /// 紧凑等级向更全形态升级所需的额外宽裕滞回（逻辑像素），防止临界闪烁
 const COMPACT_UPGRADE_HYSTERESIS_LOGICAL: f64 = 12.0;
 /// 判定像素与顶栏背景色存在明显差异的单通道阈值
-const BG_COLOR_DIFF_THRESHOLD: u8 = 18;
+const BG_COLOR_DIFF_THRESHOLD: u8 = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetClientGeometry {
@@ -43,33 +38,30 @@ pub struct TargetClientGeometry {
     pub client_width: i32,
     pub client_height: i32,
     pub dpi: u32,
-    /// 当前目标 Antigravity 主窗口是否处于前台（含焦点位于悬浮窗自身）；
-    /// 非前台（例如用户打开了 AgyKit 主窗口）时仍可保持浮窗显示，但跳过易受遮挡干扰的全栏像素重探
+    /// 目标 Antigravity 主窗口是否处于前台（含焦点在悬浮窗/气泡自身）；
+    /// 非前台时仍可保持浮窗显示，但已有槽位时跳过易受遮挡干扰的全栏像素重探
     pub is_foreground: bool,
 }
 
-/// 纯函数：判定两个屏幕像素矩形（`left, top, right, bottom`）是否存在正面积重叠
+/// 判定两个 `(left, top, right, bottom)` 矩形是否存在正面积重叠（紧贴边界返回 `false`）
 pub fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
     a.0 < b.2 && a.2 > b.0 && a.1 < b.3 && a.3 > b.1
 }
 
-/// 顶栏探测得到的主对话栏目标空白槽位度量（单栏与分栏/右侧辅助侧栏统一）
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TopBarSlotMetrics {
-    /// 悬浮窗右缘距窗口客户区右缘的逻辑距离（单栏约 170~200px，分栏常为 400~1200px）
+    /// 悬浮窗右缘距客户区右缘的逻辑距离
     pub right_margin_logical: f64,
-    /// 主对话栏标题右缘到 `⋮`/按钮左缘之间可供悬浮窗放置的净可用逻辑宽度（已扣除左右安全间距）
+    /// 主对话栏净可用逻辑宽度（已扣除左侧标题与右侧按钮安全间距）
     pub available_width_logical: f64,
-    /// 是否处于分栏/右侧辅助侧栏模式（锚定在窗口中部主对话栏 `⋮` 左侧，而非窗口最右侧）
+    /// 是否锚定在分栏/右侧辅助侧栏下中部主对话栏 `⋮` 左侧
     pub split_anchored: bool,
-    /// 依据检测到的 `⋮` 实测纵向中心动态对齐的悬浮窗顶部逻辑偏移（未检测到时回退 `TOP_BAR_OFFSET_Y_LOGICAL`）
+    /// 依据 `⋮` 实测纵向中心对齐的顶部逻辑偏移（未检测到时沿用上次值或回退 `TOP_BAR_OFFSET_Y_LOGICAL`）
     pub top_offset_logical: f64,
 }
 
-/// 顶栏条带单次探测结果
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TopBarProbeOutcome {
-    /// 成功探测到主对话栏目标槽位、顶栏主背景 RGB 及是否发生紧贴碰撞
     Slot {
         metrics: TopBarSlotMetrics,
         bg_rgb: (u8, u8, u8),
@@ -88,13 +80,12 @@ pub struct AnchorPlacement {
     pub scale_milli: u32,
 }
 
-/// 纯函数：根据感知亮度判定采样到的顶栏 RGB 是否属于深色顶栏
 pub fn is_rgb_dark(r: u8, g: u8, b: u8) -> bool {
     let luma = 299u32 * (r as u32) + 587u32 * (g as u32) + 114u32 * (b as u32);
     luma < 128_000
 }
 
-/// 纯函数：按可用逻辑宽度与 12px 升级滞回选择最优紧凑等级 `0..=3`；若极窄连最简形态也放不下则返回 `None`
+/// 按可用逻辑宽度选择紧凑等级 `0..=3`（降级立即生效，向更全形态升级需额外 `12px` 滞回防闪烁）；最简形态也放不下时返回 `None`
 pub fn select_compact_level(
     avail_width_logical: f64,
     prev_level: u8,
@@ -117,8 +108,7 @@ pub fn select_compact_level(
     None
 }
 
-/// 纯函数：使用自定义右侧预留宽度与顶部偏移，根据 Antigravity 客户区物理屏幕矩形与 DPI 计算单行顶栏贴靠坐标。
-/// 支持分栏/辅助侧栏模式下较大的 `right_margin_logical`（如 400~1200px）；当窗口或主栏过窄放不下时返回 `None`。
+/// 按客户区物理矩形、DPI 与右缘/顶部偏移计算悬浮窗物理贴靠坐标；窗口过窄或过矮时返回 `None`
 #[allow(clippy::too_many_arguments)]
 pub fn compute_top_bar_anchor_rect_with_right_margin(
     client_left: i32,
@@ -157,7 +147,6 @@ pub fn compute_top_bar_anchor_rect_with_right_margin(
     })
 }
 
-/// 纯函数：使用默认右侧预留宽度与顶部偏移计算顶栏贴靠物理坐标（仅单元测试辅助）。
 #[cfg(test)]
 pub fn compute_top_bar_anchor_rect(
     client_left: i32,
@@ -194,8 +183,7 @@ struct ColorBucket {
     count: u32,
 }
 
-/// 纯函数：从顶栏条带的上中纯净采样行提取占比最高的精确 RGB 众数，可排除已显示悬浮窗所在水平区间以防琥珀预警态污染。
-/// 避开最底行擦边并取消粗粒度均值混桶，杜绝 1~3 色阶漂移导致的浅色长条矩形色差。
+/// 从条带上行与中行提取精确 RGB 众数（避开底行边缘干扰），可排除悬浮窗水平区间以防琥珀预警/倒计时底色污染
 pub fn detect_dominant_bg_rgb_excluding(
     bgra: &[u8],
     strip_x: i32,
@@ -352,7 +340,7 @@ fn cluster_has_three_dots_toolbar(cluster: &TopBarCluster, scale: f64) -> Option
     None
 }
 
-/// 纯函数：基于新版单行顶栏（Row 1）全宽 BGRA 像素条带聚类，统一识别单栏与分栏/右侧辅助侧栏下主对话栏的 `⋮` 横向锚点、垂直中心与可用空白宽度。
+/// 基于顶栏全宽 BGRA 像素条带聚类，识别单栏或分栏下主对话栏 `⋮` 的横向锚点、垂直中心与可用宽度
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_top_bar_slot_from_strip(
     bgra: &[u8],
@@ -510,13 +498,31 @@ pub fn resolve_top_bar_slot_from_strip(
         };
         let target = &clusters[target_idx];
         let is_split = (client_right - target.right) > split_right_tail_px;
+        let mut right_idx = target_idx;
+        if !is_split {
+            while right_idx > 0 {
+                let prev_c = &clusters[right_idx - 1];
+                let cur_c = &clusters[right_idx];
+                let gap_logical = ((cur_c.left - prev_c.right - 1) as f64) / scale;
+                let width_logical = ((prev_c.right - prev_c.left + 1) as f64) / scale;
+                if prev_c.left > client_left + client_width / 2
+                    && gap_logical <= 96.0
+                    && width_logical <= 260.0
+                {
+                    right_idx -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let right_cluster = &clusters[right_idx];
         let r_obs = if dots_row_opt.is_some() || is_split {
-            target.left
+            right_cluster.left
         } else {
-            target.left.min(default_single_right_obs)
+            right_cluster.left.min(default_single_right_obs)
         };
-        let l_obs = if target_idx > 0 {
-            clusters[target_idx - 1].right.max(min_left_safe_x)
+        let l_obs = if right_idx > 0 {
+            clusters[right_idx - 1].right.max(min_left_safe_x)
         } else {
             min_left_safe_x
         };
@@ -582,7 +588,7 @@ pub fn resolve_top_bar_slot_from_strip(
     }
 }
 
-/// 纯函数：根据悬浮窗物理位置与锚点中心逻辑偏移，计算悬停提示气泡物理左上角位置
+/// 计算悬停气泡在屏幕物理坐标中的 `(x, y, width, height)`（居中对齐锚点并钳制在悬浮窗水平范围内）
 pub fn compute_tooltip_position(
     bar_rect: AnchorPlacement,
     anchor_center_logical_x: f64,
@@ -611,10 +617,10 @@ mod win {
     use std::mem;
     use std::ptr;
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use crate::platform::gdi::TopDownDibSection;
     use windows_sys::Win32::Graphics::Gdi::{
-        BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-        GetDC, GetMonitorInfoW, GetPixel, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+        BitBlt, ClientToScreen, GetDC, GetMonitorInfoW, GetPixel, MonitorFromWindow, ReleaseDC,
+        MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
     };
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -645,7 +651,7 @@ mod win {
             <= 8
     }
 
-    /// 轻量 3 点单像素中轴采样悬浮窗外缘紧邻顶栏处的真实背景 RGB（用于主题切换与窗口失焦变色实时零色差追色）
+    /// 在悬浮窗左右外缘中轴取 3 点单像素采样顶栏背景 RGB，用于感知浅/深色主题变化并作为条带探测回退底色
     pub fn sample_top_bar_bg_rgb(
         geom: TargetClientGeometry,
         anchor: AnchorPlacement,
@@ -704,7 +710,7 @@ mod win {
         }
     }
 
-    /// 通过单次 Win32 GDI `BitBlt` 扫描全宽单行顶栏（`y = 8..38px` 逻辑区间），统一识别单栏与分栏/右侧辅助侧栏下主对话栏 `⋮` 的横向锚点、垂直中心与可用空白宽度
+    /// 通过单次 GDI `BitBlt` 抓取顶栏全宽条带（`y = 8..38px` 逻辑区间），探测主对话栏 `⋮` 锚点、垂直中心与可用宽度
     pub fn probe_top_bar_slot(
         geom: TargetClientGeometry,
         known_bg_rgb: Option<(u8, u8, u8)>,
@@ -730,96 +736,45 @@ mod win {
 
         let w_usize = strip_w as usize;
         let h_usize = strip_h as usize;
-        let byte_len = w_usize.checked_mul(h_usize)?.checked_mul(4)?;
 
         unsafe {
-            let screen_dc = GetDC(ptr::null_mut());
-            if screen_dc.is_null() {
-                return None;
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return None;
-            }
-
-            let mut bmi: BITMAPINFO = mem::zeroed();
-            bmi.bmiHeader = BITMAPINFOHEADER {
-                biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: strip_w,
-                biHeight: -strip_h, // 负值表示自顶向下扫描行序
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            };
-
-            let mut bits_ptr: *mut c_void = ptr::null_mut();
-            let hbmp = CreateDIBSection(
-                mem_dc,
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits_ptr,
-                ptr::null_mut(),
-                0,
-            );
-            if hbmp.is_null() || bits_ptr.is_null() {
-                if !hbmp.is_null() {
-                    DeleteObject(hbmp);
-                }
-                DeleteDC(mem_dc);
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return None;
-            }
-
-            let old_obj = SelectObject(mem_dc, hbmp);
+            let dib = TopDownDibSection::new(strip_w, strip_h)?;
             let blt_ok = BitBlt(
-                mem_dc,
+                dib.mem_dc(),
                 0,
                 0,
                 strip_w,
                 strip_h,
-                screen_dc,
+                dib.screen_dc(),
                 strip_x,
                 strip_y,
                 SRCCOPY,
             ) != 0;
 
-            let outcome = if blt_ok {
-                let pixels = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len);
-                let pad_px = (2.0 * scale).round() as i32;
-                let excluded = visible_bar_span.map(|(bl, br)| (bl - pad_px, br + pad_px));
-                let bg_rgb =
-                    detect_dominant_bg_rgb_excluding(pixels, strip_x, w_usize, h_usize, excluded)
-                        .or(known_bg_rgb);
-                bg_rgb.map(|bg| {
-                    resolve_top_bar_slot_from_strip(
-                        pixels,
-                        strip_x,
-                        w_usize,
-                        h_usize,
-                        strip_top_offset_logical,
-                        geom.client_left,
-                        geom.client_width,
-                        geom.dpi,
-                        bg,
-                        visible_bar_span,
-                        prev_slot,
-                    )
-                })
-            } else {
-                None
-            };
-
-            SelectObject(mem_dc, old_obj);
-            DeleteObject(hbmp);
-            DeleteDC(mem_dc);
-            ReleaseDC(ptr::null_mut(), screen_dc);
-            outcome
+            if !blt_ok {
+                return None;
+            }
+            let pixels = dib.pixels();
+            let pad_px = (2.0 * scale).round() as i32;
+            let excluded = visible_bar_span.map(|(bl, br)| (bl - pad_px, br + pad_px));
+            let bg_rgb =
+                detect_dominant_bg_rgb_excluding(pixels, strip_x, w_usize, h_usize, excluded)
+                    .or(known_bg_rgb);
+            bg_rgb.map(|bg| {
+                resolve_top_bar_slot_from_strip(
+                    pixels,
+                    strip_x,
+                    w_usize,
+                    h_usize,
+                    strip_top_offset_logical,
+                    geom.client_left,
+                    geom.client_width,
+                    geom.dpi,
+                    bg,
+                    visible_bar_span,
+                    prev_slot,
+                )
+            })
         }
     }
 
@@ -1030,9 +985,6 @@ mod win {
         };
 
         unsafe {
-            if IsWindowVisible(target_hwnd) == 0 || IsIconic(target_hwnd) != 0 {
-                return None;
-            }
             let mut client = RECT {
                 left: 0,
                 top: 0,
@@ -1066,7 +1018,6 @@ mod win {
         }
     }
 
-    /// 读取指定原生窗口标题（用于实时感知当前前台对话切换）
     pub fn read_window_title(hwnd: isize) -> Option<String> {
         if hwnd == 0 {
             return None;
@@ -1214,7 +1165,7 @@ mod tests {
         assert_eq!(p150.x, 1920 - 279 - 300);
         assert_eq!(p150.y, 17);
 
-        // 窄单胶囊（52px）不被旧 72px 下限撑宽
+        // 窄单胶囊（52px）保持原宽（下限为 44px）
         let p_narrow = compute_top_bar_anchor_rect_with_right_margin(
             0, 0, 1024, 600, 96, 52.0, 26.0, 186.0, 12.0,
         )
@@ -1574,5 +1525,122 @@ mod tests {
             (236, 236, 236),
         );
         assert_eq!(detect_dominant_bg_rgb(&buf, strip_w, strip_h), Some(true_bg));
+    }
+
+    #[test]
+    fn separated_or_low_contrast_update_pill_never_gets_skipped_or_occluded() {
+        let strip_x = 8;
+        let strip_w = 1008; // x = 8..=1015, client_width = 1024
+        let strip_h = 30;
+
+        // 场景 A：浅色顶栏 + 低对比度更新胶囊（色差 14）且与 ⋮ 间距 60px（> 42px 拆为独立集群）
+        let light_bg = (250, 250, 250);
+        let low_contrast_pill = (236, 236, 236); // 色差 14
+        let light_icon = (75, 75, 80);
+        let mut buf_a = make_bgra_strip(strip_w, strip_h, light_bg);
+        paint_rect(&mut buf_a, (strip_w, strip_h), 8..132, 10..20, light_icon); // x = 16..=139
+        // 更新胶囊 col = 720..800 -> x = 728..=807（左缘 728）
+        paint_rect(
+            &mut buf_a,
+            (strip_w, strip_h),
+            720..800,
+            6..24,
+            low_contrast_pill,
+        );
+        // ⋮ 位于 col = 860 -> x = 868..=870（与更新胶囊间距 868 - 807 - 1 = 60px）
+        paint_three_dots(&mut buf_a, (strip_w, strip_h), 860, light_icon);
+        paint_rect(&mut buf_a, (strip_w, strip_h), 880..890, 10..22, light_icon);
+        paint_rect(&mut buf_a, (strip_w, strip_h), 920..1006, 10..22, light_icon);
+
+        let out_a = resolve_top_bar_slot_from_strip(
+            &buf_a,
+            strip_x,
+            strip_w,
+            strip_h,
+            PROBE_STRIP_TOP_LOGICAL,
+            0,
+            1024,
+            96,
+            light_bg,
+            None,
+            None,
+        );
+        match out_a {
+            TopBarProbeOutcome::Slot { metrics, .. } => {
+                // 浮窗右缘目标 = 728 - 10 = 718 -> right_margin = 1024 - 718 = 306
+                assert_eq!(metrics.right_margin_logical, 306.0);
+                assert!(!metrics.split_anchored);
+                let anchor = compute_top_bar_anchor_rect_with_right_margin(
+                    0,
+                    0,
+                    1024,
+                    800,
+                    96,
+                    200.0,
+                    FLOATING_BAR_HEIGHT_LOGICAL,
+                    metrics.right_margin_logical,
+                    metrics.top_offset_logical,
+                )
+                .unwrap();
+                assert_eq!(anchor.x + anchor.width, 728 - 10);
+                assert!(!rects_overlap(
+                    (anchor.x, anchor.y, anchor.x + anchor.width, anchor.y + anchor.height),
+                    (728, 8, 808, 38),
+                ));
+            }
+            _ => panic!("expected Slot for separated update pill with three dots"),
+        }
+
+        // 场景 B：暗色顶栏无 ⋮，仅低对比度更新胶囊（色差 14）与右侧 [— ❐ ×] 间距 58px
+        let dark_bg = (24, 24, 27);
+        let dark_pill = (38, 38, 41); // 色差 14
+        let dark_icon = (190, 190, 196);
+        let mut buf_b = make_bgra_strip(strip_w, strip_h, dark_bg);
+        paint_rect(&mut buf_b, (strip_w, strip_h), 8..132, 10..20, dark_icon);
+        // 更新胶囊 col = 740..816 -> x = 748..=823（左缘 748）
+        paint_rect(&mut buf_b, (strip_w, strip_h), 740..816, 6..24, dark_pill);
+        // [— ❐ ×] 从 col = 874 -> x = 882 开始（与更新胶囊间距 882 - 823 - 1 = 58px）
+        paint_rect(&mut buf_b, (strip_w, strip_h), 874..884, 14..16, dark_icon);
+        paint_rect(&mut buf_b, (strip_w, strip_h), 920..930, 10..20, dark_icon);
+        paint_rect(&mut buf_b, (strip_w, strip_h), 966..976, 10..20, dark_icon);
+
+        let out_b = resolve_top_bar_slot_from_strip(
+            &buf_b,
+            strip_x,
+            strip_w,
+            strip_h,
+            PROBE_STRIP_TOP_LOGICAL,
+            0,
+            1024,
+            96,
+            dark_bg,
+            None,
+            None,
+        );
+        match out_b {
+            TopBarProbeOutcome::Slot { metrics, .. } => {
+                // 浮窗右缘目标 = 748 - 10 = 738 -> right_margin = 1024 - 738 = 286
+                assert_eq!(metrics.right_margin_logical, 286.0);
+                assert!(!metrics.split_anchored);
+                let anchor = compute_top_bar_anchor_rect_with_right_margin(
+                    0,
+                    0,
+                    1024,
+                    800,
+                    96,
+                    200.0,
+                    FLOATING_BAR_HEIGHT_LOGICAL,
+                    metrics.right_margin_logical,
+                    metrics.top_offset_logical,
+                )
+                .unwrap();
+                assert_eq!(anchor.x + anchor.width, 748 - 10);
+                assert!(!rects_overlap(
+                    (anchor.x, anchor.y, anchor.x + anchor.width, anchor.y + anchor.height),
+                    (748, 8, 824, 38),
+                ));
+            }
+            _ => panic!("expected Slot for separated update pill without three dots"),
+        }
     }
 }

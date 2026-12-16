@@ -1,6 +1,6 @@
 [package]
 name = "agy-kit"
-version = "1.4.0"
+version = "1.5.0"
 description = "AgyKit - 纯 Rust + Slint 原生 Antigravity 账号管理与顶栏状态助手"
 authors = ["AgyKit"]
 license = "AGPL-3.0-only"
@@ -16,38 +16,28 @@ slint-build = "1"
 winresource = "0.1"
 
 [dependencies]
-# Slint 纯软件渲染（极低内存与 GPU 驱动常驻开销）
+# Slint 纯软件渲染，降低常驻内存与 GPU 驱动开销
 slint = { version = "1", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-software", "raw-window-handle-06"] }
 raw-window-handle = "0.6"
 
-# 桌面平台能力（替代 Tauri 壳与插件）
 tray-icon = "0.19"
-png = "0.17"
-open = "5"
 
-# 核心业务依赖
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-chrono = "0.4"
-dirs = "5.0"
-reqwest = { version = "0.12", default-features = false, features = ["charset", "http2", "json", "gzip", "deflate", "socks", "rustls-tls-native-roots"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "socks", "rustls-tls-native-roots"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "time"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "env-filter"] }
 tracing-appender = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 base64 = "0.22"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 aes-gcm = "0.10"
 sha2 = "0.10"
-url = "2.5"
-regex = "1"
-rand = "0.8"
-sysinfo = "0.33"
-fs2 = "0.4"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 md5 = "0.7"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-junction = "1"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -61,6 +51,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

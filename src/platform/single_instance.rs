@@ -1,9 +1,4 @@
 //! Windows 单实例锁与 Named Pipe 跨进程命令行转发
-//!
-//! 特点：
-//! - 使用会话隔离的命名管道（包含当前会话 ID）并启用 `PIPE_REJECT_REMOTE_CLIENTS`，拒绝跨会话/远程访问；
-//! - 每次连接在独立短生命周期线程中读取并设置上限保护，防止单异常连接阻塞 DoS；
-//! - `SingleInstanceGuard::drop` 优雅停止监听线程，避免退出期竞态。
 
 use crate::events::{self, AppEvent};
 use crate::modules::logger;

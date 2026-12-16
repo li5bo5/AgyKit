@@ -1,6 +1,6 @@
 use crate::{models::Account, utils::protobuf};
 use base64::{engine::general_purpose, Engine as _};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 use std::time::Duration;
 
@@ -11,7 +11,6 @@ const ONBOARDING_KEY: &str = "antigravityOnboarding";
 const APP_STORAGE_LAST_LOGIN_USER_KEY: &str = "agy.onboarding.lastLoginUsername";
 const APP_STORAGE_LAST_LOGIN_GCP_TOS_KEY: &str = "agy.onboarding.lastLoginIsGcpTos";
 
-/// `%APPDATA%\Antigravity\app_storage.json` 引导校验键快照（用于切号失败回滚与黑盒状态持久化）
 #[derive(Debug, Clone, Default)]
 pub struct AppStorageOnboardingSnapshot {
     pub existed: bool,
@@ -19,7 +18,6 @@ pub struct AppStorageOnboardingSnapshot {
     pub last_login_is_gcp_tos: Option<serde_json::Value>,
 }
 
-/// 从 `app_storage.json` 读取最近登录邮箱（本地零网络兜底）
 pub fn read_app_storage_last_login_email(path: &Path) -> Option<String> {
     if !path.is_file() {
         return None;
@@ -43,7 +41,6 @@ fn parse_app_storage_object(path: &Path) -> Result<serde_json::Map<String, serde
     }
 }
 
-/// 捕获 `app_storage.json` 中引导态校验键值快照；文件不存在时返回空快照
 pub fn capture_app_storage_onboarding_snapshot(
     path: &Path,
 ) -> Result<AppStorageOnboardingSnapshot, String> {
@@ -58,58 +55,36 @@ pub fn capture_app_storage_onboarding_snapshot(
     })
 }
 
-/// 原位同步 `app_storage.json` 的最近登录用户引导校验键，保留其余全部键值；解析失败直接熔断不覆盖
+/// 仅更新引导校验键并保留其余键值；解析失败直接熔断不覆写原文件
 pub fn sync_app_storage_onboarding_to_path(path: &Path, account: &Account) -> Result<(), String> {
     if !path.is_file() {
         return Ok(());
     }
     let mut map = parse_app_storage_object(path)?;
-    if let Some(ref snap) = account.auth_snapshot {
-        if let Some(ref user_val) = snap.app_storage_last_login_user {
-            map.insert(APP_STORAGE_LAST_LOGIN_USER_KEY.to_string(), user_val.clone());
-        } else {
-            map.insert(
-                APP_STORAGE_LAST_LOGIN_USER_KEY.to_string(),
-                serde_json::Value::String(account.email.clone()),
-            );
-        }
-        if let Some(ref gcp_val) = snap.app_storage_last_login_gcp_tos {
-            map.insert(
-                APP_STORAGE_LAST_LOGIN_GCP_TOS_KEY.to_string(),
-                gcp_val.clone(),
-            );
-        } else {
+    let user_val = account
+        .auth_snapshot
+        .as_ref()
+        .and_then(|snap| snap.app_storage_last_login_user.clone())
+        .unwrap_or_else(|| serde_json::Value::String(account.email.clone()));
+    let gcp_val = account
+        .auth_snapshot
+        .as_ref()
+        .and_then(|snap| snap.app_storage_last_login_gcp_tos.clone())
+        .unwrap_or_else(|| {
             let gcp_tos_str = if resolve_account_is_gcp_tos(account).unwrap_or(false) {
                 "true"
             } else {
                 "false"
             };
-            map.insert(
-                APP_STORAGE_LAST_LOGIN_GCP_TOS_KEY.to_string(),
-                serde_json::Value::String(gcp_tos_str.to_string()),
-            );
-        }
-    } else {
-        map.insert(
-            APP_STORAGE_LAST_LOGIN_USER_KEY.to_string(),
-            serde_json::Value::String(account.email.clone()),
-        );
-        let gcp_tos_str = if resolve_account_is_gcp_tos(account).unwrap_or(false) {
-            "true"
-        } else {
-            "false"
-        };
-        map.insert(
-            APP_STORAGE_LAST_LOGIN_GCP_TOS_KEY.to_string(),
-            serde_json::Value::String(gcp_tos_str.to_string()),
-        );
-    }
+            serde_json::Value::String(gcp_tos_str.to_string())
+        });
+    map.insert(APP_STORAGE_LAST_LOGIN_USER_KEY.to_string(), user_val);
+    map.insert(APP_STORAGE_LAST_LOGIN_GCP_TOS_KEY.to_string(), gcp_val);
     let serialized = serde_json::to_string(&serde_json::Value::Object(map))
         .map_err(|e| format!("序列化 app_storage.json 失败: {}", e))?;
     crate::modules::atomic_write::write_string_atomic_no_backup(path, &serialized)
 }
 
-/// 恢复 `app_storage.json` 中引导校验键的原值（保留期间其它字段无损）
 pub fn restore_app_storage_onboarding_snapshot(
     path: &Path,
     snapshot: &AppStorageOnboardingSnapshot,
@@ -139,7 +114,6 @@ pub fn restore_app_storage_onboarding_snapshot(
     crate::modules::atomic_write::write_string_atomic_no_backup(path, &serialized)
 }
 
-/// `state.vscdb` 认证相关键值快照（用于原生登录捕获取消、切号异常回滚与黑盒状态持久化）
 #[derive(Debug, Clone, Default)]
 pub struct StateDbAuthSnapshot {
     pub oauth_token: Option<Vec<u8>>,
@@ -148,13 +122,13 @@ pub struct StateDbAuthSnapshot {
 }
 
 impl StateDbAuthSnapshot {
-    pub fn has_any(&self) -> bool {
+    fn has_any(&self) -> bool {
         self.oauth_token.is_some()
             || self.user_status.is_some()
             || self.enterprise_preferences.is_some()
     }
 
-    pub fn from_client_auth_snapshot(snap: &crate::models::ClientAuthSnapshot) -> Option<Self> {
+    fn from_client_auth_snapshot(snap: &crate::models::ClientAuthSnapshot) -> Option<Self> {
         let decode_opt = |b64: &Option<String>| -> Option<Vec<u8>> {
             b64.as_deref()
                 .map(str::trim)
@@ -170,7 +144,74 @@ impl StateDbAuthSnapshot {
     }
 }
 
-/// 捕获当前本机官方客户端三端完整黑盒登录态快照（系统凭据 + state.vscdb + app_storage.json）
+pub fn extract_email_from_user_status_bytes(bytes: &[u8]) -> Option<String> {
+    let topic = general_purpose::STANDARD.decode(bytes).ok()?;
+    protobuf::extract_email_from_unified_user_status(&topic)
+}
+
+pub fn extract_local_identity_email(
+    db_snap: Option<&StateDbAuthSnapshot>,
+    app_snap: Option<&AppStorageOnboardingSnapshot>,
+) -> Option<String> {
+    let db_email = db_snap
+        .and_then(|s| s.user_status.as_deref())
+        .and_then(extract_email_from_user_status_bytes);
+    if db_email.is_some() {
+        return db_email;
+    }
+    app_snap
+        .and_then(|s| s.last_login_username.as_ref())
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.contains('@'))
+        .map(str::to_owned)
+}
+
+pub fn extract_email_from_client_auth_snapshot(
+    snap: &crate::models::ClientAuthSnapshot,
+) -> Option<String> {
+    let db_email = snap
+        .state_db_user_status_b64
+        .as_deref()
+        .and_then(|b64| general_purpose::STANDARD.decode(b64.trim()).ok())
+        .and_then(|bytes| extract_email_from_user_status_bytes(&bytes));
+    if db_email.is_some() {
+        return db_email;
+    }
+    snap.app_storage_last_login_user
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.contains('@'))
+        .map(str::to_owned)
+}
+
+pub fn build_client_auth_snapshot(
+    desktop: &crate::modules::antigravity_credential::DesktopCredentialSnapshot,
+    db_snap: Option<&StateDbAuthSnapshot>,
+    app_snap: Option<&AppStorageOnboardingSnapshot>,
+) -> crate::models::ClientAuthSnapshot {
+    let encode_opt = |bytes: Option<&[u8]>| -> Option<String> {
+        bytes
+            .filter(|b| !b.is_empty())
+            .map(|b| general_purpose::STANDARD.encode(b))
+    };
+
+    crate::models::ClientAuthSnapshot {
+        system_credential_raw: desktop.system_secret.clone(),
+        fallback_token_raw: desktop.fallback_content.clone(),
+        cli_token_raw: desktop.cli_content.clone(),
+        state_db_oauth_token_b64: encode_opt(db_snap.and_then(|s| s.oauth_token.as_deref())),
+        state_db_user_status_b64: encode_opt(db_snap.and_then(|s| s.user_status.as_deref())),
+        state_db_enterprise_pref_b64: encode_opt(
+            db_snap.and_then(|s| s.enterprise_preferences.as_deref()),
+        ),
+        app_storage_last_login_user: app_snap.and_then(|s| s.last_login_username.clone()),
+        app_storage_last_login_gcp_tos: app_snap.and_then(|s| s.last_login_is_gcp_tos.clone()),
+        captured_at: chrono::Utc::now().timestamp(),
+    }
+}
+
 pub fn capture_full_client_auth_snapshot() -> Result<crate::models::ClientAuthSnapshot, String> {
     let desktop = crate::modules::antigravity_credential::capture_desktop_credential_snapshot()?;
     let db_snap = match crate::modules::antigravity_paths::legacy_state_db_path() {
@@ -182,28 +223,14 @@ pub fn capture_full_client_auth_snapshot() -> Result<crate::models::ClientAuthSn
         Err(_) => AppStorageOnboardingSnapshot::default(),
     };
 
-    let encode_opt = |bytes: &Option<Vec<u8>>| -> Option<String> {
-        bytes
-            .as_deref()
-            .filter(|b| !b.is_empty())
-            .map(|b| general_purpose::STANDARD.encode(b))
-    };
-
-    Ok(crate::models::ClientAuthSnapshot {
-        system_credential_raw: desktop.system_secret,
-        fallback_token_raw: desktop.fallback_content,
-        cli_token_raw: desktop.cli_content,
-        state_db_oauth_token_b64: encode_opt(&db_snap.oauth_token),
-        state_db_user_status_b64: encode_opt(&db_snap.user_status),
-        state_db_enterprise_pref_b64: encode_opt(&db_snap.enterprise_preferences),
-        app_storage_last_login_user: app_snap.last_login_username,
-        app_storage_last_login_gcp_tos: app_snap.last_login_is_gcp_tos,
-        captured_at: chrono::Utc::now().timestamp(),
-    })
+    Ok(build_client_auth_snapshot(
+        &desktop,
+        Some(&db_snap),
+        Some(&app_snap),
+    ))
 }
 
-/// 推导账号的 is_gcp_tos 属性（优先使用 token 中的显式字段，若缺失则通过配额层级返回的 is_gcp_tos 判定）
-pub fn resolve_account_is_gcp_tos(account: &Account) -> Option<bool> {
+fn resolve_account_is_gcp_tos(account: &Account) -> Option<bool> {
     if let Some(is_gcp_tos) = account.token.is_gcp_tos {
         return Some(is_gcp_tos);
     }
@@ -215,8 +242,8 @@ pub fn resolve_account_is_gcp_tos(account: &Account) -> Option<bool> {
     None
 }
 
-/// 推导账号的 project_id 属性（优先 token，其次 quota；无合法项目则返回 None，严格过滤无效的 aicode-consumers）
-pub fn resolve_account_project_id(account: &Account) -> Option<String> {
+/// 过滤无效占位值 "aicode-consumers"，优先取 token.project_id，其次 quota.project_id
+fn resolve_account_project_id(account: &Account) -> Option<String> {
     if let Some(ref project_id) = account.token.project_id {
         let trimmed = project_id.trim();
         if !trimmed.is_empty() && trimmed != "aicode-consumers" {
@@ -247,6 +274,16 @@ struct TokenInjectionPayload<'a> {
 fn open_state_db(db_path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(db_path).map_err(|e| format!("打开数据库失败: {}", e))?;
     let _ = conn.busy_timeout(Duration::from_secs(3));
+    Ok(conn)
+}
+
+fn open_state_db_readonly(db_path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("只读打开数据库失败: {}", e))?;
+    let _ = conn.busy_timeout(Duration::from_millis(300));
     Ok(conn)
 }
 
@@ -289,12 +326,11 @@ fn write_or_delete_item_blob(
     Ok(())
 }
 
-/// 捕获 `state.vscdb` 中当前账号的认证键值快照
 pub fn capture_state_db_auth_snapshot(db_path: &Path) -> Result<StateDbAuthSnapshot, String> {
     if !db_path.is_file() {
         return Ok(StateDbAuthSnapshot::default());
     }
-    let conn = open_state_db(db_path)?;
+    let conn = open_state_db_readonly(db_path)?;
     Ok(StateDbAuthSnapshot {
         oauth_token: read_item_blob(&conn, OAUTH_TOKEN_KEY)?,
         user_status: read_item_blob(&conn, USER_STATUS_KEY)?,
@@ -302,7 +338,7 @@ pub fn capture_state_db_auth_snapshot(db_path: &Path) -> Result<StateDbAuthSnaps
     })
 }
 
-/// 暂清 `state.vscdb` 认证态（保留 `antigravityOnboarding`，避免官方端重走首次引导）
+/// 仅清理认证键，保留 antigravityOnboarding 以免官方客户端重走首次引导
 pub fn clear_state_db_auth(db_path: &Path) -> Result<(), String> {
     if !db_path.is_file() {
         return Ok(());
@@ -353,7 +389,6 @@ fn restore_state_db_auth_snapshot_internal(
     Ok(())
 }
 
-/// 将备份的 `state.vscdb` 认证键值快照事务写回
 pub fn restore_state_db_auth_snapshot(
     db_path: &Path,
     snapshot: &StateDbAuthSnapshot,
@@ -361,18 +396,16 @@ pub fn restore_state_db_auth_snapshot(
     restore_state_db_auth_snapshot_internal(db_path, snapshot, false)
 }
 
-/// 从 `state.vscdb` 读取当前写入的 userStatus 邮箱（供切号健康检查核对）
 pub fn read_state_db_user_email(db_path: &Path) -> Option<String> {
     if !db_path.is_file() {
         return None;
     }
-    let conn = open_state_db(db_path).ok()?;
+    let conn = open_state_db_readonly(db_path).ok()?;
     let bytes = read_item_blob(&conn, USER_STATUS_KEY).ok()??;
-    let topic = general_purpose::STANDARD.decode(bytes.as_slice()).ok()?;
-    protobuf::extract_email_from_unified_user_status(&topic)
+    extract_email_from_user_status_bytes(&bytes)
 }
 
-/// 按账号数据注入 Token 到指定数据库路径：若账号携带 `ClientAuthSnapshot` 原始 state.vscdb 字节，优先原样事务恢复。
+/// 优先原样事务恢复 auth_snapshot 中的 state.vscdb 字节；缺失时回退按账号字段构造注入
 pub fn inject_account_token_to_path(db_path: &Path, account: &Account) -> Result<String, String> {
     if let Some(ref snap) = account.auth_snapshot {
         if let Some(db_snap) = StateDbAuthSnapshot::from_client_auth_snapshot(snap) {
@@ -439,7 +472,6 @@ fn inject_token_to_path_with_metadata(
         clear_enterprise_project_preference(&tx)?;
     }
 
-    // 注入 Onboarding 标记
     tx.execute(
         "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)",
         [ONBOARDING_KEY, "true"],
@@ -480,7 +512,6 @@ fn inject_unified_oauth_token(
         protobuf::remove_unified_topic_entry(&current_topic, "oauthTokenInfoSentinelKey")?;
     topic = protobuf::remove_unified_topic_entry(&topic, "authStateWithContextSentinelKey")?;
 
-    // 创建 OAuthTokenInfo（二进制）
     let oauth_info = protobuf::create_oauth_info_with_metadata(
         access_token,
         refresh_token,
@@ -571,7 +602,6 @@ mod tests {
             3600,
             Some("test@example.com".to_string()),
             None,
-            None,
         );
         token.is_gcp_tos = is_gcp_tos;
         let mut account = Account::new("id-1".to_string(), "test@example.com".to_string(), token);
@@ -591,14 +621,12 @@ mod tests {
             Some("first@example.com")
         );
 
-        // 同一账号重复注入：保留已缓存的完整配置
         inject_user_status(&conn, "first@example.com").unwrap();
         assert_eq!(
             read_user_status_email(&conn).as_deref(),
             Some("first@example.com")
         );
 
-        // 损坏的 userStatus 不再被误保留，应按新账号重建
         conn.execute(
             "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)",
             [USER_STATUS_KEY, "not-valid-base64!!!"],
@@ -610,7 +638,6 @@ mod tests {
             Some("repaired@example.com")
         );
 
-        // BLOB 存储也能正确替换为新账号
         conn.execute_batch("UPDATE ItemTable SET value = CAST(value AS BLOB);")
             .unwrap();
         inject_user_status(&conn, "third@example.com").unwrap();
@@ -731,7 +758,6 @@ mod tests {
             .as_nanos();
         let path = std::env::temp_dir().join(format!("agykit_app_storage_{}.json", nanos));
 
-        // 1. 正常 JSON：同步两键同时完整保留原有配置与扩展字段
         std::fs::write(
             &path,
             r#"{"agy.onboarding.lastLoginUsername":"old@example.com","agy.onboarding.lastLoginIsGcpTos":"true","keepNested":{"theme":"light","items":[1,2,3]}}"#,
@@ -757,7 +783,6 @@ mod tests {
             Some("light")
         );
 
-        // 2. 回滚快照恢复原值
         restore_app_storage_onboarding_snapshot(&path, &snap).unwrap();
         let restored: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -770,7 +795,6 @@ mod tests {
             Some("true")
         );
 
-        // 3. 畸形 JSON 必须熔断不覆盖原文件
         let raw_bad = "{broken json";
         std::fs::write(&path, raw_bad).unwrap();
         assert!(sync_app_storage_onboarding_to_path(&path, &acc).is_err());

@@ -1,18 +1,14 @@
-//! 纯本地配额投影、健康状态枚举、身份标签核验与自动切号选号模块（零外部云端网络请求）
-
 use crate::models::QuotaData;
-use chrono::Utc;
 
-/// 账号运行状态 3 枚举（全链路单一事实源：Slint 主界面 / `/acc` / Telegram）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AccountHealthState {
+pub(crate) enum AccountHealthState {
     Active,
     Dormant,
     Disabled,
 }
 
 impl AccountHealthState {
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Active => "活跃中",
             Self::Dormant => "休眠中",
@@ -21,24 +17,22 @@ impl AccountHealthState {
     }
 }
 
-/// 额度窗口类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BucketKind {
+pub(crate) enum BucketKind {
     FiveHour,
     Weekly,
 }
 
-/// 视图投影层计算出的单个额度桶展示状态（绝不覆写磁盘原始百分比与 reset_time）
+/// 视图层投影出的额度桶展示态，仅用于展示而不回写磁盘原始配额
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BucketProjection {
+pub(crate) struct BucketProjection {
     pub percentage: i32,
     pub is_reset: bool,
     pub countdown_text: String,
     pub inline_summary: String,
 }
 
-/// 解析账号统一的本地 3 态状态枚举（活跃中 / 休眠中 / 已停用）
-pub fn resolve_account_health_state(
+pub(crate) fn resolve_account_health_state(
     account: &crate::models::Account,
     is_current: bool,
 ) -> AccountHealthState {
@@ -51,8 +45,26 @@ pub fn resolve_account_health_state(
     }
 }
 
-/// 将单桶剩余额度与官方预计重置时间投影为展示结构（跨过 reset_time 零网络请求自动标“已重置”）
-pub fn project_bucket(
+/// 零堆分配计算额度桶当前有效百分比、是否已过 reset_time 重置，以及未到期剩余秒数
+pub(crate) fn project_bucket_state(
+    slot: &crate::models::quota::ModelQuota,
+    now_ts: i64,
+) -> (i32, bool, Option<i64>) {
+    let trimmed_rt = slot.reset_time.trim();
+    if !trimmed_rt.is_empty() {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed_rt) {
+            let ts = dt.timestamp();
+            if now_ts >= ts {
+                return (100, true, None);
+            }
+            return (slot.percentage.clamp(0, 100), false, Some(ts - now_ts));
+        }
+    }
+    (slot.percentage.clamp(0, 100), false, None)
+}
+
+/// 越过 reset_time 后自动投影为 100%「已重置」，不修改原始持久化数据
+pub(crate) fn project_bucket(
     kind: BucketKind,
     slot: &crate::models::quota::ModelQuota,
     now_ts: i64,
@@ -61,22 +73,17 @@ pub fn project_bucket(
         BucketKind::FiveHour => "5h",
         BucketKind::Weekly => "Week",
     };
-    let reset_ts = chrono::DateTime::parse_from_rfc3339(slot.reset_time.trim())
-        .ok()
-        .map(|dt| dt.timestamp());
-
-    if let Some(ts) = reset_ts {
-        if now_ts >= ts {
-            return BucketProjection {
-                percentage: 100,
-                is_reset: true,
-                countdown_text: "已重置".to_string(),
-                inline_summary: format!("{} 已重置", prefix),
-            };
-        }
-        let remain = (ts - now_ts).max(0);
+    let (pct, is_reset, remain_opt) = project_bucket_state(slot, now_ts);
+    if is_reset {
+        return BucketProjection {
+            percentage: 100,
+            is_reset: true,
+            countdown_text: "已重置".to_string(),
+            inline_summary: format!("{} 已重置", prefix),
+        };
+    }
+    if let Some(remain) = remain_opt {
         let countdown_text = format_duration_for_bucket(kind, remain);
-        let pct = slot.percentage.clamp(0, 100);
         return BucketProjection {
             percentage: pct,
             is_reset: false,
@@ -85,7 +92,6 @@ pub fn project_bucket(
         };
     }
 
-    let pct = slot.percentage.clamp(0, 100);
     BucketProjection {
         percentage: pct,
         is_reset: false,
@@ -94,16 +100,12 @@ pub fn project_bucket(
     }
 }
 
-/// 判断在给定同组周额度投影状态下，5h 限额是否生效并需要展示：
-/// 当同组周额度耗尽（`percentage <= 0`）或处于「已重置」休眠态（`is_reset`）时，5h 限额停止生效/待切号同步，统一隐藏不展示。
-pub fn should_display_five_hour_bucket(weekly_proj: Option<&BucketProjection>) -> bool {
+/// 同组周额度耗尽（<=0）或处于「已重置」休眠态时，5h 限额不生效/待切号同步，统一隐藏
+pub(crate) fn should_display_five_hour_bucket(weekly_proj: Option<&BucketProjection>) -> bool {
     !weekly_proj.is_some_and(|w| w.is_reset || w.percentage <= 0)
 }
 
-/// 格式化剩余重置时间：
-/// - 5h：`4h23min`（不足 1 小时显示 `23min`）
-/// - Week：≥ 1 天显示 `3d5h`，< 1 天显示 `15h53min`（不足 1 小时显示 `53min`）
-pub fn format_duration_for_bucket(kind: BucketKind, remain_secs: i64) -> String {
+pub(crate) fn format_duration_for_bucket(kind: BucketKind, remain_secs: i64) -> String {
     let secs = remain_secs.max(0);
     match kind {
         BucketKind::Weekly if secs >= 86_400 => {
@@ -123,16 +125,15 @@ pub fn format_duration_for_bucket(kind: BucketKind, remain_secs: i64) -> String 
     }
 }
 
-/// 自动切号触发时检测到的实际耗尽模型组
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExhaustedQuotaTarget {
+pub(crate) enum ExhaustedQuotaTarget {
     Gemini,
     Claude,
     Both,
 }
 
 impl ExhaustedQuotaTarget {
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Gemini => "Gemini",
             Self::Claude => "Claude",
@@ -141,52 +142,46 @@ impl ExhaustedQuotaTarget {
     }
 }
 
-/// 自动切号优选候选结果（轻量结构，避免克隆整包凭据快照，附带可读决策原因）
 #[derive(Debug, Clone)]
-pub struct AutoRotateSelection {
+pub(crate) struct AutoRotateSelection {
     pub account_id: String,
     pub account_email: String,
     pub target: ExhaustedQuotaTarget,
     pub reason: String,
 }
 
-/// 检测当前账号在指定自动切号模式下是否触发归零，并返回实际耗尽的目标模型组
-pub fn detect_exhausted_target_for_mode(
+pub(crate) fn detect_exhausted_target_for_mode(
     quota: &QuotaData,
     mode: &str,
     now_ts: i64,
 ) -> Option<ExhaustedQuotaTarget> {
-    let normalized = mode.trim().to_ascii_lowercase();
-    if normalized == "off" || normalized.is_empty() {
+    let trimmed = mode.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
         return None;
     }
     let d = extract_display_quotas(quota);
-    let group_zero = |h5: Option<&crate::models::quota::ModelQuota>,
-                      wk: Option<&crate::models::quota::ModelQuota>|
-     -> bool {
-        let h5_zero = h5.is_some_and(|s| {
-            let p = project_bucket(BucketKind::FiveHour, s, now_ts);
-            !p.is_reset && p.percentage <= 0
-        });
-        let wk_zero = wk.is_some_and(|s| {
-            let p = project_bucket(BucketKind::Weekly, s, now_ts);
-            !p.is_reset && p.percentage <= 0
-        });
-        h5_zero || wk_zero
+    let slot_zero = |slot: Option<&crate::models::quota::ModelQuota>| -> bool {
+        slot.is_some_and(|s| {
+            let (pct, is_reset, _) = project_bucket_state(s, now_ts);
+            !is_reset && pct <= 0
+        })
     };
 
-    let gemini_zero = group_zero(d.gemini_5h.as_ref(), d.gemini_weekly.as_ref());
-    let claude_zero = group_zero(d.claude_5h.as_ref(), d.claude_weekly.as_ref());
-    match normalized.as_str() {
-        "gemini" => gemini_zero.then_some(ExhaustedQuotaTarget::Gemini),
-        "claude" => claude_zero.then_some(ExhaustedQuotaTarget::Claude),
-        "both" => match (gemini_zero, claude_zero) {
+    let gemini_zero = slot_zero(d.gemini_5h.as_ref()) || slot_zero(d.gemini_weekly.as_ref());
+    let claude_zero = slot_zero(d.claude_5h.as_ref()) || slot_zero(d.claude_weekly.as_ref());
+    if trimmed.eq_ignore_ascii_case("gemini") {
+        gemini_zero.then_some(ExhaustedQuotaTarget::Gemini)
+    } else if trimmed.eq_ignore_ascii_case("claude") {
+        claude_zero.then_some(ExhaustedQuotaTarget::Claude)
+    } else if trimmed.eq_ignore_ascii_case("both") {
+        match (gemini_zero, claude_zero) {
             (true, true) => Some(ExhaustedQuotaTarget::Both),
             (true, false) => Some(ExhaustedQuotaTarget::Gemini),
             (false, true) => Some(ExhaustedQuotaTarget::Claude),
             (false, false) => None,
-        },
-        _ => None,
+        }
+    } else {
+        None
     }
 }
 
@@ -198,8 +193,8 @@ fn group_has_real_available_quota(
     if h5.is_none() && wk.is_none() {
         return false;
     }
-    let h5_ok = h5.is_none_or(|s| project_bucket(BucketKind::FiveHour, s, now_ts).percentage > 0);
-    let wk_ok = wk.is_none_or(|s| project_bucket(BucketKind::Weekly, s, now_ts).percentage > 0);
+    let h5_ok = h5.is_none_or(|s| project_bucket_state(s, now_ts).0 > 0);
+    let wk_ok = wk.is_none_or(|s| project_bucket_state(s, now_ts).0 > 0);
     h5_ok && wk_ok
 }
 
@@ -207,15 +202,11 @@ fn active_weekly_remain_secs(
     wk: Option<&crate::models::quota::ModelQuota>,
     now_ts: i64,
 ) -> Option<i64> {
-    let slot = wk?;
-    let reset_ts = chrono::DateTime::parse_from_rfc3339(slot.reset_time.trim())
-        .ok()
-        .map(|dt| dt.timestamp())?;
-    (reset_ts > now_ts).then_some(reset_ts - now_ts)
+    project_bucket_state(wk?, now_ts).2
 }
 
-/// 从已启用账号池中按目标模型组余量与防浪费策略挑选最优自动切号目标
-pub fn select_best_auto_rotate_candidate(
+/// 仅从已启用账号中选号，优先级：目标组全满足 > 周重置更迫近（防浪费，按分钟分桶）> 卡片顺位靠前
+pub(crate) fn select_best_auto_rotate_candidate(
     accounts: &[crate::models::Account],
     current_id: &str,
     target: ExhaustedQuotaTarget,
@@ -309,127 +300,19 @@ pub(crate) fn fraction_to_percentage(fraction: f64) -> i32 {
 }
 
 pub(crate) fn is_summary_bucket(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "3p-5h"
-            | "claude:5h"
-            | "3p-weekly"
-            | "claude:weekly"
-            | "gemini-5h"
-            | "gemini:5h"
-            | "gemini-weekly"
-            | "gemini:weekly"
-    )
-}
-
-/// 校准汇总分桶返回假 100%（无 resetTime）但同组实际模型已消耗/耗尽的情况
-pub(crate) fn reconcile_summary_buckets_with_models(quota: &mut QuotaData) {
-    type GroupRule = (&'static [&'static str], &'static [&'static str], fn(&str) -> bool);
-    let rules: &[GroupRule] = &[
-        (
-            &["gemini-weekly", "gemini:weekly"],
-            &["gemini-5h", "gemini:5h"],
-            |lower| {
-                lower.contains("gemini")
-                    && !lower.contains("disabled")
-                    && !lower.contains("sonar")
-                    && !lower.contains("image")
-            },
-        ),
-        (
-            &["3p-weekly", "claude:weekly"],
-            &["3p-5h", "claude:5h"],
-            |lower| {
-                (lower.contains("claude") || lower.contains("gpt"))
-                    && !lower.contains("disabled")
-                    && !lower.contains("sonar")
-            },
-        ),
-    ];
-
-    let ref_ts = if quota.last_updated > 0 {
-        quota.last_updated
-    } else {
-        Utc::now().timestamp()
-    };
-
-    for (weekly_names, five_h_names, matcher) in rules {
-        let min_model = quota
-            .models
-            .iter()
-            .filter(|m| {
-                let lower = m.name.trim().to_ascii_lowercase();
-                !is_summary_bucket(&lower) && matcher(&lower)
-            })
-            .min_by(|a, b| {
-                a.percentage
-                    .cmp(&b.percentage)
-                    .then_with(|| b.reset_time.trim().is_empty().cmp(&a.reset_time.trim().is_empty()))
-                    .then_with(|| b.reset_time.cmp(&a.reset_time))
-            })
-            .cloned();
-
-        let Some(min_model) = min_model else {
-            continue;
-        };
-        if min_model.percentage >= 100 {
-            continue;
-        }
-
-        let weekly_idx = quota.models.iter().position(|m| {
-            let lower = m.name.trim().to_ascii_lowercase();
-            weekly_names.iter().any(|target| lower == *target)
-        });
-        let five_h_idx = quota.models.iter().position(|m| {
-            let lower = m.name.trim().to_ascii_lowercase();
-            five_h_names.iter().any(|target| lower == *target)
-        });
-
-        let reset_ts = chrono::DateTime::parse_from_rfc3339(min_model.reset_time.trim())
-            .ok()
-            .map(|dt| dt.timestamp());
-        let is_long_window = reset_ts.is_some_and(|ts| ts - ref_ts > 5 * 3600 + 300);
-
-        if is_long_window {
-            if let Some(w_idx) = weekly_idx {
-                if quota.models[w_idx].percentage > min_model.percentage {
-                    quota.models[w_idx].percentage = min_model.percentage;
-                    if quota.models[w_idx].reset_time.trim().is_empty()
-                        && !min_model.reset_time.trim().is_empty()
-                    {
-                        quota.models[w_idx].reset_time = min_model.reset_time.clone();
-                    }
-                }
-            }
-            continue;
-        }
-
-        let weekly_reflects = weekly_idx
-            .is_some_and(|idx| quota.models[idx].percentage <= min_model.percentage);
-        let five_h_reflects = five_h_idx
-            .is_some_and(|idx| quota.models[idx].percentage <= min_model.percentage);
-        if weekly_reflects || five_h_reflects {
-            continue;
-        }
-
-        let weekly_missing_reset = weekly_idx
-            .is_some_and(|idx| quota.models[idx].reset_time.trim().is_empty());
-        if weekly_missing_reset {
-            if let Some(w_idx) = weekly_idx {
-                quota.models[w_idx].percentage = min_model.percentage;
-                if !min_model.reset_time.trim().is_empty() {
-                    quota.models[w_idx].reset_time = min_model.reset_time.clone();
-                }
-            }
-        } else if let Some(h_idx) = five_h_idx {
-            quota.models[h_idx].percentage = min_model.percentage;
-            if quota.models[h_idx].reset_time.trim().is_empty()
-                && !min_model.reset_time.trim().is_empty()
-            {
-                quota.models[h_idx].reset_time = min_model.reset_time.clone();
-            }
-        }
-    }
+    let trimmed = name.trim();
+    [
+        "3p-5h",
+        "claude:5h",
+        "3p-weekly",
+        "claude:weekly",
+        "gemini-5h",
+        "gemini:5h",
+        "gemini-weekly",
+        "gemini:weekly",
+    ]
+    .iter()
+    .any(|target| trimmed.eq_ignore_ascii_case(target))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -440,63 +323,23 @@ pub(crate) struct DisplayQuotas {
     pub claude_5h: Option<crate::models::quota::ModelQuota>,
 }
 
-/// 统一提取主窗口、`/acc` 与 Telegram 共用的周限额与 5h 限额分桶
 pub(crate) fn extract_display_quotas(quota: &QuotaData) -> DisplayQuotas {
     let find_exact = |names: &[&str]| -> Option<crate::models::quota::ModelQuota> {
         quota
             .models
             .iter()
             .find(|m| {
-                let lower = m.name.trim().to_ascii_lowercase();
-                names.iter().any(|target| lower == *target)
+                let trimmed = m.name.trim();
+                names.iter().any(|target| trimmed.eq_ignore_ascii_case(target))
             })
             .cloned()
     };
 
-    let gemini_5h = find_exact(&["gemini-5h", "gemini:5h"]);
-    let mut gemini_weekly = find_exact(&["gemini-weekly", "gemini:weekly"]);
-    let claude_5h = find_exact(&["3p-5h", "claude:5h"]);
-    let mut claude_weekly = find_exact(&["3p-weekly", "claude:weekly"]);
-
-    if gemini_weekly.is_none() && gemini_5h.is_none() {
-        gemini_weekly = quota
-            .models
-            .iter()
-            .filter(|m| {
-                let lower = m.name.trim().to_ascii_lowercase();
-                !is_summary_bucket(&lower)
-                    && lower.contains("gemini")
-                    && !lower.contains("disabled")
-                    && !lower.contains("image")
-                    && !lower.contains("sonar")
-            })
-            .min_by_key(|m| m.percentage)
-            .cloned();
-    }
-
-    if claude_weekly.is_none() && claude_5h.is_none() {
-        claude_weekly = quota
-            .models
-            .iter()
-            .filter(|m| {
-                let lower = m.name.trim().to_ascii_lowercase();
-                !is_summary_bucket(&lower)
-                    && (lower.contains("claude")
-                        || lower.contains("sonnet")
-                        || lower.contains("opus")
-                        || lower.contains("gpt"))
-                    && !lower.contains("disabled")
-                    && !lower.contains("sonar")
-            })
-            .min_by_key(|m| m.percentage)
-            .cloned();
-    }
-
     DisplayQuotas {
-        gemini_weekly,
-        gemini_5h,
-        claude_weekly,
-        claude_5h,
+        gemini_weekly: find_exact(&["gemini-weekly", "gemini:weekly"]),
+        gemini_5h: find_exact(&["gemini-5h", "gemini:5h"]),
+        claude_weekly: find_exact(&["3p-weekly", "claude:weekly"]),
+        claude_5h: find_exact(&["3p-5h", "claude:5h"]),
     }
 }
 
@@ -515,10 +358,17 @@ pub(crate) fn is_pro_quota(quota: &QuotaData) -> bool {
         return false;
     }
     let has_paid_bucket = quota.models.iter().any(|m| {
-        matches!(
-            m.name.trim().to_ascii_lowercase().as_str(),
-            "gemini-5h" | "gemini:5h" | "3p-5h" | "claude:5h" | "3p-weekly" | "claude:weekly"
-        )
+        let trimmed = m.name.trim();
+        [
+            "gemini-5h",
+            "gemini:5h",
+            "3p-5h",
+            "claude:5h",
+            "3p-weekly",
+            "claude:weekly",
+        ]
+        .iter()
+        .any(|target| trimmed.eq_ignore_ascii_case(target))
     });
     raw_tier.contains("pro")
         || raw_tier.contains("ultra")
@@ -535,13 +385,19 @@ pub(crate) struct AccountLabelState {
 }
 
 pub(crate) fn normalize_custom_label(raw: Option<&str>) -> Option<&'static str> {
-    match raw.map(str::trim).unwrap_or("").to_ascii_lowercase().as_str() {
-        "ultra" => Some("Ultra"),
-        "pro" => Some("Pro"),
-        "pixel" => Some("Pixel"),
-        "edu" => Some("Edu"),
-        "free" => Some("Free"),
-        _ => None,
+    let s = raw.map(str::trim).unwrap_or("");
+    if s.eq_ignore_ascii_case("ultra") {
+        Some("Ultra")
+    } else if s.eq_ignore_ascii_case("pro") {
+        Some("Pro")
+    } else if s.eq_ignore_ascii_case("pixel") {
+        Some("Pixel")
+    } else if s.eq_ignore_ascii_case("edu") {
+        Some("Edu")
+    } else if s.eq_ignore_ascii_case("free") {
+        Some("Free")
+    } else {
+        None
     }
 }
 
@@ -555,20 +411,16 @@ pub(crate) fn is_ultra_quota(quota: &QuotaData) -> bool {
     lower.contains("ultra") || lower.contains("pro_ultimate")
 }
 
-fn has_claude_model_capability(quota: &QuotaData) -> bool {
+pub(crate) fn has_claude_model_capability(quota: &QuotaData) -> bool {
     quota.models.iter().any(|m| {
-        let lower = m.name.trim().to_ascii_lowercase();
-        matches!(
-            lower.as_str(),
-            "3p-weekly" | "claude:weekly" | "3p-5h" | "claude:5h"
-        ) || (!is_summary_bucket(&lower)
-            && !lower.contains("disabled")
-            && (lower.contains("claude") || lower.contains("opus") || lower.contains("sonnet")))
+        let trimmed = m.name.trim();
+        ["3p-weekly", "claude:weekly", "3p-5h", "claude:5h"]
+            .iter()
+            .any(|target| trimmed.eq_ignore_ascii_case(target))
     })
 }
 
-/// 根据单账号自身读取到的模型开放情况、模型锁态与额度分桶独立判定真实权益档位
-pub(crate) fn resolve_single_account_actual_tier(quota: &QuotaData) -> &'static str {
+fn resolve_single_account_actual_tier(quota: &QuotaData) -> &'static str {
     if is_ultra_quota(quota) {
         "Ultra"
     } else if !is_pro_quota(quota) {
@@ -580,7 +432,6 @@ pub(crate) fn resolve_single_account_actual_tier(quota: &QuotaData) -> &'static 
     }
 }
 
-/// 综合解析全部账号的展示标签、真实权益档位与红绿核验结果（单账号独立核验，互不干扰）
 pub(crate) fn resolve_account_label_states(
     accounts: &[crate::models::Account],
 ) -> std::collections::HashMap<String, AccountLabelState> {
@@ -672,14 +523,25 @@ mod tests {
             3600,
             Some("u@test.com".into()),
             None,
-            None,
         );
         let mut acc = crate::models::Account::new("id1".into(), "u@test.com".into(), token);
-        assert_eq!(resolve_account_health_state(&acc, true), AccountHealthState::Active);
-        assert_eq!(resolve_account_health_state(&acc, false), AccountHealthState::Dormant);
+        assert_eq!(
+            resolve_account_health_state(&acc, true),
+            AccountHealthState::Active
+        );
+        assert_eq!(
+            resolve_account_health_state(&acc, false),
+            AccountHealthState::Dormant
+        );
         acc.enabled = false;
-        assert_eq!(resolve_account_health_state(&acc, false), AccountHealthState::Disabled);
-        assert_eq!(resolve_account_health_state(&acc, true), AccountHealthState::Active);
+        assert_eq!(
+            resolve_account_health_state(&acc, false),
+            AccountHealthState::Disabled
+        );
+        assert_eq!(
+            resolve_account_health_state(&acc, true),
+            AccountHealthState::Active
+        );
     }
 
     #[test]
@@ -697,7 +559,8 @@ mod tests {
                         c5: Option<(i32, &str)>,
                         cw: Option<(i32, &str)>| {
             let email = format!("{}@test.com", id);
-            let token = TokenData::new("a".into(), "r".into(), 3600, Some(email.clone()), None, None);
+            let token =
+                TokenData::new("a".into(), "r".into(), 3600, Some(email.clone()), None);
             let mut acc = crate::models::Account::new(id.into(), email, token);
             acc.custom_label = custom_label.map(str::to_string);
             let mut q = QuotaData::new();
@@ -733,7 +596,6 @@ mod tests {
             detect_exhausted_target_for_mode(cur.quota.as_ref().unwrap(), "both", now),
             Some(ExhaustedQuotaTarget::Gemini)
         );
-        // 启用的 Edu 账号周重置更早（11:00 < 12-01 10:00），按启用状态与防浪费策略应直接优选入选
         let edu_enabled_sooner = make_acc(
             "edu_soon",
             "PRO",
@@ -754,7 +616,6 @@ mod tests {
             Some((100, "")),
             Some((100, "")),
         );
-        // 停用账号即便余量与重置更优也必须跳过
         let mut pro_paused = make_acc(
             "pro_paused",
             "PRO",
@@ -768,7 +629,12 @@ mod tests {
         pro_paused.enabled = false;
 
         let picked_gemini = select_best_auto_rotate_candidate(
-            &[cur.clone(), edu_enabled_sooner.clone(), pro_paused.clone(), pro_later_wk.clone()],
+            &[
+                cur.clone(),
+                edu_enabled_sooner.clone(),
+                pro_paused.clone(),
+                pro_later_wk.clone(),
+            ],
             "cur",
             ExhaustedQuotaTarget::Gemini,
             now,
@@ -776,7 +642,6 @@ mod tests {
         .expect("should pick enabled edu_soon for Gemini");
         assert_eq!(picked_gemini.account_id, "edu_soon");
 
-        // 当 Claude 耗尽时，无 Claude 分桶的账号自然不满足目标组余量，自动落到具备 Claude 余量的启用号
         let picked_claude = select_best_auto_rotate_candidate(
             &[cur, edu_enabled_sooner, pro_paused, pro_later_wk],
             "cur",
@@ -796,7 +661,8 @@ mod tests {
                     has_5h: bool,
                     has_claude: bool| {
             let email = format!("{}@gmail.com", id);
-            let token = TokenData::new("a".into(), "r".into(), 3600, Some(email.clone()), None, None);
+            let token =
+                TokenData::new("a".into(), "r".into(), 3600, Some(email.clone()), None);
             let mut acc = crate::models::Account::new(id.into(), email, token);
             acc.custom_label = label.map(str::to_string);
             let mut q = QuotaData::new();
@@ -816,8 +682,7 @@ mod tests {
 
         let p1 = make("p1", "g1-pro-tier", Some(false), Some("Pro"), true, true);
         let p2 = make("p2", "g1-pro-tier", Some(false), Some("Pixel"), true, true);
-        let unlocked_labeled_edu =
-            make("p3", "g1-pro-tier", Some(false), Some("Edu"), true, true);
+        let unlocked_labeled_edu = make("p3", "g1-pro-tier", Some(false), Some("Edu"), true, true);
         let locked_edu = make("e1", "g1-pro-tier", Some(true), Some("Edu"), true, false);
         let free_ok = make("f1", "free-tier", Some(true), Some("Free"), false, false);
         let ultra_ok = make(
@@ -829,7 +694,6 @@ mod tests {
             true,
         );
 
-        // 全池无任何受限 Edu 号时，所有无锁满血 Pro 号依然稳定绿标，互不污染
         let states_no_edu = resolve_account_label_states(&[
             p1.clone(),
             p2.clone(),
@@ -837,10 +701,15 @@ mod tests {
             free_ok.clone(),
         ]);
         assert!(states_no_edu["p1"].verified);
-        assert_eq!(resolve_single_account_actual_tier(p1.quota.as_ref().unwrap()), "Pro");
+        assert_eq!(
+            resolve_single_account_actual_tier(p1.quota.as_ref().unwrap()),
+            "Pro"
+        );
         assert!(states_no_edu["p2"].verified);
-        assert_eq!(resolve_single_account_actual_tier(p2.quota.as_ref().unwrap()), "Pro");
-        // 无锁满血模型贴 Edu 标签 -> 严格按模型判定为 Pro，核验不符（false）
+        assert_eq!(
+            resolve_single_account_actual_tier(p2.quota.as_ref().unwrap()),
+            "Pro"
+        );
         assert!(!states_no_edu["p3"].verified);
         assert_eq!(
             resolve_single_account_actual_tier(unlocked_labeled_edu.quota.as_ref().unwrap()),
@@ -876,7 +745,6 @@ mod tests {
             .unwrap()
             .to_rfc3339();
 
-        // 1. 周额度耗尽为 0% -> 5h 停止生效，隐藏不展示
         let wk_zero = project_bucket(
             BucketKind::Weekly,
             &crate::models::quota::ModelQuota {
@@ -889,7 +757,6 @@ mod tests {
         );
         assert!(!should_display_five_hour_bucket(Some(&wk_zero)));
 
-        // 2. 周额度到期或触发重置进入「已重置」休眠态 -> 保持隐藏 5h，等切到该号再同步双行
         let wk_reset = project_bucket(
             BucketKind::Weekly,
             &crate::models::quota::ModelQuota {
@@ -903,7 +770,6 @@ mod tests {
         assert!(wk_reset.is_reset);
         assert!(!should_display_five_hour_bucket(Some(&wk_reset)));
 
-        // 3. 周额度 > 0% 正常使用期（含切换后同步的新周期 100% 无倒计时） -> 正常展示 5h
         let wk_active = project_bucket(
             BucketKind::Weekly,
             &crate::models::quota::ModelQuota {

@@ -8,17 +8,14 @@ pub struct TokenData {
     pub expiry_timestamp: i64,
     pub token_type: String,
     pub email: Option<String>,
-    /// Google Cloud 项目ID，用于 API 请求标识
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
-    /// 对齐 Antigravity IDE.app 的 CloudCode 域名选择逻辑（GCP ToS 账号走 prod）
+    /// 无快照旧号切号兼容：写入 state.vscdb OAuthTokenInfo 字段 6 及 app_storage.json 的 lastLoginIsGcpTos
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_gcp_tos: Option<bool>,
-    /// OAuth 返回的 ID Token，写入 Antigravity IDE 本地登录态（无快照旧号兼容用）。
+    /// 无快照旧号切号兼容：写入系统凭据与 state.vscdb OAuthTokenInfo 字段 5
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_token: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
 }
 
 impl TokenData {
@@ -28,7 +25,6 @@ impl TokenData {
         expires_in: i64,
         email: Option<String>,
         project_id: Option<String>,
-        session_id: Option<String>,
     ) -> Self {
         let expiry_timestamp = chrono::Utc::now().timestamp() + expires_in;
         Self {
@@ -41,7 +37,6 @@ impl TokenData {
             project_id,
             is_gcp_tos: None,
             id_token: None,
-            session_id,
         }
     }
 }

@@ -1,7 +1,6 @@
 import { Theme } from "../theme.slint";
 import { QuotaSlotData } from "../types.slint";
 
-/// 紧凑全宽横向配额进度条（上行标签/倒计时 + 百分比/耗尽告警图标，下行 4px 等宽轨道便于多卡横向比对）
 export component UsageRow inherits VerticalLayout {
     in property <string> label;
     in property <QuotaSlotData> slot;

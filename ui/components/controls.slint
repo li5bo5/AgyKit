@@ -1,6 +1,5 @@
 import { Theme } from "../theme.slint";
 
-/// 统一轻量原生按钮（严格贴合文字宽度，外部显式设 horizontal-stretch: 1 时支持等分拉伸；带焦点环与 120ms 过渡）
 export component KitButton inherits Rectangle {
     in property <string> text: "";
     /// "ghost" | "primary" | "danger" | "danger-solid"
@@ -124,7 +123,6 @@ export component KitButton inherits Rectangle {
     }
 }
 
-/// 统一单色 SVG 图标按钮（用于关闭、窗口控制、归属地外链等）
 export component KitIconButton inherits Rectangle {
     in property <image> icon;
     in property <length> icon-size: 12px;
@@ -133,6 +131,7 @@ export component KitIconButton inherits Rectangle {
     in property <length> radius: Theme.r-ctrl;
     in property <color> idle-color: Theme.text-muted;
     in property <color> hover-color: Theme.text;
+    out property <bool> hovered: ta.has-hover;
 
     callback clicked();
 
@@ -189,7 +188,6 @@ export component KitIconButton inherits Rectangle {
     }
 }
 
-/// 分段选择容器（严格贴合内部选项宽度）
 export component KitSegmented inherits Rectangle {
     in property <bool> pill: false;
 
@@ -209,14 +207,12 @@ export component KitSegmented inherits Rectangle {
     }
 }
 
-/// 分段选择单项（带键盘焦点环、严格贴合文字宽度与平滑过渡）
 export component KitSegmentOption inherits Rectangle {
     in property <string> text;
     in property <bool> selected: false;
     in property <bool> disabled: false;
     in property <bool> pill: false;
     in property <bool> subtle-active: false;
-    in property <length> item-height: 22px;
     in property <length> pad-x: 10px;
     in property <length> font-size: Theme.fs-body;
 
@@ -225,7 +221,7 @@ export component KitSegmentOption inherits Rectangle {
     horizontal-stretch: 0;
     vertical-stretch: 0;
     width: opt-row.preferred-width;
-    height: item-height;
+    height: 22px;
     border-radius: pill ? self.height / 2 : Theme.r-badge;
     border-width: (fs.has-focus && !disabled)
         ? 1.5px
@@ -280,13 +276,9 @@ export component KitSegmentOption inherits Rectangle {
     }
 }
 
-/// 统一二选一开关（严格左关右开、宽度贴合开关与文字、支持键盘 Space/Enter）
 export component KitSwitch inherits Rectangle {
     in property <bool> checked: false;
     in property <bool> disabled: false;
-    in property <bool> show-label: true;
-    in property <string> on-text: "已开启";
-    in property <string> off-text: "已关闭";
 
     callback toggled(bool);
 
@@ -348,8 +340,8 @@ export component KitSwitch inherits Rectangle {
             }
         }
 
-        if show-label : Text {
-            text: checked ? on-text : off-text;
+        Text {
+            text: checked ? "已开启" : "已关闭";
             font-size: Theme.fs-body;
             font-weight: checked ? 500 : 400;
             color: checked ? Theme.text : Theme.text-muted;

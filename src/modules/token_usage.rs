@@ -1,19 +1,6 @@
-//! 纯本地 Antigravity Token 用量只读增量统计引擎
-//!
-//! - 零外部网络请求：仅以 `SQLITE_OPEN_READ_ONLY` 只读扫描 `%USERPROFILE%\.gemini\antigravity\conversations\*.db`
-//!   （涵盖主对话、子代理 Subagent 与后台任务，子代理为独立 `.db` 文件无跨库重复）；
-//! - 单一轻量数据源：仅读取 `steps` 表 `step_type = 15` 且 `status = 3`（已完成）的 `metadata`（每条约 430 B），
-//!   彻底避免与 `gen_metadata`（每条约 400 KB）重复累加或全表重扫；
-//! - 首次遇到新模型枚举编号时，才按流式跳过字段方式从 `gen_metadata` 查找 `.1.21` 展示名并持久化缓存；
-//! - 基于 `.db`/`.db-wal` 指纹跳过未变动库，结合每会话主键 `last_idx` 游标保证严格幂等；
-//! - 按账号切换时间线 `[(start_epoch_sec, email)]` 与步骤完成时间戳 `t7` 精确归属账号；
-//! - 首次初始化扫描的存量历史统一归入 `未归属`（空串键），切号关端后同步刷盘防串号；
-//! - 账本落盘走 `atomic_write`（含 `.bak` 自动修复），读取失败时进入熔断保护，严禁覆写原文件。
-
 use crate::events::{self, AppEvent};
-use crate::modules::antigravity_capsule::{
-    db_fingerprint, db_latest_mtime_sec, parse_pb_map, parse_timestamp_sec, pb_first_bytes,
-    pb_first_varint,
+use crate::modules::antigravity_paths::{
+    conversations_dir, db_fingerprint, db_latest_mtime_sec,
 };
 use crate::modules::{atomic_write, data_paths, logger};
 use crate::utils::protobuf;
@@ -29,17 +16,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LEDGER_FILE_NAME: &str = "token_usage.json";
 const LEDGER_VERSION: u32 = 1;
+/// 仅只读统计 `steps` 表 `step_type = 15`（模型响应）且 `status = 3`（已完成）的轻量 `metadata`，
+/// 避免与 `gen_metadata` 重复累加；子代理会话为独立 `.db` 文件，跨库无重复。
 const STEP_TYPE_PLANNER_RESPONSE: i64 = 15;
 const STEP_STATUS_DONE: i64 = 3;
 /// 流式生成步骤最大宽限期（秒）：超过此时间仍停留在未完成态（0/1/2）视为宿主异常中断残留，游标不再阻塞
 const STALE_INFLIGHT_STEP_SECS: u64 = 1800;
 /// 外部被动检测到邮箱变化时，若距上次活跃确认超过该阈值，则将未监控空窗期标为未归属，防离线换号错记
 const EXTERNAL_SWITCH_GAP_SECS: u64 = 30;
-/// 运行中增量同步间隔（秒）
 const ACTIVE_SYNC_INTERVAL: Duration = Duration::from_secs(15);
-/// 客户端未运行时增量同步间隔（秒）
 const IDLE_SYNC_INTERVAL: Duration = Duration::from_secs(120);
-/// 首次全量扫描解析新模型展示名时每个库最多扫描的 `gen_metadata` 条数
 const MAX_GEN_ROWS_FOR_MODEL_LOOKUP: usize = 512;
 
 /// 未归属账号在账本中的内部键（历史存量或离线跨号未确认增量）
@@ -94,7 +80,7 @@ impl TokenBucket {
             .saturating_add(self.out)
     }
 
-    pub fn total_input_tokens(&self) -> u64 {
+    fn total_input_tokens(&self) -> u64 {
         self.uncached_in.saturating_add(self.cached_in)
     }
 
@@ -125,18 +111,18 @@ impl TokenBucket {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AccountTimelineEntry {
-    pub start_epoch_sec: u64,
+struct AccountTimelineEntry {
+    start_epoch_sec: u64,
     /// 小写邮箱；空串表示未归属区间
-    pub email: String,
+    email: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ConvCursor {
+struct ConvCursor {
     #[serde(default)]
-    pub fingerprint: String,
+    fingerprint: String,
     #[serde(default = "default_last_idx")]
-    pub last_idx: i64,
+    last_idx: i64,
 }
 
 fn default_version() -> u32 {
@@ -147,26 +133,26 @@ fn default_last_idx() -> i64 {
     -1
 }
 
-/// 三维预聚合本地账本：`date ("YYYY-MM-DD") -> account_key -> model_id_str -> TokenBucket`
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TokenUsageLedger {
+struct TokenUsageLedger {
     #[serde(default = "default_version")]
-    pub version: u32,
+    version: u32,
     #[serde(default)]
-    pub baseline_initialized: bool,
+    baseline_initialized: bool,
     #[serde(default)]
-    pub account_timeline: Vec<AccountTimelineEntry>,
+    account_timeline: Vec<AccountTimelineEntry>,
     #[serde(default)]
-    pub model_names: BTreeMap<u64, String>,
+    model_names: BTreeMap<u64, String>,
     #[serde(default)]
-    pub cursors: BTreeMap<String, ConvCursor>,
+    cursors: BTreeMap<String, ConvCursor>,
+    /// 本地日期 `"YYYY-MM-DD"` -> `account_key`（空串表示未归属）-> `model_id` 字符串 -> 聚合桶
     #[serde(default)]
-    pub daily_buckets: BTreeMap<String, BTreeMap<String, BTreeMap<String, TokenBucket>>>,
+    daily_buckets: BTreeMap<String, BTreeMap<String, BTreeMap<String, TokenBucket>>>,
     #[serde(default)]
-    pub last_synced_epoch_sec: u64,
+    last_synced_epoch_sec: u64,
     /// 上一次确认到活跃登录邮箱的 Unix 秒（用于判断离线换号空窗期）
     #[serde(default)]
-    pub last_email_confirmed_epoch_sec: u64,
+    last_email_confirmed_epoch_sec: u64,
 }
 
 impl Default for TokenUsageLedger {
@@ -188,7 +174,7 @@ impl Default for TokenUsageLedger {
 pub struct AccountModelUsage {
     pub model_name: String,
     pub bucket: TokenBucket,
-    /// 占所属账号实际消耗的百分比 (0.0..=100.0)
+    /// 占所属账号实际消耗的百分比（`0.0..=100.0`；无实际消耗时回退含缓存总量）
     pub share_of_account_pct: f64,
     pub is_unknown_model: bool,
 }
@@ -198,7 +184,7 @@ pub struct AccountUsageGroup {
     /// 小写邮箱，空串代表 `未归属`
     pub account_key: String,
     pub bucket: TokenBucket,
-    /// 占全局实际消耗的百分比 (0.0..=100.0)
+    /// 占全局实际消耗的百分比（`0.0..=100.0`；无实际消耗时回退含缓存总量）
     pub share_pct: f64,
     pub models: Vec<AccountModelUsage>,
 }
@@ -208,7 +194,7 @@ pub struct UsageSummary {
     pub range: UsageRange,
     pub total: TokenBucket,
     pub account_groups: Vec<AccountUsageGroup>,
-    /// 按最近使用/切换倒序排列的去重小写邮箱序列（最新在前，用于统计页账号顺序逐个下移）
+    /// 按账号时间线倒序去重后的小写邮箱列表（最新在前，供统计页按最近使用顺序排列）
     pub recent_account_order: Vec<String>,
     pub last_synced_epoch_sec: u64,
     pub syncing: bool,
@@ -232,8 +218,8 @@ struct LedgerRuntime {
     ledger: TokenUsageLedger,
     /// 熔断标志：磁盘账本读取或解析失败时置 Some，严禁覆写原文件
     load_error: Option<String>,
-    /// 本次进程内已经尝试从磁盘解析过仍未拿到展示名的模型枚举，避免重复扫大库
-    unresolved_model_lookups: HashSet<(String, u64)>,
+    /// 本次进程内各会话已查过仍无展示名的 `conv_id -> {model_id}`，O(1) 跳过重复扫描 `gen_metadata` 大 Blob
+    unresolved_model_lookups: HashMap<String, HashSet<u64>>,
 }
 
 static LEDGER_STATE: OnceLock<Mutex<LedgerRuntime>> = OnceLock::new();
@@ -267,12 +253,7 @@ fn ledger_file_path() -> Result<PathBuf, String> {
 }
 
 fn conversations_dir_path() -> Option<PathBuf> {
-    Some(
-        dirs::home_dir()?
-            .join(".gemini")
-            .join("antigravity")
-            .join("conversations"),
-    )
+    conversations_dir()
 }
 
 fn normalize_email(raw: &str) -> Option<String> {
@@ -302,10 +283,9 @@ fn load_ledger_from_path(path: &Path) -> Result<TokenUsageLedger, String> {
                 }
                 return Err("用量账本文件为空".to_string());
             }
-            let mut ledger = atomic_write::parse_json_with_auto_restore::<TokenUsageLedger>(
-                path, &content,
-            )
-            .map_err(|e| format!("解析用量账本失败: {}", e))?;
+            let mut ledger =
+                atomic_write::parse_json_with_auto_restore::<TokenUsageLedger>(path, &content)
+                    .map_err(|e| format!("解析用量账本失败: {}", e))?;
             if ledger.version == 0 {
                 ledger.version = LEDGER_VERSION;
             }
@@ -319,9 +299,12 @@ fn load_ledger_from_path(path: &Path) -> Result<TokenUsageLedger, String> {
     }
 }
 
-fn save_ledger_to_path(path: &Path, ledger: &TokenUsageLedger) -> Result<(), String> {
-    let json = serde_json::to_string(ledger).map_err(|e| format!("序列化用量账本失败: {}", e))?;
-    atomic_write::write_string_atomic(path, &json)
+fn serialize_ledger_json(ledger: &TokenUsageLedger) -> Result<String, String> {
+    serde_json::to_string(ledger).map_err(|e| format!("序列化用量账本失败: {}", e))
+}
+
+fn write_serialized_ledger_to_path(path: &Path, json: &str) -> Result<(), String> {
+    atomic_write::write_string_atomic(path, json)
 }
 
 fn ensure_loaded_locked(rt: &mut LedgerRuntime, path: &Path) {
@@ -344,68 +327,45 @@ fn ensure_loaded_locked(rt: &mut LedgerRuntime, path: &Path) {
     }
 }
 
-/// 解析 `steps.metadata`（`step_type = 15`）中的单步 Token 用量、模型枚举与完成时间戳。
+/// 解析 `steps.metadata`（`step_type = 15`）黑盒 Protobuf：`sm.9` 为用量对象（`1` 模型、`2` 未缓存输入、`3` 总生成、`5` 缓存输入、`9` 思考、`10` 输出），
+/// `sm.11` 为备用模型枚举；时间戳优先 `sm.7`（完成时间 `t7`），未命中时惰性回退 `sm.1`（创建时间 `t1`）与 `fallback_epoch_sec`。
 fn parse_step15_usage(meta_bytes: &[u8], fallback_epoch_sec: u64) -> Option<ParsedStepUsage> {
-    let sm = parse_pb_map(meta_bytes);
-    let usage_bytes = pb_first_bytes(&sm, 9)?;
-    let usage = parse_pb_map(usage_bytes);
-
-    let uncached_in = pb_first_varint(&usage, 2).unwrap_or(0);
-    let total_gen = pb_first_varint(&usage, 3).unwrap_or(0);
-    let cached_in = pb_first_varint(&usage, 5).unwrap_or(0);
-    let think_raw = pb_first_varint(&usage, 9).unwrap_or(0);
-    let out_raw = pb_first_varint(&usage, 10).unwrap_or(0);
-
-    let (think, out) = if think_raw.saturating_add(out_raw) > 0 {
-        (think_raw, out_raw)
-    } else {
-        (0, total_gen)
-    };
-
-    if uncached_in == 0 && cached_in == 0 && think == 0 && out == 0 {
+    let meta = protobuf::parse_planner_step_meta(meta_bytes);
+    if !meta.has_usage {
         return None;
     }
 
-    let model_id = pb_first_varint(&usage, 1)
-        .filter(|&id| id > 0)
-        .or_else(|| pb_first_varint(&sm, 11).filter(|&id| id > 0))
-        .unwrap_or(0);
+    let (think, out) = meta.think_and_out();
+    if meta.uncached_in == 0 && meta.cached_in == 0 && think == 0 && out == 0 {
+        return None;
+    }
 
-    let t7 = pb_first_bytes(&sm, 7)
-        .map(parse_timestamp_sec)
-        .unwrap_or(0.0);
-    let t1 = pb_first_bytes(&sm, 1)
-        .map(parse_timestamp_sec)
-        .unwrap_or(0.0);
-    let anchor = if t7 > 0.0 {
-        t7.floor() as u64
-    } else if t1 > 0.0 {
-        t1.floor() as u64
+    let anchor = if meta.finished_sec > 0.0 {
+        meta.finished_sec.floor() as u64
+    } else if meta.created_sec > 0.0 {
+        meta.created_sec.floor() as u64
     } else {
         fallback_epoch_sec
     };
 
     Some(ParsedStepUsage {
-        model_id,
-        uncached_in,
-        cached_in,
+        model_id: meta.model_id,
+        uncached_in: meta.uncached_in,
+        cached_in: meta.cached_in,
         think,
         out,
         timestamp_sec: anchor,
     })
 }
 
-/// 提取未完成步骤的创建时间 `t1`（用于判断是否为宿主崩溃遗留的僵尸步骤）
+/// 提取 `sm.1` 创建时间 `t1`，用于判断未完成步骤是否超过宽限期（宿主崩溃残留）。
 fn parse_step15_created_sec(meta_bytes: &[u8]) -> Option<u64> {
-    let sm = parse_pb_map(meta_bytes);
-    let t1 = pb_first_bytes(&sm, 1)
-        .map(parse_timestamp_sec)
-        .unwrap_or(0.0);
-    (t1 > 0.0).then_some(t1.floor() as u64)
+    let meta = protobuf::parse_planner_step_meta(meta_bytes);
+    (meta.created_sec > 0.0).then_some(meta.created_sec.floor() as u64)
 }
 
-/// 零 HashMap 流式扫描 `gen_metadata.data`：仅读取 `.1.3`（模型枚举）与 `.1.21`（人类可读展示名），
-/// 跳过 400KB+ 提示词主体，降低首次新模型解析的内存与 CPU 峰值。
+/// 流式扫描 `gen_metadata.data`：仅读取 `.1.3`（模型枚举）与 `.1.21`（展示名），
+/// 通过 `skip_field` 跳过大体积提示词字段，避免整块解包带来内存与 CPU 峰值。
 fn extract_model_name_from_gen_blob(data: &[u8]) -> Option<(u64, String)> {
     let m1 = find_pb_len_delim_field(data, 1)?;
     let mut model_id: Option<u64> = None;
@@ -427,10 +387,7 @@ fn extract_model_name_from_gen_blob(data: &[u8]) -> Option<(u64, String)> {
                 offset = next;
             }
             (21, 2) => {
-                let (len, content_start) = protobuf::read_varint(m1, after_tag).ok()?;
-                let len = usize::try_from(len).ok()?;
-                let end = content_start.checked_add(len)?;
-                let slice = m1.get(content_start..end)?;
+                let (slice, end) = protobuf::read_len_delim(m1, after_tag).ok()?;
                 if let Ok(text) = std::str::from_utf8(slice) {
                     let trimmed = text.trim();
                     if !trimmed.is_empty()
@@ -463,10 +420,8 @@ fn find_pb_len_delim_field(buf: &[u8], target_field: u32) -> Option<&[u8]> {
             break;
         }
         if fn_num == target_field && wt == 2 {
-            let (len, content_start) = protobuf::read_varint(buf, after_tag).ok()?;
-            let len = usize::try_from(len).ok()?;
-            let end = content_start.checked_add(len)?;
-            return buf.get(content_start..end);
+            let (slice, _) = protobuf::read_len_delim(buf, after_tag).ok()?;
+            return Some(slice);
         }
         offset = protobuf::skip_field(buf, after_tag, wt).ok()?;
     }
@@ -579,7 +534,7 @@ fn scan_single_conversation_db(
                 break;
             }
         } else {
-            // 终态错误/取消步骤（status > 3）：不计入用量，直接推进游标
+            // 终态错误/取消步骤（status > 3 等）：不计入用量，直接推进游标
             new_last_idx = idx;
         }
     }
@@ -613,7 +568,7 @@ fn push_timeline_entry(ledger: &mut TokenUsageLedger, start_epoch_sec: u64, emai
         }
         let clamped_ts = start_epoch_sec.max(last.start_epoch_sec);
         if clamped_ts == last.start_epoch_sec {
-            // 同一秒内连续变更时覆盖末项，保持严格递增
+            // 同秒或时钟回拨时覆盖末项，保持时间线 start_epoch_sec 严格递增（供二分查找）
             if let Some(last_mut) = ledger.account_timeline.last_mut() {
                 last_mut.email = email;
             }
@@ -633,8 +588,8 @@ fn push_timeline_entry(ledger: &mut TokenUsageLedger, start_epoch_sec: u64, emai
     }
 }
 
-/// 按被动观测更新账号时间线：若距离上次确认邮箱超过空窗阈值且邮箱发生变化，
-/// 先在 `last_email_confirmed_epoch_sec` 处插入未归属区间，避免把离线换号期间的调用错记给旧账号。
+/// 更新账号时间线：当 `explicit_switch` 为 false 且距上次确认超过 `EXTERNAL_SWITCH_GAP_SECS` 发生邮箱变化时，
+/// 先在 `last_email_confirmed_epoch_sec + 1` 插入未归属区间，避免将离线换号期间的调用错记给旧账号。
 fn apply_observed_email(
     ledger: &mut TokenUsageLedger,
     email: &str,
@@ -669,11 +624,8 @@ fn apply_observed_email(
     changed
 }
 
-/// 根据调用完成时间戳二分查找当时活跃账号；早于时间线起点的记录返回空串（未归属）。
-pub(crate) fn resolve_account_for_timestamp(
-    timeline: &[AccountTimelineEntry],
-    timestamp_sec: u64,
-) -> &str {
+/// 按 `start_epoch_sec` 升序时间线二分查找 `timestamp_sec` 对应的活跃账号；早于起点或时间戳为 0 返回空串（未归属）。
+fn resolve_account_for_timestamp(timeline: &[AccountTimelineEntry], timestamp_sec: u64) -> &str {
     if timeline.is_empty() || timestamp_sec == 0 {
         return UNATTRIBUTED_ACCOUNT_KEY;
     }
@@ -736,31 +688,26 @@ fn collect_conversation_db_files(dir: &Path) -> Vec<(String, PathBuf)> {
     };
     let mut files = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let p = Path::new(name_str);
+        if !p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("db")) {
             continue;
         }
-        let is_db = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("db"));
-        if !is_db {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
         let conv_id = stem.trim();
-        if conv_id.is_empty() {
+        if conv_id.is_empty() || !entry.file_type().is_ok_and(|ft| ft.is_file()) {
             continue;
         }
-        files.push((conv_id.to_string(), path));
+        files.push((conv_id.to_string(), entry.path()));
     }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
     files
 }
 
-/// 供 `antigravity_capsule` 在核验到本机 `language_server` 登录邮箱时调用，实时维护账号时间线。
 pub fn observe_live_account_email(email: &str) {
     let Some(norm) = normalize_email(email) else {
         return;
@@ -769,25 +716,53 @@ pub fn observe_live_account_email(email: &str) {
         return;
     };
     let now_sec = now_epoch_sec();
-    let mut to_save: Option<TokenUsageLedger> = None;
+
+    // 快路径：邮箱未变化时仅在内存刷新确认时间戳，无需争用 SYNC_LOCK 或写盘
     if let Ok(mut rt) = ledger_state().lock() {
         ensure_loaded_locked(&mut rt, &path);
         if rt.load_error.is_some() || !rt.ledger.baseline_initialized {
             return;
         }
-        let changed = apply_observed_email(&mut rt.ledger, &norm, now_sec, false);
-        if changed {
-            to_save = Some(rt.ledger.clone());
+        if rt
+            .ledger
+            .account_timeline
+            .last()
+            .is_some_and(|last| last.email == norm)
+        {
+            rt.ledger.last_email_confirmed_epoch_sec =
+                rt.ledger.last_email_confirmed_epoch_sec.max(now_sec);
+            return;
         }
     }
-    if let Some(snapshot) = to_save {
-        if let Err(err) = save_ledger_to_path(&path, &snapshot) {
-            logger::log_warn(&format!("[TokenUsage] 保存账号时间线失败: {}", err));
+
+    // 慢路径：邮箱变化需写盘，统一持 SYNC_LOCK -> LEDGER_STATE 锁序并在锁内序列化，杜绝与扫描写盘乱序覆盖
+    let Ok(_sync_guard) = sync_lock().lock() else {
+        return;
+    };
+    let serialized = {
+        let Ok(mut rt) = ledger_state().lock() else {
+            return;
+        };
+        ensure_loaded_locked(&mut rt, &path);
+        if rt.load_error.is_some() || !rt.ledger.baseline_initialized {
+            return;
         }
+        if !apply_observed_email(&mut rt.ledger, &norm, now_sec, false) {
+            return;
+        }
+        serialize_ledger_json(&rt.ledger)
+    };
+    match serialized {
+        Ok(json) => {
+            if let Err(err) = write_serialized_ledger_to_path(&path, &json) {
+                logger::log_warn(&format!("[TokenUsage] 保存账号时间线失败: {}", err));
+            }
+        }
+        Err(err) => logger::log_warn(&format!("[TokenUsage] {}", err)),
     }
 }
 
-/// 切号提交或原生登录捕获完成后调用：无空窗期地将时间线切换至目标账号邮箱。
+/// 显式切换或确认登录账号时调用（切号、本机导入、原生登录），不插入离线未归属空窗期。
 pub fn record_explicit_account_switch(email: &str) {
     let Some(norm) = normalize_email(email) else {
         return;
@@ -796,24 +771,30 @@ pub fn record_explicit_account_switch(email: &str) {
         return;
     };
     let now_sec = now_epoch_sec();
-    let mut to_save: Option<TokenUsageLedger> = None;
-    if let Ok(mut rt) = ledger_state().lock() {
+    let Ok(_sync_guard) = sync_lock().lock() else {
+        return;
+    };
+    let serialized = {
+        let Ok(mut rt) = ledger_state().lock() else {
+            return;
+        };
         ensure_loaded_locked(&mut rt, &path);
-        if rt.load_error.is_some() {
+        if rt.load_error.is_some() || !rt.ledger.baseline_initialized {
+            // 基线尚未初始化时暂不写入时间线，交由首次基线扫描收尾时统一锚定当前账号
             return;
         }
-        if !rt.ledger.baseline_initialized {
-            // 即使基线尚未扫完，也延迟到基线初始化后由 detect_current_active_email 锚定
+        if !apply_observed_email(&mut rt.ledger, &norm, now_sec, true) {
             return;
         }
-        if apply_observed_email(&mut rt.ledger, &norm, now_sec, true) {
-            to_save = Some(rt.ledger.clone());
+        serialize_ledger_json(&rt.ledger)
+    };
+    match serialized {
+        Ok(json) => {
+            if let Err(err) = write_serialized_ledger_to_path(&path, &json) {
+                logger::log_warn(&format!("[TokenUsage] 保存切号时间线失败: {}", err));
+            }
         }
-    }
-    if let Some(snapshot) = to_save {
-        if let Err(err) = save_ledger_to_path(&path, &snapshot) {
-            logger::log_warn(&format!("[TokenUsage] 保存切号时间线失败: {}", err));
-        }
+        Err(err) => logger::log_warn(&format!("[TokenUsage] {}", err)),
     }
 }
 
@@ -829,7 +810,14 @@ pub fn flush_before_account_switch(outgoing_email: Option<&str>) {
     let _ = sync_conversations_in_dir(&conv_dir, &ledger_path, forced_email.as_deref(), false);
 }
 
-/// 立即执行一次只读增量同步（供手动「刷新」按钮与后台轮询调用）。返回是否产生了账本变更。
+struct InFlightGuard;
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        SYNC_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 立即执行一次只读增量同步，返回账本是否发生变更。
 pub fn sync_now() -> Result<bool, String> {
     let Some(conv_dir) = conversations_dir_path() else {
         return Ok(false);
@@ -837,6 +825,75 @@ pub fn sync_now() -> Result<bool, String> {
     let ledger_path = ledger_file_path()?;
     let active_email = detect_current_active_email();
     sync_conversations_in_dir(&conv_dir, &ledger_path, active_email.as_deref(), false)
+}
+
+/// 清空已累计的 Token 用量桶，但保留各会话最新游标（`fingerprint` + `last_idx`）与模型名称映射，
+/// 确保清空后刷新或后台轮询不会把已有历史步骤重算回来，而后续新产生的 `idx > last_idx` 步骤正常累加。
+pub fn clear_usage_data() -> Result<(), String> {
+    let conv_dir = conversations_dir_path();
+    let ledger_path = ledger_file_path()?;
+    let active_email = detect_current_active_email();
+    {
+        let _sync_guard = sync_lock()
+            .lock()
+            .map_err(|_| "Token 用量同步锁已损坏".to_string())?;
+        SYNC_IN_FLIGHT.store(true, Ordering::SeqCst);
+        let _in_flight = InFlightGuard;
+        clear_usage_with_state(
+            ledger_state(),
+            conv_dir.as_deref(),
+            &ledger_path,
+            active_email.as_deref(),
+        )?;
+    }
+    events::emit(AppEvent::TokenUsageUpdated);
+    Ok(())
+}
+
+fn clear_usage_with_state(
+    state: &Mutex<LedgerRuntime>,
+    conv_dir: Option<&Path>,
+    ledger_path: &Path,
+    observed_email: Option<&str>,
+) -> Result<(), String> {
+    if let Some(dir) = conv_dir {
+        let _ = sync_conversations_with_state(
+            state,
+            dir,
+            ledger_path,
+            observed_email,
+            false,
+            false,
+        )?;
+    }
+
+    let now_sec = now_epoch_sec();
+    let json = {
+        let mut rt = state
+            .lock()
+            .map_err(|_| "Token 用量状态锁已损坏".to_string())?;
+        ensure_loaded_locked(&mut rt, ledger_path);
+        if let Some(ref err) = rt.load_error {
+            return Err(err.clone());
+        }
+
+        if let Some(email) = observed_email {
+            apply_observed_email(&mut rt.ledger, email, now_sec, true);
+        }
+
+        rt.ledger.daily_buckets.clear();
+        rt.ledger.baseline_initialized = true;
+        if let Some(last) = rt.ledger.account_timeline.pop() {
+            rt.ledger.account_timeline.clear();
+            if !last.email.is_empty() {
+                rt.ledger.account_timeline.push(last);
+            }
+        }
+        rt.ledger.last_synced_epoch_sec = now_sec;
+        serialize_ledger_json(&rt.ledger)?
+    };
+
+    write_serialized_ledger_to_path(ledger_path, &json)
 }
 
 fn sync_conversations_in_dir(
@@ -850,52 +907,75 @@ fn sync_conversations_in_dir(
         .map_err(|_| "Token 用量同步锁已损坏".to_string())?;
 
     SYNC_IN_FLIGHT.store(true, Ordering::SeqCst);
-    struct InFlightGuard;
-    impl Drop for InFlightGuard {
-        fn drop(&mut self) {
-            SYNC_IN_FLIGHT.store(false, Ordering::SeqCst);
-        }
-    }
     let _in_flight = InFlightGuard;
 
-    let (is_baseline, prev_cursors, mut known_model_ids, unresolved_pairs) = {
-        let mut rt = ledger_state()
+    sync_conversations_with_state(
+        ledger_state(),
+        conv_dir,
+        ledger_path,
+        observed_email,
+        pace_baseline,
+        true,
+    )
+}
+
+fn sync_conversations_with_state(
+    state: &Mutex<LedgerRuntime>,
+    conv_dir: &Path,
+    ledger_path: &Path,
+    observed_email: Option<&str>,
+    pace_baseline: bool,
+    persist_to_disk: bool,
+) -> Result<bool, String> {
+    let db_candidates: Vec<(String, PathBuf, String)> = collect_conversation_db_files(conv_dir)
+        .into_iter()
+        .filter_map(|(conv_id, db_path)| {
+            let fp = db_fingerprint(&db_path)?;
+            Some((conv_id, db_path, fp))
+        })
+        .collect();
+
+    type PendingDbScan = (String, PathBuf, String, i64, HashSet<u64>);
+    let (is_baseline, pending_dbs, mut known_model_ids): (bool, Vec<PendingDbScan>, HashSet<u64>) =
+    {
+        let mut rt = state
             .lock()
             .map_err(|_| "Token 用量状态锁已损坏".to_string())?;
         ensure_loaded_locked(&mut rt, ledger_path);
         if let Some(ref err) = rt.load_error {
             return Err(err.clone());
         }
-        (
-            !rt.ledger.baseline_initialized,
-            rt.ledger.cursors.clone(),
-            rt.ledger.model_names.keys().copied().collect::<HashSet<u64>>(),
-            rt.unresolved_model_lookups.clone(),
-        )
+        let is_baseline = !rt.ledger.baseline_initialized;
+        let mut pending = Vec::new();
+        for (conv_id, db_path, fp) in db_candidates {
+            let prev = rt.ledger.cursors.get(&conv_id);
+            if prev.is_some_and(|c| c.fingerprint == fp) {
+                continue;
+            }
+            let prev_last_idx = prev.map(|c| c.last_idx).unwrap_or(-1);
+            let skip_models = rt
+                .unresolved_model_lookups
+                .get(&conv_id)
+                .cloned()
+                .unwrap_or_default();
+            pending.push((conv_id, db_path, fp, prev_last_idx, skip_models));
+        }
+        let known = if pending.is_empty() {
+            HashSet::new()
+        } else {
+            rt.ledger.model_names.keys().copied().collect()
+        };
+        (is_baseline, pending, known)
     };
 
     let now_sec = now_epoch_sec();
-    let db_files = collect_conversation_db_files(conv_dir);
     let mut scanned_updates: Vec<(String, String, SingleDbScanResult)> = Vec::new();
     let mut newly_resolved_models: HashMap<u64, String> = HashMap::new();
 
-    for (conv_id, db_path) in db_files {
+    for (conv_id, db_path, fp, prev_last_idx, skip_models) in pending_dbs {
         if pace_baseline && STOP_REQUESTED.load(Ordering::SeqCst) {
             return Ok(false);
         }
-        let Some(fp) = db_fingerprint(&db_path) else {
-            continue;
-        };
-        let prev = prev_cursors.get(&conv_id);
-        if prev.is_some_and(|c| c.fingerprint == fp) {
-            continue;
-        }
-        let prev_last_idx = prev.map(|c| c.last_idx).unwrap_or(-1);
-        let skip_models: HashSet<u64> = unresolved_pairs
-            .iter()
-            .filter(|(cid, _)| cid == &conv_id)
-            .map(|(_, mid)| *mid)
-            .collect();
 
         if let Some(res) = scan_single_conversation_db(
             &db_path,
@@ -917,10 +997,9 @@ fn sync_conversations_in_dir(
         }
     }
 
-    // 合并入内存账本并在存在实际变更时原子写盘
     let finish_sec = now_epoch_sec();
-    let (changed, snapshot_to_save) = {
-        let mut rt = ledger_state()
+    let (changed, json_to_save) = {
+        let mut rt = state
             .lock()
             .map_err(|_| "Token 用量状态锁已损坏".to_string())?;
         if let Some(ref err) = rt.load_error {
@@ -943,8 +1022,11 @@ fn sync_conversations_in_dir(
         }
 
         for (conv_id, fp, res) in scanned_updates {
-            for mid in res.attempted_unresolved_models {
-                rt.unresolved_model_lookups.insert((conv_id.clone(), mid));
+            if !res.attempted_unresolved_models.is_empty() {
+                rt.unresolved_model_lookups
+                    .entry(conv_id.clone())
+                    .or_default()
+                    .extend(res.attempted_unresolved_models);
             }
             for step in &res.new_steps {
                 let account_key = if is_baseline {
@@ -978,23 +1060,21 @@ fn sync_conversations_in_dir(
             dirty = true;
         }
 
-        if dirty {
-            rt.ledger.last_synced_epoch_sec = finish_sec;
-            (true, Some(rt.ledger.clone()))
+        rt.ledger.last_synced_epoch_sec = finish_sec;
+        if dirty && persist_to_disk {
+            (true, Some(serialize_ledger_json(&rt.ledger)?))
         } else {
-            rt.ledger.last_synced_epoch_sec = finish_sec;
-            (false, None)
+            (dirty, None)
         }
     };
 
-    if let Some(snapshot) = snapshot_to_save {
-        save_ledger_to_path(ledger_path, &snapshot)?;
+    if let Some(ref json) = json_to_save {
+        write_serialized_ledger_to_path(ledger_path, json)?;
     }
     Ok(changed)
 }
 
-/// 格式化模型展示名（无缓存时回退 `模型 #<id>`，`0` 为 `未知模型`）
-pub fn resolve_model_display_name(model_names: &BTreeMap<u64, String>, model_id: u64) -> String {
+fn resolve_model_display_name(model_names: &BTreeMap<u64, String>, model_id: u64) -> String {
     if model_id == 0 {
         return "未知模型".to_string();
     }
@@ -1004,30 +1084,30 @@ pub fn resolve_model_display_name(model_names: &BTreeMap<u64, String>, model_id:
         .unwrap_or_else(|| format!("模型 #{}", model_id))
 }
 
-/// 剥离末尾思考深度括号（如 `(Low)` / `(Medium)` / `(High)` / `(XHigh)` / `(Thinking)`），
-/// 将同一基础模型的不同思考深度归并统计，保留具体基础型号（如 `Gemini 4 Carbon`、`Gemini 4 Neon`、`Claude Opus 5.5`）。
-pub fn normalize_base_model_name(raw: &str) -> String {
+/// 仅剥离末尾思考深度括号（如 `(High)`、`(Thinking)`），将同模型不同思考深度归并统计，保留其他后缀与基础型号。
+fn normalize_base_model_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(without_close) = trimmed.strip_suffix(')') {
         if let Some((prefix, qual)) = without_close.rsplit_once('(') {
-            let q = qual.trim().to_ascii_lowercase();
-            let is_effort_qualifier = matches!(
-                q.as_str(),
-                "low"
-                    | "medium"
-                    | "med"
-                    | "high"
-                    | "xhigh"
-                    | "x-high"
-                    | "extra high"
-                    | "minimal"
-                    | "min"
-                    | "max"
-                    | "thinking"
-                    | "non-thinking"
-                    | "no thinking"
-                    | "standard"
-            );
+            let q = qual.trim();
+            let is_effort_qualifier = [
+                "low",
+                "medium",
+                "med",
+                "high",
+                "xhigh",
+                "x-high",
+                "extra high",
+                "minimal",
+                "min",
+                "max",
+                "thinking",
+                "non-thinking",
+                "no thinking",
+                "standard",
+            ]
+            .iter()
+            .any(|target| q.eq_ignore_ascii_case(target));
             if is_effort_qualifier {
                 let base = prefix.trim();
                 if !base.is_empty() {
@@ -1048,8 +1128,12 @@ fn aggregate_ledger_for_range(
 ) -> UsageSummary {
     let min_date: Option<String> = match range {
         UsageRange::Today => Some(today.format("%Y-%m-%d").to_string()),
-        UsageRange::Last7Days => Some((today - ChronoDuration::days(6)).format("%Y-%m-%d").to_string()),
-        UsageRange::Last30Days => Some((today - ChronoDuration::days(29)).format("%Y-%m-%d").to_string()),
+        UsageRange::Last7Days => {
+            Some((today - ChronoDuration::days(6)).format("%Y-%m-%d").to_string())
+        }
+        UsageRange::Last30Days => {
+            Some((today - ChronoDuration::days(29)).format("%Y-%m-%d").to_string())
+        }
         UsageRange::All => None,
     };
 
@@ -1061,6 +1145,7 @@ fn aggregate_ledger_for_range(
 
     let mut total = TokenBucket::default();
     let mut by_account: HashMap<String, AccountBucketAcc> = HashMap::new();
+    let mut model_meta_cache: HashMap<&str, (String, bool)> = HashMap::new();
 
     for (date_str, acc_map) in &ledger.daily_buckets {
         if let Some(ref floor) = min_date {
@@ -1074,19 +1159,31 @@ fn aggregate_ledger_for_range(
                     continue;
                 }
                 total.add_assign(bucket);
-                let mid = model_str.parse::<u64>().unwrap_or(0);
-                let raw_name = resolve_model_display_name(&ledger.model_names, mid);
-                let base_name = normalize_base_model_name(&raw_name);
-                let is_unknown = mid == 0;
+                let (base_name, is_unknown) =
+                    model_meta_cache
+                        .entry(model_str.as_str())
+                        .or_insert_with(|| {
+                            let mid = model_str.parse::<u64>().unwrap_or(0);
+                            let raw_name = resolve_model_display_name(&ledger.model_names, mid);
+                            (normalize_base_model_name(&raw_name), mid == 0)
+                        });
 
-                let acc_entry = by_account.entry(acc_key.clone()).or_default();
+                let acc_entry = match by_account.get_mut(acc_key.as_str()) {
+                    Some(entry) => entry,
+                    None => by_account.entry(acc_key.clone()).or_default(),
+                };
                 acc_entry.total.add_assign(bucket);
-                let (model_bucket, unknown_flag) = acc_entry
-                    .models
-                    .entry(base_name)
-                    .or_insert_with(|| (TokenBucket::default(), is_unknown));
-                model_bucket.add_assign(bucket);
-                *unknown_flag = *unknown_flag && is_unknown;
+                match acc_entry.models.get_mut(base_name.as_str()) {
+                    Some((model_bucket, unknown_flag)) => {
+                        model_bucket.add_assign(bucket);
+                        *unknown_flag = *unknown_flag && *is_unknown;
+                    }
+                    None => {
+                        let mut b = TokenBucket::default();
+                        b.add_assign(bucket);
+                        acc_entry.models.insert(base_name.clone(), (b, *is_unknown));
+                    }
+                }
             }
         }
     }
@@ -1167,7 +1264,6 @@ fn aggregate_ledger_for_range(
     }
 }
 
-/// 查询指定时间周期的聚合统计快照（纯内存计算，首次调用时按需加载账本）
 pub fn query_summary(range: UsageRange) -> UsageSummary {
     let syncing = SYNC_IN_FLIGHT.load(Ordering::SeqCst);
     let today = Local::now().date_naive();
@@ -1190,7 +1286,6 @@ pub fn query_summary(range: UsageRange) -> UsageSummary {
     aggregate_ledger_for_range(&rt.ledger, range, today, syncing, rt.load_error.clone())
 }
 
-/// 启动独立后台低频增量同步线程（Antigravity 运行中 15s / 未运行 120s；首次全量分批让出时间片）
 pub fn start_background_sync() {
     if BG_STARTED.swap(true, Ordering::SeqCst) {
         return;
@@ -1256,14 +1351,15 @@ fn wait_interruptible(duration: Duration) {
     let (lock, cvar) = wake_signal();
     if let Ok(mut notified) = lock.lock() {
         if !*notified && !STOP_REQUESTED.load(Ordering::SeqCst) {
-            let (guard, _) = cvar.wait_timeout(notified, duration).unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = cvar
+                .wait_timeout(notified, duration)
+                .unwrap_or_else(|e| e.into_inner());
             notified = guard;
         }
         *notified = false;
     }
 }
 
-/// 优雅关闭后台同步线程
 pub fn shutdown_background_sync() {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
     let (lock, cvar) = wake_signal();
@@ -1321,7 +1417,6 @@ mod tests {
 
     fn make_gen_blob(model_id: u64, display_name: &str) -> Vec<u8> {
         let mut m1 = Vec::new();
-        // 模拟前置大字段（提示词正文）
         m1.extend_from_slice(&encode_len_delim_field(1, &vec![b'x'; 2048]));
         m1.extend_from_slice(&encode_varint_field(3, model_id));
         m1.extend_from_slice(&encode_string_field(21, display_name));
@@ -1333,7 +1428,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), unique));
+        let dir =
+            std::env::temp_dir().join(format!("{}_{}_{}", prefix, std::process::id(), unique));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1357,7 +1453,6 @@ mod tests {
         assert_eq!(parsed.out, 1251);
         assert_eq!(parsed.timestamp_sec, 112);
 
-        // Claude 无独立 think 字段，仅 out=3660
         let meta_claude =
             make_step15_meta(Some(200), None, 1401, tb(3971, 149_344, 0, 3660), 3660);
         let parsed_c = parse_step15_usage(&meta_claude, 999).unwrap();
@@ -1365,14 +1460,12 @@ mod tests {
         assert_eq!(parsed_c.out, 3660);
         assert_eq!(parsed_c.timestamp_sec, 200);
 
-        // 仅 total_gen 时兜底到 out
         let meta_legacy = make_step15_meta(None, None, 1525, tb(100, 0, 0, 0), 250);
         let parsed_l = parse_step15_usage(&meta_legacy, 777).unwrap();
         assert_eq!(parsed_l.think, 0);
         assert_eq!(parsed_l.out, 250);
         assert_eq!(parsed_l.timestamp_sec, 777);
 
-        // 全零失败步骤返回 None
         let meta_zero = make_step15_meta(Some(300), Some(301), 1525, tb(0, 0, 0, 0), 0);
         assert!(parse_step15_usage(&meta_zero, 0).is_none());
     }
@@ -1405,7 +1498,13 @@ mod tests {
             out,
             call_count: 1,
         };
-        let m1 = make_step15_meta(Some(now - 20), Some(now - 10), 1427, tb(1000, 5000, 200, 300), 500);
+        let m1 = make_step15_meta(
+            Some(now - 20),
+            Some(now - 10),
+            1427,
+            tb(1000, 5000, 200, 300),
+            500,
+        );
         let m2_inflight = make_step15_meta(Some(now - 5), None, 1427, tb(800, 6000, 0, 0), 0);
         let m3_error = make_step15_meta(Some(now - 30), Some(now - 29), 1427, tb(0, 0, 0, 0), 0);
 
@@ -1430,7 +1529,6 @@ mod tests {
         )
         .unwrap();
 
-        // 第一次扫描：计入 idx=2，停在未完成的 idx=5 之前
         let r1 = scan_single_conversation_db(&db_path, -1, &HashSet::new(), &HashSet::new(), now)
             .unwrap();
         assert_eq!(r1.new_steps.len(), 1);
@@ -1441,16 +1539,16 @@ mod tests {
             Some("Gemini 4 Carbon (High)")
         );
 
-        // 重复扫描同游标：幂等不重复计入 idx=2
         let known: HashSet<u64> = [1427].into_iter().collect();
-        let r2 = scan_single_conversation_db(&db_path, r1.new_last_idx, &known, &HashSet::new(), now)
-            .unwrap();
+        let r2 =
+            scan_single_conversation_db(&db_path, r1.new_last_idx, &known, &HashSet::new(), now)
+                .unwrap();
         assert!(r2.new_steps.is_empty());
         assert_eq!(r2.new_last_idx, 2);
         assert!(r2.hit_inflight_step);
 
-        // 步骤 5 完成后再次扫描：补齐步骤 5 并推进游标到 5
-        let m2_done = make_step15_meta(Some(now - 5), Some(now), 1427, tb(800, 6000, 120, 180), 300);
+        let m2_done =
+            make_step15_meta(Some(now - 5), Some(now), 1427, tb(800, 6000, 120, 180), 300);
         conn.execute(
             "UPDATE steps SET status = 3, metadata = ?1 WHERE idx = 5",
             rusqlite::params![m2_done],
@@ -1458,8 +1556,9 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let r3 = scan_single_conversation_db(&db_path, r1.new_last_idx, &known, &HashSet::new(), now)
-            .unwrap();
+        let r3 =
+            scan_single_conversation_db(&db_path, r1.new_last_idx, &known, &HashSet::new(), now)
+                .unwrap();
         assert_eq!(r3.new_steps.len(), 1);
         assert_eq!(r3.new_steps[0].out, 180);
         assert_eq!(r3.new_last_idx, 5);
@@ -1472,12 +1571,18 @@ mod tests {
     fn timeline_attribution_handles_history_explicit_switch_and_offline_gap() {
         let mut ledger = TokenUsageLedger::default();
         assert!(apply_observed_email(&mut ledger, "Alpha@Gmail.com", 1000, true));
-        // 显式切号：无未归属空窗
         assert!(apply_observed_email(&mut ledger, "beta@gmail.com", 1100, true));
-        // 离线超过 30 秒后外部切号至 gamma：1101..1500 之间标为未归属
-        assert!(apply_observed_email(&mut ledger, "gamma@gmail.com", 1500, false));
+        assert!(apply_observed_email(
+            &mut ledger,
+            "gamma@gmail.com",
+            1500,
+            false
+        ));
 
-        assert_eq!(resolve_account_for_timestamp(&ledger.account_timeline, 999), "");
+        assert_eq!(
+            resolve_account_for_timestamp(&ledger.account_timeline, 999),
+            ""
+        );
         assert_eq!(
             resolve_account_for_timestamp(&ledger.account_timeline, 1050),
             "alpha@gmail.com"
@@ -1486,7 +1591,10 @@ mod tests {
             resolve_account_for_timestamp(&ledger.account_timeline, 1100),
             "beta@gmail.com"
         );
-        assert_eq!(resolve_account_for_timestamp(&ledger.account_timeline, 1300), "");
+        assert_eq!(
+            resolve_account_for_timestamp(&ledger.account_timeline, 1300),
+            ""
+        );
         assert_eq!(
             resolve_account_for_timestamp(&ledger.account_timeline, 1500),
             "gamma@gmail.com"
@@ -1515,10 +1623,15 @@ mod tests {
             normalize_base_model_name("Claude Sonnet 4.5 (Thinking)"),
             "Claude Sonnet 4.5"
         );
-        // 非思考深度后缀与无括号型号保持原样
-        assert_eq!(normalize_base_model_name("Gemini 3.8 Flash"), "Gemini 3.8 Flash");
+        assert_eq!(
+            normalize_base_model_name("Gemini 3.8 Flash"),
+            "Gemini 3.8 Flash"
+        );
         assert_eq!(normalize_base_model_name("模型 #1525"), "模型 #1525");
-        assert_eq!(normalize_base_model_name("GPT-4o (Preview)"), "GPT-4o (Preview)");
+        assert_eq!(
+            normalize_base_model_name("GPT-4o (Preview)"),
+            "GPT-4o (Preview)"
+        );
     }
 
     #[test]
@@ -1538,7 +1651,14 @@ mod tests {
             .insert(1401, "Claude Opus 5.5 (Medium)".to_string());
 
         let today = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
-        let add = |l: &mut TokenUsageLedger, date: &str, acc: &str, mid: u64, u: u64, c: u64, t: u64, o: u64| {
+        let add = |l: &mut TokenUsageLedger,
+                   date: &str,
+                   acc: &str,
+                   mid: u64,
+                   u: u64,
+                   c: u64,
+                   t: u64,
+                   o: u64| {
             add_step_to_ledger(
                 l,
                 &ParsedStepUsage {
@@ -1553,14 +1673,37 @@ mod tests {
                 date.to_string(),
             );
         };
-        // 今日：同一账号先后使用 Carbon (High) 与 Carbon (Medium)，应归并为单行 "Gemini 4 Carbon"
-        add(&mut ledger, "2026-12-07", "a@gmail.com", 1427, 1000, 9000, 300, 200);
-        add(&mut ledger, "2026-12-07", "a@gmail.com", 1426, 500, 1000, 100, 100);
-        // 5 天前（属于近 7 天）
-        add(&mut ledger, "2026-12-02", "b@gmail.com", 1401, 2000, 2000, 0, 500);
-        // 20 天前（属于近 30 天）
+        add(
+            &mut ledger,
+            "2026-12-07",
+            "a@gmail.com",
+            1427,
+            1000,
+            9000,
+            300,
+            200,
+        );
+        add(
+            &mut ledger,
+            "2026-12-07",
+            "a@gmail.com",
+            1426,
+            500,
+            1000,
+            100,
+            100,
+        );
+        add(
+            &mut ledger,
+            "2026-12-02",
+            "b@gmail.com",
+            1401,
+            2000,
+            2000,
+            0,
+            500,
+        );
         add(&mut ledger, "2026-11-17", "", 1427, 4000, 0, 100, 100);
-        // 60 天前（仅属于累计）
         add(&mut ledger, "2026-10-08", "", 1525, 10_000, 0, 0, 1000);
 
         let s_today = aggregate_ledger_for_range(&ledger, UsageRange::Today, today, false, None);
@@ -1568,23 +1711,31 @@ mod tests {
         assert_eq!(s_today.total.cached_in, 10_000);
         assert_eq!(s_today.account_groups.len(), 1);
         assert_eq!(s_today.account_groups[0].models.len(), 1);
-        assert_eq!(s_today.account_groups[0].models[0].model_name, "Gemini 4 Carbon");
+        assert_eq!(
+            s_today.account_groups[0].models[0].model_name,
+            "Gemini 4 Carbon"
+        );
         assert_eq!(s_today.account_groups[0].models[0].bucket.call_count, 2);
 
         let s_7 = aggregate_ledger_for_range(&ledger, UsageRange::Last7Days, today, false, None);
         assert_eq!(s_7.total.actual_tokens(), 4700);
         assert_eq!(s_7.account_groups[0].account_key, "b@gmail.com");
-        assert_eq!(s_7.account_groups[0].models[0].model_name, "Claude Opus 5.5");
+        assert_eq!(
+            s_7.account_groups[0].models[0].model_name,
+            "Claude Opus 5.5"
+        );
 
         let s_30 = aggregate_ledger_for_range(&ledger, UsageRange::Last30Days, today, false, None);
         assert_eq!(s_30.total.actual_tokens(), 8900);
 
         let s_all = aggregate_ledger_for_range(&ledger, UsageRange::All, today, false, None);
         assert_eq!(s_all.total.actual_tokens(), 19_900);
-        // 未归属账号实际消耗 15200 排第一，内部 "模型 #1525" 11000 排第一、"Gemini 4 Carbon" 4200 排第二
         assert_eq!(s_all.account_groups[0].account_key, "");
         assert_eq!(s_all.account_groups[0].models[0].model_name, "模型 #1525");
-        assert_eq!(s_all.account_groups[0].models[1].model_name, "Gemini 4 Carbon");
+        assert_eq!(
+            s_all.account_groups[0].models[1].model_name,
+            "Gemini 4 Carbon"
+        );
     }
 
     #[test]
@@ -1596,6 +1747,184 @@ mod tests {
         let err = load_ledger_from_path(&path).unwrap_err();
         assert!(!err.is_empty());
         assert_eq!(fs::read_to_string(&path).unwrap(), "{broken json!!!");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clear_usage_resets_buckets_prevents_old_step_recount_and_counts_new_steps() {
+        let dir = create_temp_dir("token_usage_clear");
+        let conv_dir = dir.join("conversations");
+        fs::create_dir_all(&conv_dir).unwrap();
+        let ledger_path = dir.join("token_usage.json");
+        let db_path = conv_dir.join("conv-clear-1.db");
+
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, metadata BLOB);
+             CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);",
+        )
+        .unwrap();
+
+        let now = now_epoch_sec().max(1_800_000_000);
+        let tb = |uncached_in, cached_in, think, out| TokenBucket {
+            uncached_in,
+            cached_in,
+            think,
+            out,
+            call_count: 1,
+        };
+        let old_step = make_step15_meta(
+            Some(now - 20),
+            Some(now - 10),
+            1427,
+            tb(1000, 5000, 200, 300),
+            500,
+        );
+        conn.execute(
+            "INSERT INTO steps VALUES (2, 15, 3, ?1)",
+            rusqlite::params![old_step],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gen_metadata VALUES (0, ?1)",
+            rusqlite::params![make_gen_blob(1427, "Gemini 4 Carbon (High)")],
+        )
+        .unwrap();
+        drop(conn);
+
+        let state = Mutex::new(LedgerRuntime::default());
+        // 预先构建已有非零账本（含多条历史账号时间线），模拟真实使用一段时间后的清空操作
+        {
+            let mut rt = state.lock().unwrap();
+            rt.loaded = true;
+            rt.ledger.baseline_initialized = true;
+            apply_observed_email(&mut rt.ledger, "legacy@gmail.com", now - 200, true);
+            apply_observed_email(&mut rt.ledger, "alpha@gmail.com", now - 100, true);
+        }
+        assert!(sync_conversations_with_state(
+            &state,
+            &conv_dir,
+            &ledger_path,
+            Some("alpha@gmail.com"),
+            false,
+            true,
+        )
+        .unwrap());
+
+        let today = Local::now().date_naive();
+        {
+            let rt = state.lock().unwrap();
+            let pre_all =
+                aggregate_ledger_for_range(&rt.ledger, UsageRange::All, today, false, None);
+            assert_eq!(pre_all.total.actual_tokens(), 1500);
+            assert_eq!(pre_all.total.cached_in, 5000);
+        }
+
+        // 1. 执行清空：各周期均归零，保留 cursors 与 model_names，时间线仅保留最后一条活跃账号
+        clear_usage_with_state(
+            &state,
+            Some(&conv_dir),
+            &ledger_path,
+            Some("alpha@gmail.com"),
+        )
+        .unwrap();
+        {
+            let rt = state.lock().unwrap();
+            for range in [
+                UsageRange::Today,
+                UsageRange::Last7Days,
+                UsageRange::Last30Days,
+                UsageRange::All,
+            ] {
+                let sum = aggregate_ledger_for_range(&rt.ledger, range, today, false, None);
+                assert_eq!(sum.total.actual_tokens(), 0);
+                assert_eq!(sum.total.total_with_cache(), 0);
+                assert_eq!(sum.total.call_count, 0);
+                assert!(sum.account_groups.is_empty());
+            }
+            assert_eq!(rt.ledger.account_timeline.len(), 1);
+            assert_eq!(rt.ledger.account_timeline[0].email, "alpha@gmail.com");
+            assert_eq!(
+                rt.ledger
+                    .cursors
+                    .get("conv-clear-1")
+                    .map(|c| c.last_idx),
+                Some(2)
+            );
+            assert!(rt.ledger.model_names.contains_key(&1427));
+        }
+
+        // 校验落盘后的 JSON 重新加载同样为零且保留游标
+        let disk_ledger = load_ledger_from_path(&ledger_path).unwrap();
+        assert!(disk_ledger.daily_buckets.is_empty());
+        assert_eq!(
+            disk_ledger.cursors.get("conv-clear-1").map(|c| c.last_idx),
+            Some(2)
+        );
+
+        // 2. 紧接着再次同步已有会话：不重算历史 idx=2，所有统计保持为 0
+        let resync_changed = sync_conversations_with_state(
+            &state,
+            &conv_dir,
+            &ledger_path,
+            Some("alpha@gmail.com"),
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(!resync_changed);
+        {
+            let rt = state.lock().unwrap();
+            let after_resync =
+                aggregate_ledger_for_range(&rt.ledger, UsageRange::All, today, false, None);
+            assert_eq!(after_resync.total.actual_tokens(), 0);
+            assert_eq!(after_resync.total.call_count, 0);
+        }
+
+        // 3. 在同一会话追加新步骤 idx=5：仅统计 idx=5 新增用量，且正确复用模型展示名与当前活跃账号归属
+        std::thread::sleep(Duration::from_millis(20));
+        let conn2 = Connection::open(&db_path).unwrap();
+        let new_ts = now_epoch_sec().max(now) + 5;
+        let new_step = make_step15_meta(
+            Some(new_ts - 2),
+            Some(new_ts),
+            1427,
+            tb(400, 1200, 50, 150),
+            200,
+        );
+        conn2
+            .execute(
+                "INSERT INTO steps VALUES (5, 15, 3, ?1)",
+                rusqlite::params![new_step],
+            )
+            .unwrap();
+        drop(conn2);
+
+        let inc_changed = sync_conversations_with_state(
+            &state,
+            &conv_dir,
+            &ledger_path,
+            Some("alpha@gmail.com"),
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(inc_changed);
+        {
+            let rt = state.lock().unwrap();
+            let post_inc =
+                aggregate_ledger_for_range(&rt.ledger, UsageRange::All, today, false, None);
+            assert_eq!(post_inc.total.actual_tokens(), 600);
+            assert_eq!(post_inc.total.cached_in, 1200);
+            assert_eq!(post_inc.total.call_count, 1);
+            assert_eq!(post_inc.account_groups.len(), 1);
+            assert_eq!(post_inc.account_groups[0].account_key, "alpha@gmail.com");
+            assert_eq!(
+                post_inc.account_groups[0].models[0].model_name,
+                "Gemini 4 Carbon"
+            );
+        }
 
         let _ = fs::remove_dir_all(dir);
     }

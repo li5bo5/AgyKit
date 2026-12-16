@@ -1,18 +1,9 @@
-//! 纯 Win32 `WS_POPUP | WS_EX_LAYERED` + `UpdateLayeredWindow` 原生真透明低内存顶栏悬浮窗与悬停气泡
-//!
-//! 架构亮点：
-//! 1. 彻底脱离 Slint/winit 窗口壳：使用纯净 `WS_POPUP`（无 `WS_CAPTION` / `WS_BORDER` / `WS_SYSMENU`）与
-//!    `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST`，物理根除经典标题栏残影与局部脏矩形污染；
-//! 2. 真逐像素透明：常态胶囊热区填充 `alpha = 1`（浅色 `pRGB=(1,1,1)` / 深色 `pRGB=(0,0,0)`，视觉零色差且不穿透鼠标），
-//!    胶囊外围间隙 `alpha = 0` 真穿透；悬停时浮现半透明抗锯齿圆角胶囊与独立柔影气泡；
-//! 3. 极致低内存与零 GPU 常驻：纯 CPU 预乘 ARGB 位图（~50 KB）、数学 SDF 抗锯齿圆角与 GDI 离屏灰阶文字合成，
-//!    零新增第三方依赖，仅在内容/悬停/尺寸变化时重绘，纯位置跟随零重绘。
+//! 原生 Win32 分层顶栏悬浮窗、悬停气泡与顶层消息宿主
 
 use crate::platform::floating_bar::{
     compute_tooltip_position, AnchorPlacement, FLOATING_BAR_HEIGHT_LOGICAL,
 };
 
-/// 传递给原生悬浮窗的视图状态快照
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FloatingBarViewState {
     pub dark_mode: bool,
@@ -23,7 +14,7 @@ pub struct FloatingBarViewState {
     pub cache_countdown_text: String,
     pub cache_expiring: bool,
     pub tps_text: String,
-    /// 非空时进入自动切号 10 秒倒计时提醒模式
+    /// 非空时切换为自动切号倒计时胶囊模式
     pub countdown_text: String,
 }
 
@@ -42,7 +33,6 @@ impl Default for FloatingBarViewState {
     }
 }
 
-/// RGBA 颜色（非预乘直通色）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Rgba {
     r: u8,
@@ -61,7 +51,6 @@ impl Rgba {
     }
 }
 
-/// 逻辑像素空间中的单个胶囊布局项
 #[derive(Debug, Clone, PartialEq)]
 struct ChipLayout {
     x: f32,
@@ -71,7 +60,6 @@ struct ChipLayout {
     warn: bool,
 }
 
-/// 逻辑像素空间中的倒计时条布局
 #[derive(Debug, Clone, PartialEq)]
 struct CountdownLayout {
     total_width: f32,
@@ -104,7 +92,7 @@ fn mul_div255(a: u8, b: u8) -> u8 {
     (((a as u32) * (b as u32) + 127) / 255) as u8
 }
 
-/// 将直通色 `(sr, sg, sb, sa)` 按 Porter-Duff `Source-Over` 合成到预乘 BGRA 像素上，严格维持 `C <= A` 不变量
+/// 将直通色按 Porter-Duff `Source-Over` 合成到预乘 BGRA 像素上，钳制 `C <= A` 以满足 `UpdateLayeredWindow` 预乘不变量
 #[inline]
 fn blend_over_premul(dst: &mut [u8], color: Rgba, coverage_0_255: u8) {
     let sa = mul_div255(color.a, coverage_0_255);
@@ -127,7 +115,7 @@ fn blend_over_premul(dst: &mut [u8], color: Rgba, coverage_0_255: u8) {
     dst[3] = out_a;
 }
 
-/// 写入常态真透明但可命中鼠标的隐形像素（`alpha = 1`；浅色 `pRGB=(1,1,1)` / 深色 `pRGB=(0,0,0)`，视觉零色差）
+/// 写入 `WS_EX_LAYERED` 隐形鼠标热区像素（`alpha = 1` 避免 `alpha = 0` 穿透鼠标；浅色 `pRGB=(1,1,1)` / 深色 `pRGB=(0,0,0)` 视觉零色差且满足 `C <= A`）
 #[inline]
 fn write_hit_transparent_pixel(dst: &mut [u8], dark_mode: bool) {
     if dst[3] == 0 {
@@ -139,7 +127,7 @@ fn write_hit_transparent_pixel(dst: &mut [u8], dark_mode: bool) {
     }
 }
 
-/// 计算点 `(px, py)` 到圆角矩形 `[x0, x1) × [y0, y1)`（圆角半径 `radius`）的有向距离（负值在内部）
+/// 圆角矩形 `[x0, x1) × [y0, y1)` 的有向距离（负值位于内部）
 #[inline]
 fn rounded_rect_sdf(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32) -> f32 {
     let cx = (x0 + x1) * 0.5;
@@ -154,7 +142,7 @@ fn rounded_rect_sdf(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, radius
     outside + inside - r
 }
 
-/// 在预乘 BGRA 画布上绘制抗锯齿圆角矩形（支持可选 1px 内描边；`fill == None` 时写入 `alpha=1` 隐形热区）
+/// 在预乘 BGRA 画布上绘制抗锯齿圆角矩形（支持可选内描边；`hit_transparent_dark` 为 `Some` 时改为写入 `alpha = 1` 隐形热区）
 #[allow(clippy::too_many_arguments)]
 fn draw_rounded_rect(
     buf: &mut [u8],
@@ -212,7 +200,7 @@ fn draw_rounded_rect(
     }
 }
 
-/// 为气泡窗口绘制柔和 SDF 外阴影（无需 DWM 阴影，纯逐像素 Alpha 透明实现）
+/// 用 SDF 衰减在预乘画布上绘制气泡柔和外阴影（`UpdateLayeredWindow` 分层窗无系统 DWM 阴影）
 #[allow(clippy::too_many_arguments)]
 fn draw_soft_shadow(
     buf: &mut [u8],
@@ -262,7 +250,6 @@ fn draw_soft_shadow(
     }
 }
 
-/// 根据给定的文字逻辑宽度测算器构建常规 4 项胶囊布局及总逻辑宽度
 fn layout_metric_chips<F>(state: &FloatingBarViewState, compact_level: u8, mut measure_text: F) -> (Vec<ChipLayout>, f32)
 where
     F: FnMut(&str) -> f32,
@@ -328,7 +315,6 @@ where
     (chips, total_w)
 }
 
-/// 构建自动切号 10 秒倒计时胶囊与内部「取消」按钮布局
 fn layout_countdown_bar<F>(countdown_text: &str, mut measure_semibold: F) -> CountdownLayout
 where
     F: FnMut(&str) -> f32,
@@ -352,7 +338,6 @@ where
     }
 }
 
-/// 纯函数：根据逻辑坐标 `(lx, ly)` 命中检测常规胶囊
 fn hit_test_chip(chips: &[ChipLayout], lx: f32, ly: f32) -> Option<usize> {
     if !(0.0..=CHIP_HEIGHT_LOGICAL).contains(&ly) {
         return None;
@@ -362,7 +347,6 @@ fn hit_test_chip(chips: &[ChipLayout], lx: f32, ly: f32) -> Option<usize> {
         .position(|c| lx >= c.x && lx <= c.x + c.width)
 }
 
-/// 纯函数：根据逻辑坐标 `(lx, ly)` 命中检测倒计时模式下的「取消」按钮
 fn hit_test_cancel(layout: &CountdownLayout, lx: f32, ly: f32) -> bool {
     lx >= layout.cancel_x
         && lx <= layout.cancel_x + layout.cancel_w
@@ -370,8 +354,7 @@ fn hit_test_cancel(layout: &CountdownLayout, lx: f32, ly: f32) -> bool {
         && ly <= layout.cancel_y + layout.cancel_h
 }
 
-/// 将白字黑底 GDI 抗锯齿位图按标量亮度转换为 8-bit 灰阶覆盖率并合成到目标预乘 BGRA 缓冲
-/// 对浅色背景下的深色文字施加轻微伽马校正，保持与系统原生字体一致的笔画饱满度
+/// 将 GDI 白字黑底位图按亮度转为灰阶覆盖率并预乘合成（绕过 GDI `DrawTextW` 不写 Alpha 通道的限制）；深色文字额外施加 0.84 伽马校正以保持笔画饱满度
 fn composite_gdi_text_mask(
     dst: &mut [u8],
     dst_size: (usize, usize),
@@ -422,44 +405,49 @@ fn composite_gdi_text_mask(
 mod win {
     use super::*;
     use std::cell::RefCell;
-    use std::ffi::{c_void, OsStr};
+    use std::ffi::OsStr;
     use std::mem;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
     use std::rc::Rc;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Once;
     use windows_sys::Win32::Foundation::{
         HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
+    use crate::platform::gdi::TopDownDibSection;
     use windows_sys::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-        GetDC, GetTextExtentPoint32W, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-        AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-        DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD,
-        HFONT, OUT_TT_PRECIS, TRANSPARENT,
+        CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, DrawTextW, GetDC,
+        GetTextExtentPoint32W, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA,
+        AC_SRC_OVER, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+        DEFAULT_PITCH, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL,
+        FW_SEMIBOLD, HFONT, OUT_TT_PRECIS, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW,
-        RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        UpdateLayeredWindow, CS_DBLCLKS, GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
-        IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-        ULW_ALPHA, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR,
-        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer, LoadCursorW,
+        RegisterClassExW, RegisterWindowMessageW, SetCursor, SetTimer, SetWindowDisplayAffinity,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, UpdateLayeredWindow, CS_DBLCLKS,
+        GWLP_USERDATA, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE,
+        WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_POPUP,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
+    const HOST_TIMER_ID: usize = 1;
 
     const BAR_CLASS_NAME: &str = "AgyKitNativeFloatingBar";
     const TIP_CLASS_NAME: &str = "AgyKitNativeFloatingTooltip";
+    const HOST_CLASS_NAME: &str = "AgyKitNativeMsgHost";
 
     static REGISTER_CLASSES: Once = Once::new();
+    static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -536,38 +524,73 @@ mod win {
         }
     }
 
-    fn measure_text_logical_px(hfont: HFONT, dpi: u32, text: &str) -> f32 {
-        if text.is_empty() {
-            return 0.0;
-        }
+    fn with_text_measurer<R>(
+        hfont: HFONT,
+        dpi: u32,
+        f: impl FnOnce(&mut dyn FnMut(&str) -> f32) -> R,
+    ) -> R {
         let scale = (dpi.max(96) as f32) / 96.0;
-        let wide: Vec<u16> = OsStr::new(text).encode_wide().collect();
         unsafe {
             let screen_dc = GetDC(ptr::null_mut());
             if screen_dc.is_null() {
-                return (text.chars().count() as f32) * 7.5;
+                let mut fallback = |text: &str| -> f32 {
+                    if text.is_empty() {
+                        0.0
+                    } else {
+                        (text.chars().count() as f32) * 7.5
+                    }
+                };
+                return f(&mut fallback);
             }
             let mem_dc = CreateCompatibleDC(screen_dc);
             if mem_dc.is_null() {
                 ReleaseDC(ptr::null_mut(), screen_dc);
-                return (text.chars().count() as f32) * 7.5;
+                let mut fallback = |text: &str| -> f32 {
+                    if text.is_empty() {
+                        0.0
+                    } else {
+                        (text.chars().count() as f32) * 7.5
+                    }
+                };
+                return f(&mut fallback);
             }
             let old_font = SelectObject(mem_dc, hfont);
-            let mut sz = SIZE { cx: 0, cy: 0 };
-            let ok = GetTextExtentPoint32W(mem_dc, wide.as_ptr(), wide.len() as i32, &mut sz) != 0;
+            let mut wide_buf: Vec<u16> = Vec::with_capacity(32);
+            let mut measurer = |text: &str| -> f32 {
+                if text.is_empty() {
+                    return 0.0;
+                }
+                wide_buf.clear();
+                wide_buf.extend(OsStr::new(text).encode_wide());
+                let mut sz = SIZE { cx: 0, cy: 0 };
+                let ok = GetTextExtentPoint32W(
+                    mem_dc,
+                    wide_buf.as_ptr(),
+                    wide_buf.len() as i32,
+                    &mut sz,
+                ) != 0;
+                if ok && sz.cx > 0 {
+                    // 预留 1px 抗锯齿余量，防止末字被裁剪
+                    (sz.cx as f32 + 1.0) / scale
+                } else {
+                    (text.chars().count() as f32) * 7.5
+                }
+            };
+            let out = f(&mut measurer);
             SelectObject(mem_dc, old_font);
             DeleteDC(mem_dc);
             ReleaseDC(ptr::null_mut(), screen_dc);
-            if ok && sz.cx > 0 {
-                // 预留 1px 抗锯齿余量，防止末字被裁剪
-                (sz.cx as f32 + 1.0) / scale
-            } else {
-                (text.chars().count() as f32) * 7.5
-            }
+            out
         }
     }
 
-    /// 用 GDI 将单行文字以白字黑底光栅化到临时 DIB，再按标量灰阶合成进目标预乘 BGRA 缓冲
+    fn measure_text_logical_px(hfont: HFONT, dpi: u32, text: &str) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        with_text_measurer(hfont, dpi, |m| m(text))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_text_onto_premul(
         dst: &mut [u8],
@@ -587,61 +610,16 @@ mod win {
         let wide: Vec<u16> = OsStr::new(text).encode_wide().collect();
         let w = box_w as usize;
         let h = box_h as usize;
-        let Some(byte_len) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
-            return;
-        };
 
         unsafe {
-            let screen_dc = GetDC(ptr::null_mut());
-            if screen_dc.is_null() {
+            let Some(mut dib) = TopDownDibSection::new(box_w, box_h) else {
                 return;
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return;
-            }
-
-            let mut bmi: BITMAPINFO = mem::zeroed();
-            bmi.bmiHeader = BITMAPINFOHEADER {
-                biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: box_w,
-                biHeight: -box_h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
             };
+            dib.pixels_mut().fill(0);
 
-            let mut bits_ptr: *mut c_void = ptr::null_mut();
-            let hbmp = CreateDIBSection(
-                mem_dc,
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits_ptr,
-                ptr::null_mut(),
-                0,
-            );
-            if hbmp.is_null() || bits_ptr.is_null() {
-                if !hbmp.is_null() {
-                    DeleteObject(hbmp);
-                }
-                DeleteDC(mem_dc);
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return;
-            }
-
-            let mask_slice = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, byte_len);
-            mask_slice.fill(0);
-
-            let old_bmp = SelectObject(mem_dc, hbmp);
-            let old_font = SelectObject(mem_dc, hfont);
-            SetBkMode(mem_dc, TRANSPARENT as i32);
-            SetTextColor(mem_dc, 0x00FF_FFFF);
+            let old_font = SelectObject(dib.mem_dc(), hfont);
+            SetBkMode(dib.mem_dc(), TRANSPARENT as i32);
+            SetTextColor(dib.mem_dc(), 0x00FF_FFFF);
 
             let mut rc = RECT {
                 left: 0,
@@ -650,27 +628,22 @@ mod win {
                 bottom: box_h,
             };
             DrawTextW(
-                mem_dc,
+                dib.mem_dc(),
                 wide.as_ptr(),
                 wide.len() as i32,
                 &mut rc,
                 DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
             );
+            SelectObject(dib.mem_dc(), old_font);
 
             composite_gdi_text_mask(
                 dst,
                 (dst_w, dst_h),
-                mask_slice,
+                dib.pixels(),
                 (w, h),
                 (box_x, box_y),
                 fg,
             );
-
-            SelectObject(mem_dc, old_font);
-            SelectObject(mem_dc, old_bmp);
-            DeleteObject(hbmp);
-            DeleteDC(mem_dc);
-            ReleaseDC(ptr::null_mut(), screen_dc);
         }
     }
 
@@ -691,51 +664,10 @@ mod win {
             return false;
         }
         unsafe {
-            let screen_dc = GetDC(ptr::null_mut());
-            if screen_dc.is_null() {
+            let Some(mut dib) = TopDownDibSection::new(width, height) else {
                 return false;
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return false;
-            }
-
-            let mut bmi: BITMAPINFO = mem::zeroed();
-            bmi.bmiHeader = BITMAPINFOHEADER {
-                biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
             };
-
-            let mut bits_ptr: *mut c_void = ptr::null_mut();
-            let hbmp = CreateDIBSection(
-                mem_dc,
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits_ptr,
-                ptr::null_mut(),
-                0,
-            );
-            if hbmp.is_null() || bits_ptr.is_null() {
-                if !hbmp.is_null() {
-                    DeleteObject(hbmp);
-                }
-                DeleteDC(mem_dc);
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return false;
-            }
-
-            ptr::copy_nonoverlapping(bgra_premul.as_ptr(), bits_ptr as *mut u8, expected);
-            let old_bmp = SelectObject(mem_dc, hbmp);
+            dib.pixels_mut()[..expected].copy_from_slice(&bgra_premul[..expected]);
 
             let pt_dst = POINT { x, y };
             let sz = SIZE {
@@ -751,20 +683,16 @@ mod win {
             };
             let ok = UpdateLayeredWindow(
                 hwnd,
-                screen_dc,
+                dib.screen_dc(),
                 &pt_dst,
                 &sz,
-                mem_dc,
+                dib.mem_dc(),
                 &pt_src,
                 0,
                 &blend,
                 ULW_ALPHA,
             ) != 0;
-
-            SelectObject(mem_dc, old_bmp);
-            DeleteObject(hbmp);
-            DeleteDC(mem_dc);
-            ReleaseDC(ptr::null_mut(), screen_dc);
+            drop(dib);
 
             if ok {
                 SetWindowPos(
@@ -795,6 +723,7 @@ mod win {
     struct OverlayInner {
         bar_hwnd: HWND,
         tip_hwnd: HWND,
+        excluded_from_capture: bool,
         fonts: FontPair,
         state: FloatingBarViewState,
         anchor: Option<AnchorPlacement>,
@@ -823,8 +752,8 @@ mod win {
             self.fonts.ensure_dpi(dpi);
             if self.state.countdown_text.is_empty() {
                 let hfont = self.fonts.regular;
-                let (chips, _) = layout_metric_chips(&self.state, self.state.compact_level, |s| {
-                    measure_text_logical_px(hfont, dpi, s)
+                let (chips, _) = with_text_measurer(hfont, dpi, |m| {
+                    layout_metric_chips(&self.state, self.state.compact_level, |s| m(s))
                 });
                 self.chips = chips;
                 self.countdown = None;
@@ -837,15 +766,15 @@ mod win {
                 }
             } else {
                 let hfont = self.fonts.semibold;
-                self.countdown = Some(layout_countdown_bar(&self.state.countdown_text, |s| {
-                    measure_text_logical_px(hfont, dpi, s)
+                self.countdown = Some(with_text_measurer(hfont, dpi, |m| {
+                    layout_countdown_bar(&self.state.countdown_text, |s| m(s))
                 }));
                 self.chips.clear();
                 self.hovered_chip = None;
             }
         }
 
-        fn render_bar(&mut self, force: bool) {
+        fn render_bar(&mut self, force: bool, move_window: bool) {
             let Some(anchor) = self.anchor else {
                 return;
             };
@@ -863,16 +792,18 @@ mod win {
                 cancel_pressed: self.cancel_pressed,
             };
             if !force && self.visible && self.last_render_key.as_ref() == Some(&render_key) {
-                unsafe {
-                    SetWindowPos(
-                        self.bar_hwnd,
-                        HWND_TOPMOST,
-                        anchor.x,
-                        anchor.y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
+                if move_window {
+                    unsafe {
+                        SetWindowPos(
+                            self.bar_hwnd,
+                            HWND_TOPMOST,
+                            anchor.x,
+                            anchor.y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    }
                 }
                 return;
             }
@@ -936,7 +867,6 @@ mod win {
                     None,
                 );
 
-                // 倒计时主文案
                 let tx = (cd.text_x * scale).round() as i32;
                 let tw = (cd.text_w * scale).ceil() as i32;
                 draw_text_onto_premul(
@@ -952,7 +882,6 @@ mod win {
                     text_col,
                 );
 
-                // 「取消」胶囊按钮
                 let cx0 = cd.cancel_x * scale;
                 let cy0 = cd.cancel_y * scale;
                 let cx1 = (cd.cancel_x + cd.cancel_w) * scale;
@@ -983,7 +912,6 @@ mod win {
                     text_col,
                 );
             } else {
-                // 常规 4 项真透明胶囊模式
                 let hover_fill = if dark {
                     Rgba::new(0xFF, 0xFF, 0xFF, 24)
                 } else {
@@ -1115,6 +1043,11 @@ mod win {
                     ptr::null(),
                 )
             };
+            if !hwnd.is_null() {
+                unsafe {
+                    let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                }
+            }
             self.tip_hwnd = hwnd;
             hwnd
         }
@@ -1180,7 +1113,6 @@ mod win {
             let by1 = (pad_top + th) as f32;
             let radius = TOOLTIP_RADIUS_LOGICAL * scale;
 
-            // 柔和外投影
             draw_soft_shadow(
                 &mut buf,
                 w,
@@ -1277,14 +1209,14 @@ mod win {
                 let hit = hit_test_cancel(cd, lx, ly);
                 if hit != self.cancel_hovered {
                     self.cancel_hovered = hit;
-                    self.render_bar(false);
+                    self.render_bar(false, false);
                 }
                 self.hide_tooltip_only();
             } else {
                 let next_hover = hit_test_chip(&self.chips, lx, ly);
                 if next_hover != self.hovered_chip {
                     self.hovered_chip = next_hover;
-                    self.render_bar(false);
+                    self.render_bar(false, false);
                     self.sync_tooltip_for_hover();
                 }
             }
@@ -1296,7 +1228,7 @@ mod win {
             self.hovered_chip = None;
             self.cancel_hovered = false;
             if changed {
-                self.render_bar(false);
+                self.render_bar(false, false);
             }
             self.hide_tooltip_only();
         }
@@ -1317,7 +1249,7 @@ mod win {
                 unsafe {
                     SetCapture(self.bar_hwnd);
                 }
-                self.render_bar(false);
+                self.render_bar(false, false);
             }
         }
 
@@ -1340,7 +1272,7 @@ mod win {
             } else {
                 false
             };
-            self.render_bar(false);
+            self.render_bar(false, false);
             trigger
         }
 
@@ -1441,7 +1373,7 @@ mod win {
                 if let Ok(mut st) = cell.try_borrow_mut() {
                     if st.cancel_pressed {
                         st.cancel_pressed = false;
-                        st.render_bar(false);
+                        st.render_bar(false, false);
                     }
                 }
                 return 0;
@@ -1516,10 +1448,146 @@ mod win {
                 hIconSm: ptr::null_mut(),
             };
             let _ = RegisterClassExW(&tip_wc);
+
+            let host_cls_name = to_wide_null(HOST_CLASS_NAME);
+            let host_wc = WNDCLASSEXW {
+                cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfnWndProc: Some(host_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinst,
+                hIcon: ptr::null_mut(),
+                hCursor: ptr::null_mut(),
+                hbrBackground: ptr::null_mut(),
+                lpszMenuName: ptr::null(),
+                lpszClassName: host_cls_name.as_ptr(),
+                hIconSm: ptr::null_mut(),
+            };
+            let _ = RegisterClassExW(&host_wc);
+
+            let tb_msg_name = to_wide_null("TaskbarCreated");
+            let tb_msg = RegisterWindowMessageW(tb_msg_name.as_ptr());
+            WM_TASKBAR_CREATED.store(tb_msg, Ordering::Relaxed);
         });
     }
 
-    /// 纯 Win32 原生分层顶栏悬浮窗 + 悬停气泡控制器（零 Slint 窗口依赖）
+    struct HostCallbacks {
+        on_timer: Box<dyn Fn()>,
+        on_taskbar_created: Box<dyn Fn()>,
+    }
+
+    unsafe extern "system" fn host_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_NCDESTROY {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let user_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HostCallbacks;
+        if !user_ptr.is_null() {
+            let cbs = &*user_ptr;
+            if msg == WM_TIMER && wparam == HOST_TIMER_ID {
+                (cbs.on_timer)();
+                return 0;
+            }
+            let tb_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+            if tb_msg != 0 && msg == tb_msg {
+                (cbs.on_taskbar_created)();
+                return 0;
+            }
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    /// 常驻隐形顶层消息宿主：
+    /// 1. 接收 Windows 资源管理器重启后的 `TaskbarCreated` 广播以自动重建托盘图标；
+    /// 2. 提供原生 `SetTimer` / `KillTimer`（`WM_TIMER`），在主窗口进入系统模态拖动循环期间仍持续驱动顶栏浮窗不冻结。
+    pub struct NativeMessageHost {
+        hwnd: HWND,
+        timer_active: bool,
+        _callbacks: Rc<HostCallbacks>,
+    }
+
+    impl NativeMessageHost {
+        pub fn new(
+            on_timer: impl Fn() + 'static,
+            on_taskbar_created: impl Fn() + 'static,
+        ) -> Option<Self> {
+            ensure_window_classes_registered();
+            let hinst = unsafe { GetModuleHandleW(ptr::null()) } as HINSTANCE;
+            let cls = to_wide_null(HOST_CLASS_NAME);
+            let title = to_wide_null("");
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    cls.as_ptr(),
+                    title.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    hinst,
+                    ptr::null(),
+                )
+            };
+            if hwnd.is_null() {
+                return None;
+            }
+            let callbacks = Rc::new(HostCallbacks {
+                on_timer: Box::new(on_timer),
+                on_taskbar_created: Box::new(on_taskbar_created),
+            });
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::as_ptr(&callbacks) as isize);
+            }
+            Some(Self {
+                hwnd,
+                timer_active: false,
+                _callbacks: callbacks,
+            })
+        }
+
+        pub fn start_timer(&mut self, interval_ms: u32) {
+            if self.timer_active || self.hwnd.is_null() {
+                return;
+            }
+            let ok = unsafe { SetTimer(self.hwnd, HOST_TIMER_ID, interval_ms.max(16), None) != 0 };
+            if ok {
+                self.timer_active = true;
+            }
+        }
+
+        pub fn stop_timer(&mut self) {
+            if !self.timer_active || self.hwnd.is_null() {
+                return;
+            }
+            unsafe {
+                let _ = KillTimer(self.hwnd, HOST_TIMER_ID);
+            }
+            self.timer_active = false;
+        }
+    }
+
+    impl Drop for NativeMessageHost {
+        fn drop(&mut self) {
+            self.stop_timer();
+            if !self.hwnd.is_null() {
+                unsafe {
+                    SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                    DestroyWindow(self.hwnd);
+                }
+                self.hwnd = ptr::null_mut();
+            }
+        }
+    }
+
     pub struct NativeFloatingOverlay {
         inner: Rc<RefCell<OverlayInner>>,
     }
@@ -1552,10 +1620,13 @@ mod win {
             if bar_hwnd.is_null() {
                 return Err("CreateWindowExW 创建原生顶栏悬浮窗失败".to_string());
             }
+            let excluded_from_capture =
+                unsafe { SetWindowDisplayAffinity(bar_hwnd, WDA_EXCLUDEFROMCAPTURE) != 0 };
 
             let inner = Rc::new(RefCell::new(OverlayInner {
                 bar_hwnd,
                 tip_hwnd: ptr::null_mut(),
+                excluded_from_capture,
                 fonts: FontPair::new(96),
                 state: FloatingBarViewState::default(),
                 anchor: None,
@@ -1591,35 +1662,55 @@ mod win {
             (!h.is_null()).then_some(h as isize)
         }
 
-        /// 按目标 DPI 精准测算 `0..=3` 四级窄空间自适应形态的逻辑宽度
+        pub fn is_excluded_from_capture(&self) -> bool {
+            self.inner.borrow().excluded_from_capture
+        }
+
+        /// 按目标 DPI 测算紧凑等级 `0..=3` 对应的逻辑宽度（单次获取 DC 批量测量后即刻释放）
         pub fn measure_tier_widths(&self, state: &FloatingBarViewState, dpi: u32) -> [f64; 4] {
             let mut inner = self.inner.borrow_mut();
             let norm_dpi = dpi.max(96);
             inner.fonts.ensure_dpi(norm_dpi);
             let hfont = inner.fonts.regular;
-            let mut widths = [0.0f64; 4];
-            for (lvl, slot) in widths.iter_mut().enumerate() {
-                let (_, total_w) = layout_metric_chips(state, lvl as u8, |s| {
-                    measure_text_logical_px(hfont, norm_dpi, s)
-                });
-                *slot = total_w.ceil() as f64;
-            }
-            widths
+            with_text_measurer(hfont, norm_dpi, |measure| {
+                let w_compact = measure(&state.compact_count_text);
+                let w_ctx = measure(&state.context_pct_text);
+                let w_cache = measure(&state.cache_countdown_text);
+                let w_tps = measure(&state.tps_text);
+                let mut widths = [0.0f64; 4];
+                for (lvl, slot) in widths.iter_mut().enumerate() {
+                    let (_, total_w) = layout_metric_chips(state, lvl as u8, |s| {
+                        if ptr::eq(s, state.compact_count_text.as_str()) {
+                            w_compact
+                        } else if ptr::eq(s, state.context_pct_text.as_str()) {
+                            w_ctx
+                        } else if ptr::eq(s, state.cache_countdown_text.as_str()) {
+                            w_cache
+                        } else if ptr::eq(s, state.tps_text.as_str()) {
+                            w_tps
+                        } else {
+                            measure(s)
+                        }
+                    });
+                    *slot = total_w.ceil() as f64;
+                }
+                widths
+            })
         }
 
-        /// 按目标 DPI 精准测算自动切号 10 秒倒计时胶囊总逻辑宽度
+        /// 按目标 DPI 测算倒计时胶囊总逻辑宽度
         pub fn measure_countdown_width(&self, countdown_text: &str, dpi: u32) -> f64 {
             let mut inner = self.inner.borrow_mut();
             let norm_dpi = dpi.max(96);
             inner.fonts.ensure_dpi(norm_dpi);
             let hfont = inner.fonts.semibold;
-            let layout = layout_countdown_bar(countdown_text, |s| {
-                measure_text_logical_px(hfont, norm_dpi, s)
+            let layout = with_text_measurer(hfont, norm_dpi, |m| {
+                layout_countdown_bar(countdown_text, |s| m(s))
             });
             layout.total_width.ceil() as f64
         }
 
-        /// 同步数据、渲染（仅内容/尺寸/状态变化时）并原子贴靠显示
+        /// 同步状态并贴靠显示；仅在内容、尺寸、DPI 或悬停态变化时重绘，纯位置跟随仅移动窗口
         pub fn sync_and_place(&mut self, state: &FloatingBarViewState, anchor: AnchorPlacement) {
             let mut inner = self.inner.borrow_mut();
             let anchor_moved = inner.anchor != Some(anchor);
@@ -1632,13 +1723,13 @@ mod win {
                 inner.hovered_chip = None;
                 inner.hide_tooltip_only();
             }
-            inner.render_bar(need_force);
+            inner.render_bar(need_force, anchor_moved);
             if anchor_moved && inner.tip_visible {
                 inner.sync_tooltip_for_hover();
             }
         }
 
-        /// 仅在已显示状态下增量更新内容（用于数据异步到达时的即时刷新）
+        /// 更新视图状态；仅在当前可见时立即重绘
         pub fn update_state_if_visible(&mut self, state: &FloatingBarViewState) {
             let mut inner = self.inner.borrow_mut();
             if !inner.visible || inner.anchor.is_none() {
@@ -1652,7 +1743,7 @@ mod win {
                 inner.hovered_chip = None;
                 inner.hide_tooltip_only();
             }
-            inner.render_bar(false);
+            inner.render_bar(false, false);
             if inner.tip_visible {
                 inner.sync_tooltip_for_hover();
             }
@@ -1726,6 +1817,10 @@ mod win {
             None
         }
 
+        pub fn is_excluded_from_capture(&self) -> bool {
+            false
+        }
+
         pub fn measure_tier_widths(&self, state: &FloatingBarViewState, _dpi: u32) -> [f64; 4] {
             let mut widths = [0.0f64; 4];
             for (lvl, slot) in widths.iter_mut().enumerate() {
@@ -1749,9 +1844,22 @@ mod win {
         pub fn hide_tooltip(&mut self) {}
         pub fn hide_bar_and_tooltip(&mut self) {}
     }
+
+    pub struct NativeMessageHost;
+
+    impl NativeMessageHost {
+        pub fn new(
+            _on_timer: impl Fn() + 'static,
+            _on_taskbar_created: impl Fn() + 'static,
+        ) -> Option<Self> {
+            None
+        }
+        pub fn start_timer(&mut self, _interval_ms: u32) {}
+        pub fn stop_timer(&mut self) {}
+    }
 }
 
-pub use win::NativeFloatingOverlay;
+pub use win::{NativeFloatingOverlay, NativeMessageHost};
 
 #[cfg(test)]
 mod tests {
@@ -1843,7 +1951,6 @@ mod tests {
         assert_eq!(c3.len(), 1);
         assert!(w0 > w1 && w1 > w2 && w2 > w3);
 
-        // 验证各胶囊命中与间隙未命中
         assert_eq!(hit_test_chip(&c0, c0[0].x + 5.0, 13.0), Some(0));
         assert_eq!(hit_test_chip(&c0, c0[2].x + 5.0, 13.0), Some(2));
         let gap_x = c0[0].x + c0[0].width + 2.0;

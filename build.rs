@@ -1,6 +1,7 @@
 use std::path::Path;
 
 fn emit_rerun_recursive(dir: &Path) {
+    println!("cargo:rerun-if-changed={}", dir.display());
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -14,6 +15,7 @@ fn emit_rerun_recursive(dir: &Path) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     emit_rerun_recursive(Path::new("ui"));
     emit_rerun_recursive(Path::new("assets"));
 
@@ -25,7 +27,7 @@ fn main() {
     #[cfg(target_os = "windows")]
     {
         let mut res = winresource::WindowsResource::new();
-        res.set_icon("assets/icon.ico");
+        res.set_icon_with_id("assets/icon.ico", "1");
         res.set("ProductName", "AgyKit");
         res.set("FileDescription", "AgyKit - Antigravity 账号管理与顶栏状态助手");
         res.compile().expect("嵌入 Windows 图标资源失败");

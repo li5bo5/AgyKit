@@ -1,8 +1,3 @@
-//! 全局应用事件总线（核心业务引擎与 UI 壳之间的唯一解耦接缝）
-//!
-//! 内置启动早期事件缓冲队列：在主线程注册处理器前到达的管道/后台事件会暂存，
-//! 待注册完成后立刻按顺序冲刷，避免启动竞态丢事件。
-
 use crate::modules::antigravity_capsule::{
     AutoSwitchCountdownSnapshot, CapsuleRuntimeStatus, FloatingBarSnapshot,
 };
@@ -10,23 +5,21 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Debug, Clone)]
 pub enum AppEvent {
-    /// 账号列表、当前账号或额度已变更，通知界面增量刷新
     AccountsChanged,
-    /// Token 用量本地账本已同步更新（仅当主窗口位于「用量统计」页时触发刷新）
     TokenUsageUpdated,
-    /// 后台本地服务状态或客户端运行态更新（直接携带后台采集结果，主线程零重复扫描）
     CapsuleStatusChanged(CapsuleRuntimeStatus),
-    /// 顶栏悬浮窗实时指标更新（压缩次数、上下文%、Token 速率、当前账号缩写与类别）
     FloatingBarUpdated(FloatingBarSnapshot),
-    /// 自动切号 10 秒浮窗倒计时状态变更（Some 为倒计时进行中，None 为结束或已取消）
+    SwitchProgressChanged {
+        account_id: String,
+        stage_text: String,
+    },
+    /// `Some` 表示自动切号倒计时进行中，`None` 表示已结束或已取消
     AutoSwitchCountdownChanged(Option<AutoSwitchCountdownSnapshot>),
-    /// Windows 系统深浅色主题发生变化
+    /// Explorer 重启导致任务栏重建，通知重建系统托盘图标
+    TaskbarRecreated,
     SystemThemeChanged,
-    /// 唤醒并聚焦主窗口（来自托盘左键、顶栏悬浮窗双击或单实例二次启动）
     ShowMainWindow,
-    /// 收到跟随启动 Antigravity 指令
     LaunchAntigravity,
-    /// 请求彻底退出程序
     QuitRequested,
 }
 
@@ -48,7 +41,7 @@ fn bus() -> &'static Mutex<EventBusState> {
     })
 }
 
-/// 注册唯一主事件处理器，并立即冲刷注册前缓存的早期事件
+/// 注册主事件处理器，并按序冲刷注册前缓存的启动早期事件
 pub fn register_event_handler(handler: EventHandler) {
     let buffered = if let Ok(mut guard) = bus().lock() {
         guard.handler = Some(handler.clone());
@@ -69,7 +62,7 @@ fn is_command_event(event: &AppEvent) -> bool {
     )
 }
 
-/// 广播应用事件（注册处理器前暂存缓冲，防止启动阶段丢事件）
+/// 广播事件；处理器未注册前暂存至早期队列（上限 64，满时优先淘汰非指令事件以保留用户指令）
 pub fn emit(event: AppEvent) {
     let handler = match bus().lock() {
         Ok(mut guard) => {
@@ -79,7 +72,7 @@ pub fn emit(event: AppEvent) {
                 if guard.pending.len() < 64 {
                     guard.pending.push(event);
                 } else {
-                    eprintln!("[EventBus] 启动早期事件缓冲已满(64)");
+                    crate::modules::logger::log_warn("[EventBus] 启动早期事件缓冲已满(64)");
                     if is_command_event(&event) {
                         if let Some(pos) = guard.pending.iter().position(|e| !is_command_event(e)) {
                             guard.pending.remove(pos);

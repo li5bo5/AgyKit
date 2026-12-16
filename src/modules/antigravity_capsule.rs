@@ -1,16 +1,9 @@
-//! Antigravity 免 CDP 2B 本机直连遥测与顶栏悬浮窗数据引擎
-//!
-//! - 2B 免 CDP 直连：通过匹配存活 `language_server.exe` PID 读取 `%USERPROFILE%\.gemini\antigravity\daemon\hub_<port>.json`，
-//!   直连本机 `127.0.0.1:<httpPort>` 只读拉取实时配额（`RetrieveUserQuotaSummary`）、认证态（`GetAuthStatus`）与会话列表（`ListConversations`）；
-//! - 纯只读 SQLite 会话指标：强制 `SQLITE_OPEN_READ_ONLY` + `.db`/`.db-wal` 指纹缓存计算压缩次数、上下文占用%与 Token 速率；
-//! - 彻底零 CDP 调试端口、零 `globalThis.fetch` 劫持、零官方页面 DOM 注入、不动任何官方按钮。
-
 use crate::events::{self, AppEvent};
 use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -20,30 +13,36 @@ use tokio::sync::Notify;
 pub struct CapsuleRuntimeStatus {
     pub antigravity_running: bool,
     pub hub_connected: bool,
+    pub auto_rotate_tripped: bool,
 }
 
-/// 顶栏 5 项原生跟随悬浮窗实时展示快照（纯当前对话 4 项核心指标）
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FloatingBarSnapshot {
     pub compact_count: u32,
     pub context_pct_text: String,
-    /// 当前活跃对话最近一次有效模型回复的 Unix 秒级时间戳（None 表示尚无缓存）
+    /// 当前活跃对话最近一次有效模型回复的 Unix 秒级时间戳（`None` 表示尚无缓存）
     pub cache_updated_epoch_sec: Option<u64>,
     pub tps_text: String,
 }
 
-/// 自动切号 10 秒倒计时状态快照（驱动顶栏悬浮窗倒计时提示与「取消」按钮）
+impl Default for FloatingBarSnapshot {
+    fn default() -> Self {
+        Self {
+            compact_count: 0,
+            context_pct_text: "0%".to_string(),
+            cache_updated_epoch_sec: None,
+            tps_text: "0 tok/s".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoSwitchCountdownSnapshot {
-    /// 剩余秒数（10..=1）
     pub remaining_secs: u8,
-    /// 目标账号脱敏短名与标签（如 `bl**60 Pro`）
     pub target_display: String,
-    /// 触发自动切号的耗尽模型组（如 `Gemini`、`Claude`）
     pub exhausted_group: String,
 }
 
-/// 供原生登录捕获与本机导入直接消费的 2B 本地活跃账号实时快照（零 Google 云端请求）
 #[derive(Debug, Clone, Default)]
 pub struct LocalLiveAccountSnapshot {
     pub email: Option<String>,
@@ -112,6 +111,7 @@ struct AutoRotateState {
     last_attempt: Option<Instant>,
     consecutive_failures: u32,
     tripped: bool,
+    tripped_at: Option<Instant>,
     last_no_candidate_key: Option<(String, String)>,
     pending_token: Option<(u64, Arc<AtomicBool>)>,
     next_seq: u64,
@@ -119,7 +119,6 @@ struct AutoRotateState {
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-static NATIVE_LOGIN_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static FORCE_QUOTA_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static RUNTIME_STATE: OnceLock<Mutex<ServiceRuntimeState>> = OnceLock::new();
 static WAKE_NOTIFY: OnceLock<Notify> = OnceLock::new();
@@ -140,9 +139,11 @@ const LS_QUOTA_SYNC_INTERVAL: Duration = Duration::from_secs(3);
 const LS_QUOTA_IDLE_BACKOFF_INTERVAL: Duration = Duration::from_secs(20);
 const LS_QUOTA_UNALIGNED_BACKOFF_INTERVAL: Duration = Duration::from_secs(12);
 const AUTO_ROTATE_COOLDOWN: Duration = Duration::from_secs(60);
+const AUTO_ROTATE_HALF_OPEN_PROBE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const AUTO_ROTATE_COUNTDOWN_SECS: u8 = 10;
 const HUB_RPC_DEFAULT_TIMEOUT: Duration = Duration::from_secs(3);
 const HUB_RPC_FORCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(8);
+const HUB_RPC_SWITCH_FLUSH_FORCE_TIMEOUT: Duration = Duration::from_secs(3);
 const MANUAL_FORCE_REFRESH_SYNC_WAIT: Duration = Duration::from_secs(5);
 
 struct ForceRefreshGuard;
@@ -184,8 +185,7 @@ fn auto_rotate_cancel_notify() -> &'static Notify {
     AUTO_ROTATE_CANCEL_NOTIFY.get_or_init(Notify::new)
 }
 
-/// 将账号名称或邮箱前缀统一缩写为「前 2 个字符 + ** + 后 2 个字符」（仅用于顶栏悬浮窗统一显示宽度）
-pub fn format_masked_account_name(email_or_name: &str) -> String {
+fn format_masked_account_name(email_or_name: &str) -> String {
     let raw = email_or_name.trim();
     if raw.is_empty() {
         return "--".to_string();
@@ -208,17 +208,7 @@ pub fn format_masked_account_name(email_or_name: &str) -> String {
     }
 }
 
-pub fn set_native_login_capture_active(active: bool) {
-    NATIVE_LOGIN_CAPTURE_ACTIVE.store(active, Ordering::SeqCst);
-    if active {
-        abort_pending_auto_rotate_silent();
-    } else {
-        invalidate_ls_quota_cache();
-        wake_capsule_now();
-    }
-}
-
-/// 用户点击顶栏悬浮窗「取消」按钮：立即中止本次自动切号倒计时并进入 60s 冷却
+/// 用户主动取消倒计时并写入冷却时间，避免立即重新触发自动切号
 pub fn cancel_pending_auto_rotate_by_user() {
     let cancelled = if let Ok(mut st) = AUTO_ROTATE_STATE
         .get_or_init(|| Mutex::new(AutoRotateState::default()))
@@ -243,7 +233,7 @@ pub fn cancel_pending_auto_rotate_by_user() {
     }
 }
 
-/// 静默中止进行中的自动切号倒计时（如用户手动切号、关闭自动切号、进入原生登录或退出程序，不计入失败冷却）
+/// 静默中止进行中的倒计时（手动切号、关闭策略、原生登录或退出时调用，不写入冷却时间）
 pub fn abort_pending_auto_rotate_silent() {
     let aborted = if let Ok(mut st) = AUTO_ROTATE_STATE
         .get_or_init(|| Mutex::new(AutoRotateState::default()))
@@ -264,6 +254,28 @@ pub fn abort_pending_auto_rotate_silent() {
     }
 }
 
+/// 返回 `(allowed, is_half_open_probe)`：熔断满 15 分钟后允许一次半开自愈试探
+fn can_auto_rotate_attempt(
+    tripped: bool,
+    tripped_at: Option<Instant>,
+    now: Instant,
+) -> (bool, bool) {
+    if !tripped {
+        return (true, false);
+    }
+    let ready_for_probe = tripped_at
+        .is_some_and(|t| now.saturating_duration_since(t) >= AUTO_ROTATE_HALF_OPEN_PROBE_INTERVAL);
+    (ready_for_probe, ready_for_probe)
+}
+
+fn is_auto_rotate_tripped() -> bool {
+    AUTO_ROTATE_STATE
+        .get_or_init(|| Mutex::new(AutoRotateState::default()))
+        .lock()
+        .map(|st| st.tripped)
+        .unwrap_or(false)
+}
+
 pub fn reset_auto_rotate_circuit_breaker() {
     if let Ok(mut st) = AUTO_ROTATE_STATE
         .get_or_init(|| Mutex::new(AutoRotateState::default()))
@@ -271,6 +283,7 @@ pub fn reset_auto_rotate_circuit_breaker() {
     {
         st.consecutive_failures = 0;
         st.tripped = false;
+        st.tripped_at = None;
         st.last_no_candidate_key = None;
     }
 }
@@ -293,8 +306,6 @@ pub fn invalidate_ls_quota_cache() {
     }
 }
 
-/// 由 120ms 顶栏控制器实时推送当前前台 Antigravity 窗口句柄、标题与分栏锚定态；
-/// 发生变化时立即唤醒胶囊协程以毫秒级切换当前对话指标。
 pub fn update_foreground_window_context(hwnd: isize, window_title: String, split_anchored: bool) {
     let lock = FOREGROUND_WIN_CTX.get_or_init(|| Mutex::new(None));
     let changed = match lock.lock() {
@@ -351,24 +362,14 @@ pub fn get_verified_ls_email_public() -> Option<String> {
 
 pub fn get_latest_floating_bar_snapshot() -> FloatingBarSnapshot {
     LAST_FLOATING_SNAP
-        .get_or_init(|| Mutex::new(default_floating_bar_snapshot()))
+        .get_or_init(|| Mutex::new(FloatingBarSnapshot::default()))
         .lock()
         .ok()
         .map(|g| g.clone())
-        .unwrap_or_else(default_floating_bar_snapshot)
+        .unwrap_or_default()
 }
 
-fn default_floating_bar_snapshot() -> FloatingBarSnapshot {
-    FloatingBarSnapshot {
-        compact_count: 0,
-        context_pct_text: "0%".to_string(),
-        cache_updated_epoch_sec: None,
-        tps_text: "0 tok/s".to_string(),
-    }
-}
-
-/// 统一格式化三维运行状态（供 Telegram 控制面使用）
-pub fn format_status_summary(
+fn format_status_summary(
     agy_process_running: bool,
     hub_connected: bool,
     current_email: Option<&str>,
@@ -393,17 +394,16 @@ pub fn format_status_summary(
     )
 }
 
-/// 采集当前三维运行状态（2B 免 CDP 直连检测）
 pub fn collect_status_summary() -> String {
-    let agy_process_running = crate::modules::process::is_antigravity_running();
-    let hub_connected =
-        get_runtime_status().hub_connected || discover_active_hub_daemon().is_some();
+    let status = get_runtime_status();
+    let hub_connected = status.antigravity_running
+        && (status.hub_connected || discover_active_hub_daemon().is_some());
     let current_email = crate::modules::get_current_account()
         .ok()
         .flatten()
         .map(|a| a.email);
     format_status_summary(
-        agy_process_running,
+        status.antigravity_running,
         hub_connected,
         current_email.as_deref(),
     )
@@ -424,6 +424,7 @@ pub fn get_runtime_status() -> CapsuleRuntimeStatus {
     CapsuleRuntimeStatus {
         antigravity_running: running,
         hub_connected: running && hub_connected,
+        auto_rotate_tripped: is_auto_rotate_tripped(),
     }
 }
 
@@ -439,8 +440,6 @@ pub fn start_capsule_service() {
         return;
     }
     STOP_REQUESTED.store(false, Ordering::SeqCst);
-
-    // 复用全局唯一 Tokio 运行时，避免重复维护第二套线程与 Reactor 驱动
     crate::service::spawn(service_main_loop());
 }
 
@@ -449,8 +448,6 @@ pub fn shutdown_capsule_sync() {
     abort_pending_auto_rotate_silent();
     wake_capsule_now();
 }
-
-// ======================= 2B 本机 daemon/hub_<port>.json 发现与直连 =======================
 
 fn parse_hub_daemon_json(raw: &str) -> Option<HubDaemonInfo> {
     let parsed: HubDaemonInfo = serde_json::from_str(raw.trim()).ok()?;
@@ -475,16 +472,12 @@ fn select_matching_hub_daemon(
         .map(|(_, info)| info)
 }
 
-/// 扫描 `%USERPROFILE%\.gemini\antigravity\daemon\hub_*.json`，精准匹配当前存活的 `language_server.exe` PID
 fn discover_active_hub_daemon() -> Option<HubDaemonInfo> {
     let active_pids = crate::modules::process::collect_antigravity_language_server_pids();
     if active_pids.is_empty() {
         return None;
     }
-    let daemon_dir = dirs::home_dir()?
-        .join(".gemini")
-        .join("antigravity")
-        .join("daemon");
+    let daemon_dir = crate::modules::antigravity_paths::daemon_dir()?;
     let entries = fs::read_dir(&daemon_dir).ok()?;
 
     let mut candidates = Vec::new();
@@ -552,41 +545,63 @@ async fn call_hub_rpc(
     call_hub_rpc_with_timeout(hub, method_path, body, HUB_RPC_DEFAULT_TIMEOUT).await
 }
 
-async fn fetch_hub_quota_summary_bundle(
+async fn fetch_hub_quota_summary_bundle_with_timeout(
     hub: &HubDaemonInfo,
     force_refresh: bool,
+    force_timeout: Duration,
 ) -> Option<serde_json::Value> {
-    let (quota_body, quota_timeout) = if force_refresh {
-        (
-            serde_json::json!({ "forceRefresh": true }),
-            HUB_RPC_FORCE_REFRESH_TIMEOUT,
-        )
-    } else {
-        (serde_json::json!({}), HUB_RPC_DEFAULT_TIMEOUT)
-    };
-    let (q_res, auth_res, user_res, local_res) = tokio::join!(
-        call_hub_rpc_with_timeout(
+    let (q_res, auth_res, user_res, local_res) = if force_refresh {
+        // 强刷先等待 RetrieveUserQuotaSummary 完成，再读取 GetUserStatus 等本地状态，避免并发读到强刷前旧缓存
+        let q_res = call_hub_rpc_with_timeout(
             hub,
             "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
-            quota_body,
-            quota_timeout,
-        ),
-        call_hub_rpc(
-            hub,
-            "/exa.language_server_pb.LanguageServerService/GetAuthStatus",
-            serde_json::json!({})
-        ),
-        call_hub_rpc(
-            hub,
-            "/exa.language_server_pb.LanguageServerService/GetUserStatus",
-            serde_json::json!({})
-        ),
-        call_hub_rpc(
-            hub,
-            "/exa.language_server_pb.LanguageServerService/GetLocalUserInfo",
-            serde_json::json!({})
-        ),
-    );
+            serde_json::json!({ "forceRefresh": true }),
+            force_timeout,
+        )
+        .await;
+        let (auth_res, user_res, local_res) = tokio::join!(
+            call_hub_rpc(
+                hub,
+                "/exa.language_server_pb.LanguageServerService/GetAuthStatus",
+                serde_json::json!({})
+            ),
+            call_hub_rpc(
+                hub,
+                "/exa.language_server_pb.LanguageServerService/GetUserStatus",
+                serde_json::json!({})
+            ),
+            call_hub_rpc(
+                hub,
+                "/exa.language_server_pb.LanguageServerService/GetLocalUserInfo",
+                serde_json::json!({})
+            ),
+        );
+        (q_res, auth_res, user_res, local_res)
+    } else {
+        tokio::join!(
+            call_hub_rpc_with_timeout(
+                hub,
+                "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
+                serde_json::json!({}),
+                HUB_RPC_DEFAULT_TIMEOUT,
+            ),
+            call_hub_rpc(
+                hub,
+                "/exa.language_server_pb.LanguageServerService/GetAuthStatus",
+                serde_json::json!({})
+            ),
+            call_hub_rpc(
+                hub,
+                "/exa.language_server_pb.LanguageServerService/GetUserStatus",
+                serde_json::json!({})
+            ),
+            call_hub_rpc(
+                hub,
+                "/exa.language_server_pb.LanguageServerService/GetLocalUserInfo",
+                serde_json::json!({})
+            ),
+        )
+    };
     let quota_status = q_res.as_ref().map(|(s, _)| *s).unwrap_or(0);
     if quota_status == 0 && auth_res.is_none() {
         return None;
@@ -598,6 +613,14 @@ async fn fetch_hub_quota_summary_bundle(
         "userStatus": user_res.and_then(|(s, v)| (s == 200).then_some(v)),
         "localUserInfo": local_res.and_then(|(s, v)| (s == 200).then_some(v)),
     }))
+}
+
+async fn fetch_hub_quota_summary_bundle(
+    hub: &HubDaemonInfo,
+    force_refresh: bool,
+) -> Option<serde_json::Value> {
+    fetch_hub_quota_summary_bundle_with_timeout(hub, force_refresh, HUB_RPC_FORCE_REFRESH_TIMEOUT)
+        .await
 }
 
 async fn fetch_latest_active_conversation_id_via_hub(hub: &HubDaemonInfo) -> Option<String> {
@@ -620,14 +643,12 @@ async fn fetch_latest_active_conversation_id_via_hub(hub: &HubDaemonInfo) -> Opt
         .map(str::to_owned)
 }
 
-// ======================= 精简 Protobuf 解码（用于只读本地 gen_metadata） =======================
-
-pub(crate) enum PbVal<'a> {
+enum PbVal<'a> {
     Varint(u64),
     Bytes(&'a [u8]),
 }
 
-pub(crate) fn parse_pb_map(buf: &[u8]) -> HashMap<u32, Vec<PbVal<'_>>> {
+fn parse_pb_map(buf: &[u8]) -> HashMap<u32, Vec<PbVal<'_>>> {
     let mut fields: HashMap<u32, Vec<PbVal<'_>>> = HashMap::new();
     let mut i = 0usize;
     while i < buf.len() {
@@ -691,42 +712,19 @@ pub(crate) fn parse_pb_map(buf: &[u8]) -> HashMap<u32, Vec<PbVal<'_>>> {
     fields
 }
 
-pub(crate) fn pb_first_varint(map: &HashMap<u32, Vec<PbVal<'_>>>, key: u32) -> Option<u64> {
+fn pb_first_varint(map: &HashMap<u32, Vec<PbVal<'_>>>, key: u32) -> Option<u64> {
     map.get(&key)?.iter().find_map(|v| match v {
         PbVal::Varint(n) => Some(*n),
         _ => None,
     })
 }
 
-pub(crate) fn pb_first_bytes<'a>(map: &'a HashMap<u32, Vec<PbVal<'a>>>, key: u32) -> Option<&'a [u8]> {
+fn pb_first_bytes<'a>(map: &'a HashMap<u32, Vec<PbVal<'a>>>, key: u32) -> Option<&'a [u8]> {
     map.get(&key)?.iter().find_map(|v| match v {
         PbVal::Bytes(b) => Some(*b),
         _ => None,
     })
 }
-
-pub(crate) fn parse_timestamp_sec(buf: &[u8]) -> f64 {
-    let m = parse_pb_map(buf);
-    let sec = pb_first_varint(&m, 1).unwrap_or(0) as f64;
-    let ns = pb_first_varint(&m, 2).unwrap_or(0) as f64;
-    if sec > 0.0 {
-        sec + ns / 1e9
-    } else {
-        0.0
-    }
-}
-
-fn parse_duration_sec(buf: &[u8]) -> Option<f64> {
-    let m = parse_pb_map(buf);
-    if !m.contains_key(&1) && !m.contains_key(&2) {
-        return None;
-    }
-    let sec = pb_first_varint(&m, 1).unwrap_or(0) as f64;
-    let ns = pb_first_varint(&m, 2).unwrap_or(0) as f64;
-    Some(sec + ns / 1e9)
-}
-
-// ======================= SQLite 会话库只读直读（压缩次数 / 上下文% / Token 速率） =======================
 
 struct ParsedGenRow {
     context_tokens: u64,
@@ -764,8 +762,8 @@ fn parse_gen_row(data: &[u8]) -> Option<ParsedGenRow> {
         }
     }
 
-    let ttft_sec = pb_first_bytes(&m1, 11).and_then(parse_duration_sec);
-    let stream_sec = pb_first_bytes(&m1, 12).and_then(parse_duration_sec);
+    let ttft_sec = pb_first_bytes(&m1, 11).and_then(crate::utils::protobuf::parse_duration_sec);
+    let stream_sec = pb_first_bytes(&m1, 12).and_then(crate::utils::protobuf::parse_duration_sec);
 
     Some(ParsedGenRow {
         context_tokens: uncached_in.saturating_add(cached_in),
@@ -777,43 +775,30 @@ fn parse_gen_row(data: &[u8]) -> Option<ParsedGenRow> {
 }
 
 fn parse_step15_speed_sample(meta_bytes: &[u8]) -> Option<(u64, f64)> {
-    let sm = parse_pb_map(meta_bytes);
-    let t1_sec = pb_first_bytes(&sm, 1).map(parse_timestamp_sec).unwrap_or(0.0);
-    let t7_sec = pb_first_bytes(&sm, 7).map(parse_timestamp_sec).unwrap_or(0.0);
-    if t1_sec <= 0.0 || t7_sec <= t1_sec {
+    let meta = crate::utils::protobuf::parse_planner_step_meta(meta_bytes);
+    if !meta.has_usage || meta.created_sec <= 0.0 || meta.finished_sec <= meta.created_sec {
         return None;
     }
-    let dt = t7_sec - t1_sec;
+    let dt = meta.finished_sec - meta.created_sec;
     if dt < 0.05 {
         return None;
     }
-    let usage_b = pb_first_bytes(&sm, 9)?;
-    let u = parse_pb_map(usage_b);
-    let th = pb_first_varint(&u, 9).unwrap_or(0);
-    let ou = pb_first_varint(&u, 10).unwrap_or(0);
-    let gen = if th + ou > 0 {
-        th + ou
-    } else {
-        pb_first_varint(&u, 3).unwrap_or(0)
-    };
+    let gen = meta.effective_gen_tokens();
     (gen > 0).then_some((gen, dt))
 }
 
-/// 解析 `step_type = 15` 元数据中有效模型回复对应的服务端缓存刷新秒级时间戳。
-/// 仅当本次调用实际消耗输入/缓存 Token（`uncached_in + cached_in > 0`）时才视为刷新缓存，
-/// 避免断网或额度耗尽报错的步骤误重置 5 分钟缓存倒计时。
+/// 提取 `step_type = 15` 有效模型回复的缓存刷新时间戳（优先完成时间 `t7`，回退创建时间 `t1`）。
+/// 仅当 `uncached_in + cached_in > 0` 时才视为刷新服务端缓存，避免断网或额度耗尽报错步骤误重置 5 分钟倒计时。
 fn parse_step15_cache_touch_sec(meta_bytes: &[u8]) -> Option<u64> {
-    let sm = parse_pb_map(meta_bytes);
-    let usage_b = pb_first_bytes(&sm, 9)?;
-    let u = parse_pb_map(usage_b);
-    let uncached_in = pb_first_varint(&u, 2).unwrap_or(0);
-    let cached_in = pb_first_varint(&u, 5).unwrap_or(0);
-    if uncached_in.saturating_add(cached_in) == 0 {
+    let meta = crate::utils::protobuf::parse_planner_step_meta(meta_bytes);
+    if !meta.has_usage || meta.uncached_in.saturating_add(meta.cached_in) == 0 {
         return None;
     }
-    let t1_sec = pb_first_bytes(&sm, 1).map(parse_timestamp_sec).unwrap_or(0.0);
-    let t7_sec = pb_first_bytes(&sm, 7).map(parse_timestamp_sec).unwrap_or(0.0);
-    let anchor = if t7_sec > 0.0 { t7_sec } else { t1_sec };
+    let anchor = if meta.finished_sec > 0.0 {
+        meta.finished_sec
+    } else {
+        meta.created_sec
+    };
     (anchor > 0.0).then_some(anchor.floor() as u64)
 }
 
@@ -843,42 +828,6 @@ fn aggregate_gen_rows_snapshot(
     snap
 }
 
-pub(crate) fn db_fingerprint(db_path: &Path) -> Option<String> {
-    let meta = fs::metadata(db_path).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let mut wal_str = "0:0".to_string();
-    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
-    if let Ok(wmeta) = fs::metadata(&wal_path) {
-        let wmtime = wmeta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        wal_str = format!("{}:{}", wmtime, wmeta.len());
-    }
-    Some(format!("{}:{}:{}", mtime, meta.len(), wal_str))
-}
-
-pub(crate) fn db_latest_mtime_sec(db_path: &Path) -> f64 {
-    let read_sec = |p: &Path| {
-        fs::metadata(p)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0)
-    };
-    let base = read_sec(db_path);
-    let wal = read_sec(&PathBuf::from(format!("{}-wal", db_path.display())));
-    base.max(wal)
-}
-
 fn resolve_conversation_db(conv_id: &str) -> Option<PathBuf> {
     if conv_id.is_empty()
         || !conv_id
@@ -887,15 +836,11 @@ fn resolve_conversation_db(conv_id: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    let candidate = dirs::home_dir()?
-        .join(".gemini")
-        .join("antigravity")
-        .join("conversations")
+    let candidate = crate::modules::antigravity_paths::conversations_dir()?
         .join(format!("{}.db", conv_id));
     candidate.is_file().then_some(candidate)
 }
 
-/// 从 `conversation_summaries.db` 按用户最近输入时间提取顶层活跃对话候选（排除子代理与后台无用户输入任务）
 fn query_latest_user_input_conversation_ids_from_conn(conn: &Connection) -> Vec<String> {
     let Ok(mut stmt) = conn.prepare(
         "SELECT conversation_id FROM conversation_summaries \
@@ -916,7 +861,7 @@ fn query_latest_user_input_conversation_ids_from_conn(conn: &Connection) -> Vec<
         .collect()
 }
 
-/// 纯函数：计算当前窗口任务的实时 Token 速率；未运行任务或新任务首字前统一归零
+/// 任务空闲，或新一轮用户输入后尚未产生新 `step_type = 15` 响应时归零，避免残留上一轮旧速率
 fn compute_live_task_tps(snap: &ConversationSnapshot, hint: &SummaryRunHint) -> f64 {
     let task_running = hint.is_running || snap.has_active_step;
     if !task_running {
@@ -955,7 +900,6 @@ enum WindowTitleMatchOutcome {
     Unknown,
 }
 
-/// 剥离 Electron 主进程可能附加在末尾的 WSL 徽标（如 `" (WSL: Ubuntu)"`）
 fn strip_optional_wsl_title_badge(raw_title: &str) -> &str {
     let trimmed = raw_title.trim();
     if trimmed.ends_with(')') {
@@ -1076,7 +1020,7 @@ fn query_top_level_summary_rows_from_conn(conn: &Connection) -> Vec<SummaryConvR
         .collect()
 }
 
-/// 按官方 Antigravity 窗口标题拼接与 25 UTF-16 字符整体截断规则（兼顾旧版分段截断）正向精准匹配当前任务会话
+/// 按官方窗口标题格式及 25 UTF-16 码元截断规则（兼容旧版仅截断对话名段）匹配活跃对话
 fn match_window_title_against_summary_rows(
     rows: &[SummaryConvRow],
     raw_win_title: &str,
@@ -1091,7 +1035,6 @@ fn match_window_title_against_summary_rows(
         return WindowTitleMatchOutcome::Blank;
     }
 
-    // 1. 精确正向匹配：先验证新版整体 25 UTF-16 截断与完整标题，同时兼容旧版仅截断对话名段
     for row in rows {
         let conv_title = row.title.trim();
         if conv_title.is_empty() {
@@ -1133,7 +1076,7 @@ fn match_window_title_against_summary_rows(
         }
     }
 
-    // 2. 命中已知工作区空白新对话页（如 `"AgyKit - Antigravity"` 或其 25 字符截断）→ 立即归零
+    // 命中已知工作区的空白新对话页（如 `"AgyKit - Antigravity"` 或其 25 码元截断），返回 Blank 归零
     for row in rows {
         for ws in &row.workspace_basenames {
             let blank_ws_doc = format!("{} - Antigravity", ws);
@@ -1145,7 +1088,7 @@ fn match_window_title_against_summary_rows(
         }
     }
 
-    // 3. 新建对话刚生成标题尚未落入 summary：若是标准 `"<conv> - <ws> - Antigravity"`，回退该工作区最新一条顶层对话
+    // 新建对话标题尚未写入 summary 时，按 `"<conv> - <ws> - Antigravity"` 回退到该工作区最新顶层对话
     if let Some((before_agy, _)) = win_title.rsplit_once(" - Antigravity") {
         if let Some((_conv_part, ws_part)) = before_agy.trim().rsplit_once(" - ") {
             let ws_trimmed = ws_part.trim();
@@ -1162,11 +1105,11 @@ fn match_window_title_against_summary_rows(
                 }
             }
         }
-        // 非对话页（如 `"Settings - Antigravity"` 或无历史记录的空白工作区页）直接归零
+        // 非对话页（如 `"Settings - Antigravity"`）或无历史记录的空白工作区页直接返回 Blank
         return WindowTitleMatchOutcome::Blank;
     }
 
-    // 4. 新版被整体截断为 `...` 但未匹配任何已落盘对话（例如全新无记录的长标题对话或设置页）→ 归零而不回退旧会话
+    // 整体截断以 `...` 结尾但未命中任何已落盘对话（如全新长标题对话或设置页），返回 Blank 而不回退旧会话
     if win_title.ends_with("...") {
         return WindowTitleMatchOutcome::Blank;
     }
@@ -1197,8 +1140,7 @@ fn collect_layout_node_cascade_ids(node: &serde_json::Value, out: &mut Vec<Strin
     }
 }
 
-/// 从 `app_storage.json` 的多对话分栏布局（`antigravity-multi-conversation-layout-v3-*`）中定位包含 `candidate_cid` 的分栏组，
-/// 并返回该分栏树最左侧主栏的 `cascadeId`（鼠标点击右侧分栏对话时保持锁定左侧主栏）。
+/// 从 `app_storage.json` 的分栏布局中定位所属分栏组并返回最左侧非 `_new` 主栏的 `cascadeId`（右侧分栏获焦时保持锁定左栏）
 fn resolve_leftmost_split_conversation_id_from_storage_json(
     app_storage_raw: &str,
     candidate_cid: Option<&str>,
@@ -1217,7 +1159,6 @@ fn resolve_leftmost_split_conversation_id_from_storage_json(
         (ids.len() >= 2).then_some(ids)
     };
 
-    // 1. 优先按官方活跃分栏组索引 `antigravity-multi-conversation-layout-v3-index` 查找
     let mut candidate_groups: Vec<Vec<String>> = Vec::new();
     if let Some(idx_str) = map
         .get("antigravity-multi-conversation-layout-v3-index")
@@ -1236,7 +1177,6 @@ fn resolve_leftmost_split_conversation_id_from_storage_json(
         }
     }
 
-    // 2. 兜底扫描其余 split 键
     if candidate_groups.is_empty() {
         for (k, v) in &map {
             if k.starts_with("antigravity-multi-conversation-layout-v3-")
@@ -1296,7 +1236,6 @@ fn read_cached_app_storage_json() -> Option<String> {
     Some(raw)
 }
 
-/// 综合前台窗口标题与分栏左栏规则实时定位当前应展示的对话 ID 及其运行态
 fn resolve_active_conversation_for_floating_bar_sync() -> ActiveConversationResolution {
     let ctx_opt = FOREGROUND_WIN_CTX
         .get_or_init(|| Mutex::new(None))
@@ -1308,12 +1247,9 @@ fn resolve_active_conversation_for_floating_bar_sync() -> ActiveConversationReso
         return ActiveConversationResolution::FallbackUnknownWindow;
     };
 
-    let summary_db = match dirs::home_dir() {
-        Some(h) => h
-            .join(".gemini")
-            .join("antigravity")
-            .join("conversation_summaries.db"),
-        None => return ActiveConversationResolution::FallbackUnknownWindow,
+    let Some(summary_db) = crate::modules::antigravity_paths::conversation_summaries_db_path()
+    else {
+        return ActiveConversationResolution::FallbackUnknownWindow;
     };
     if !summary_db.is_file() {
         return ActiveConversationResolution::FallbackUnknownWindow;
@@ -1390,13 +1326,9 @@ fn resolve_active_conversation_for_floating_bar_sync() -> ActiveConversationReso
     }
 }
 
-/// 按对话 ID 只读查询 `conversation_summaries.db` 的实时运行态提示（用于无窗口标题回退分支）
 fn query_summary_run_hint_sync(conv_id: &str) -> SummaryRunHint {
-    let Some(summary_db) = dirs::home_dir().map(|h| {
-        h.join(".gemini")
-            .join("antigravity")
-            .join("conversation_summaries.db")
-    }) else {
+    let Some(summary_db) = crate::modules::antigravity_paths::conversation_summaries_db_path()
+    else {
         return SummaryRunHint::default();
     };
     if !summary_db.is_file() {
@@ -1427,16 +1359,13 @@ fn query_summary_run_hint_sync(conv_id: &str) -> SummaryRunHint {
     .unwrap_or_default()
 }
 
-/// 只读定位用户最近发过消息的顶层对话 ID（受 `.db`/`.db-wal` 指纹缓存保护，彻底杜绝后台并行任务抢占顶栏）
+/// 按最近用户输入时间定位顶层对话，避免后台任务或子代理持续写库时抢占顶栏
 fn find_latest_user_input_conversation_id_sync() -> Option<String> {
-    let summary_db = dirs::home_dir()?
-        .join(".gemini")
-        .join("antigravity")
-        .join("conversation_summaries.db");
+    let summary_db = crate::modules::antigravity_paths::conversation_summaries_db_path()?;
     if !summary_db.is_file() {
         return None;
     }
-    let fp = db_fingerprint(&summary_db)?;
+    let fp = crate::modules::antigravity_paths::db_fingerprint(&summary_db)?;
 
     let cache = SUMMARY_ACTIVE_CONV_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
@@ -1464,10 +1393,7 @@ fn find_latest_user_input_conversation_id_sync() -> Option<String> {
 }
 
 fn find_most_recent_conversation_id_from_disk() -> Option<String> {
-    let conv_dir = dirs::home_dir()?
-        .join(".gemini")
-        .join("antigravity")
-        .join("conversations");
+    let conv_dir = crate::modules::antigravity_paths::conversations_dir()?;
     let entries = fs::read_dir(&conv_dir).ok()?;
     let mut best: Option<(f64, String)> = None;
     for entry in entries.flatten() {
@@ -1478,7 +1404,7 @@ fn find_most_recent_conversation_id_from_disk() -> Option<String> {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let mtime = db_latest_mtime_sec(&path);
+        let mtime = crate::modules::antigravity_paths::db_latest_mtime_sec(&path);
         if best.as_ref().is_none_or(|(bt, _)| mtime > *bt) {
             best = Some((mtime, stem.to_string()));
         }
@@ -1488,7 +1414,7 @@ fn find_most_recent_conversation_id_from_disk() -> Option<String> {
 
 fn read_conversation_snapshot_sync(conv_id: &str) -> Option<(String, ConversationSnapshot)> {
     let db_path = resolve_conversation_db(conv_id)?;
-    let fp = db_fingerprint(&db_path)?;
+    let fp = crate::modules::antigravity_paths::db_fingerprint(&db_path)?;
 
     let cache = CONV_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
@@ -1507,7 +1433,7 @@ fn read_conversation_snapshot_sync(conv_id: &str) -> Option<(String, Conversatio
     let _ = conn.busy_timeout(Duration::from_millis(250));
 
     let mut gen_rows: Vec<ParsedGenRow> = Vec::new();
-    // 逆序仅取最新 8 条生成记录即可获得最新非零上下文/速率，避免流式输出期间长对话全表重扫
+    // 逆序仅取最新 8 条以获取最新非零上下文与速率，避免长对话全表扫描大 Blob
     let mut stmt = conn
         .prepare("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 8")
         .ok()?;
@@ -1539,7 +1465,7 @@ fn read_conversation_snapshot_sync(conv_id: &str) -> Option<(String, Conversatio
         .unwrap_or(0)
         != 0;
 
-    // 单次逆序主键读取最新 5 条模型响应元数据：同步提取最新有效缓存刷新时间戳、最新 step15 索引与速率兜底
+    // 逆序查最新 5 条 step_type = 15（模型响应），提取有效缓存时间戳、最新索引，并在 gen_metadata 缺速率时兜底
     if let Ok(mut stmt) = conn.prepare(
         "SELECT idx, metadata FROM steps WHERE step_type = 15 AND metadata IS NOT NULL ORDER BY idx DESC LIMIT 5",
     ) {
@@ -1580,8 +1506,6 @@ fn read_conversation_snapshot_sync(conv_id: &str) -> Option<(String, Conversatio
     }
     Some((fp, snap))
 }
-
-// ======================= 2B 配额解析与身份对齐校验 =======================
 
 fn collect_emails_recursive(val: &serde_json::Value, out: &mut Vec<String>) {
     match val {
@@ -1675,6 +1599,24 @@ fn is_local_state_db_email_aligned(expected_email: &str) -> bool {
         .ok()
         .and_then(|p| crate::modules::db::read_state_db_user_email(&p))
         .is_some_and(|e| e.eq_ignore_ascii_case(expected))
+}
+
+async fn is_bundle_aligned_with_local_fallback(
+    bundle: &serde_json::Value,
+    expected_email: &str,
+    single_ls_email: Option<&str>,
+) -> bool {
+    if is_ls_quota_identity_aligned(bundle, expected_email) {
+        return true;
+    }
+    if single_ls_email.is_none() && !bundle.get("authStatus").is_some_and(has_explicit_unauth_flag)
+    {
+        let email_for_db = expected_email.to_string();
+        return tokio::task::spawn_blocking(move || is_local_state_db_email_aligned(&email_for_db))
+            .await
+            .unwrap_or(false);
+    }
+    false
 }
 
 fn extract_display_name_recursive(val: &serde_json::Value) -> Option<String> {
@@ -1785,7 +1727,7 @@ fn update_floor_slot(slot: &mut Option<(i32, String)>, pct: i32, reset_time: &st
     }
 }
 
-/// 从本机 2B `GetUserStatus` 响应提取最新套餐档位、实读模型开放/锁态以及聊天面板实时模型额度下限（零外部网络请求）
+/// 从 `GetUserStatus` 提取套餐档位、Pro 模型锁态，以及按 5h/周窗口（阈值 5h + 5min）归类的模型实时额度下限
 fn extract_live_user_tier_info_at(
     user_status: Option<&serde_json::Value>,
     now_ts: i64,
@@ -1841,11 +1783,13 @@ fn extract_live_user_tier_info_at(
                     .trim()
                     .to_ascii_lowercase();
 
+                let mut is_tier_locked = false;
                 if disabled
                     && (tag_title == "paid pro"
                         || (tag_desc.contains("paid google ai pro")
                             && tag_desc.contains("not included")))
                 {
+                    is_tier_locked = true;
                     any_explicit_lock = true;
                 }
                 if let (Some(tt), Some(allowed)) = (
@@ -1860,6 +1804,7 @@ fn extract_live_user_tier_info_at(
                             .any(|a| a.eq_ignore_ascii_case("TEAMS_TIER_PRO"))
                         && !allowed_strs.iter().any(|a| a.eq_ignore_ascii_case(tt))
                     {
+                        is_tier_locked = true;
                         any_explicit_lock = true;
                     }
                 }
@@ -1867,6 +1812,7 @@ fn extract_live_user_tier_info_at(
                 let is_claude_model = label_lower.contains("claude")
                     || label_lower.contains("opus")
                     || label_lower.contains("sonnet");
+                let is_third_party_model = is_claude_model || label_lower.contains("gpt");
                 let is_gemini_model = (label_lower.contains("gemini")
                     || label_lower.contains("orchestrator"))
                     && !label_lower.contains("image")
@@ -1876,7 +1822,7 @@ fn extract_live_user_tier_info_at(
                     has_unlocked_claude = true;
                 }
 
-                if !disabled && (is_gemini_model || is_claude_model) {
+                if !is_tier_locked && (is_gemini_model || is_third_party_model) {
                     if let Some(qi) = cfg.get("quotaInfo").and_then(|v| v.as_object()) {
                         let rt = qi
                             .get("resetTime")
@@ -1886,6 +1832,10 @@ fn extract_live_user_tier_info_at(
                         let reset_ts = chrono::DateTime::parse_from_rfc3339(rt)
                             .ok()
                             .map(|dt| dt.timestamp());
+                        // 若模型非套餐锁但被标记 disabled，仅在携带未过期 resetTime 时视为额度耗尽禁用并参与下压
+                        if disabled && !reset_ts.is_some_and(|ts| ts > now_ts) {
+                            continue;
+                        }
                         let frac_opt = match qi.get("remainingFraction").and_then(|v| v.as_f64()) {
                             Some(f) => Some(f),
                             None if reset_ts.is_some_and(|ts| ts > now_ts) => Some(0.0),
@@ -1966,11 +1916,6 @@ fn clamp_bucket_with_live_floor(
     }
 }
 
-/// 将本机 2B 最新返回的汇总桶与套餐态合并进账号配额：
-/// - 清理历史残留的 `v1.0.0` 非汇总单模型条目与已不再返回的僵尸汇总桶；
-/// - 结合 `GetUserStatus.clientModelConfigs[*].quotaInfo` 实时下压滞后的汇总分桶百分比（如聊天端已提示 0% 但汇总桶仍滞留 7%）；
-/// - 同一未到期周期（`resetTime` 差 <= 60s）且未恢复满额 `100%` 时执行单调防回弹，防止 5h 跌穿 Week 或 `GetUserStatus` 超时导致滞后缓存反向抬高；
-/// - 同步覆写最新 `subscription_tier` / `tier_id` / `has_paid_pro_lock`。
 fn merge_ls_summary_into_quota(
     prev_quota: Option<&crate::models::QuotaData>,
     incoming_buckets: Vec<(String, Option<String>, i32, String)>,
@@ -1985,6 +1930,7 @@ fn merge_ls_summary_into_quota(
     let incoming_has_claude = incoming_ids.iter().any(|id| is_claude_summary_bucket_id(id));
 
     let mut next_quota = prev_quota.cloned().unwrap_or_default();
+    // 清理历史非汇总单模型条目及服务端已不再返回的旧汇总桶（如 Pro 降级为 Free）
     next_quota.models.retain(|m| {
         let lower = m.name.trim().to_ascii_lowercase();
         crate::modules::quota::is_summary_bucket(&lower) && incoming_ids.contains(&lower)
@@ -2006,7 +1952,7 @@ fn merge_ls_summary_into_quota(
         }
     }
 
-    // 使用 GetUserStatus 实时聊天模型额度下压滞后汇总桶（若账号无 5h 桶则短窗口也落到 weekly 桶）
+    // 用 GetUserStatus 实时模型额度下压滞后的汇总桶（无 5h 桶时短窗口下限落到 weekly 桶）
     if next_quota
         .models
         .iter()
@@ -2053,7 +1999,7 @@ fn merge_ls_summary_into_quota(
         live_tier.quota_floors.claude_long.as_ref(),
     );
 
-    // 同周期单调防回弹：当新旧 resetTime 属同一未到期周期且未满额 100% 时，禁止滞后汇总缓存反向抬高已下压的实时百分比
+    // 同未到期周期（resetTime 差 <= 60s）且未恢复 100% 时单调防回弹，防止滞后汇总缓存反向抬高已下压的百分比
     if let Some(prev_q) = prev_quota {
         for slot in &mut next_quota.models {
             if slot.percentage >= 100 {
@@ -2097,7 +2043,6 @@ fn merge_ls_summary_into_quota(
     }
 
     next_quota.last_updated = now_ts;
-    sync_model_caches_to_ls_summary(&mut next_quota);
     next_quota
 }
 
@@ -2128,7 +2073,6 @@ fn build_quota_data_from_ls_summary_items(
     Some(merge_ls_summary_into_quota(None, incoming, &live_tier, now_ts))
 }
 
-/// 通过 2B 本机 `daemon/hub_<port>.json` 直连探测当前官方客户端登录邮箱、显示名与初始配额（零 Google 云端请求）
 pub async fn probe_local_live_account_snapshot() -> Option<LocalLiveAccountSnapshot> {
     let hub = tokio::task::spawn_blocking(discover_active_hub_daemon)
         .await
@@ -2156,9 +2100,12 @@ pub async fn probe_local_live_account_snapshot() -> Option<LocalLiveAccountSnaps
     })
 }
 
-/// 切出当前热账号前通过 2B 主动抓取最后一次配额快照并落盘
 pub async fn flush_current_hot_account_quota_before_switch() {
-    let Some(cur) = crate::modules::get_current_account().ok().flatten() else {
+    let Some(cur) = tokio::task::spawn_blocking(|| crate::modules::get_current_account().ok().flatten())
+        .await
+        .ok()
+        .flatten()
+    else {
         return;
     };
     let Some(hub) = tokio::task::spawn_blocking(discover_active_hub_daemon)
@@ -2168,14 +2115,32 @@ pub async fn flush_current_hot_account_quota_before_switch() {
     else {
         return;
     };
-    let Some(bundle) = fetch_hub_quota_summary_bundle(&hub, false).await else {
+    let allow_force = crate::modules::config::get_user_config().quota_refresh_minutes > 0;
+    let bundle_opt = if allow_force {
+        let forced = fetch_hub_quota_summary_bundle_with_timeout(
+            &hub,
+            true,
+            HUB_RPC_SWITCH_FLUSH_FORCE_TIMEOUT,
+        )
+        .await;
+        if forced
+            .as_ref()
+            .and_then(|b| b.get("quotaSummary"))
+            .is_some()
+        {
+            forced
+        } else {
+            fetch_hub_quota_summary_bundle(&hub, false).await
+        }
+    } else {
+        fetch_hub_quota_summary_bundle(&hub, false).await
+    };
+    let Some(bundle) = bundle_opt else {
         return;
     };
-    let aligned = is_ls_quota_identity_aligned(&bundle, &cur.email)
-        || (extract_single_aligned_ls_email(&bundle).is_none()
-            && !bundle.get("authStatus").is_some_and(has_explicit_unauth_flag)
-            && is_local_state_db_email_aligned(&cur.email));
-    if !aligned {
+    let single_ls_email = extract_single_aligned_ls_email(&bundle);
+    if !is_bundle_aligned_with_local_fallback(&bundle, &cur.email, single_ls_email.as_deref()).await
+    {
         return;
     }
     let Some(items) = extract_quota_groups_array(bundle.get("quotaSummary")).cloned() else {
@@ -2211,63 +2176,13 @@ fn summary_buckets_snapshot(quota: &crate::models::QuotaData) -> Vec<(String, i3
     list
 }
 
-fn sync_model_caches_to_ls_summary(quota: &mut crate::models::QuotaData) {
-    let dq = crate::modules::quota::extract_display_quotas(quota);
-    let min_opt = |a: Option<i32>, b: Option<i32>| match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (x, y) => x.or(y),
-    };
-    let g_eff = min_opt(
-        dq.gemini_weekly.as_ref().map(|m| m.percentage),
-        dq.gemini_5h.as_ref().map(|m| m.percentage),
-    );
-    let c_eff = min_opt(
-        dq.claude_weekly.as_ref().map(|m| m.percentage),
-        dq.claude_5h.as_ref().map(|m| m.percentage),
-    );
-
-    for m in &mut quota.models {
-        let lower = m.name.trim().to_ascii_lowercase();
-        if crate::modules::quota::is_summary_bucket(&lower)
-            || lower.contains("disabled")
-            || lower.contains("sonar")
-        {
-            continue;
-        }
-        if lower.contains("gemini") && !lower.contains("image") {
-            if let Some(eff) = g_eff {
-                if m.percentage < eff {
-                    m.percentage = eff;
-                    m.reset_time.clear();
-                }
-            }
-        } else if lower.contains("claude")
-            || lower.contains("sonnet")
-            || lower.contains("opus")
-            || lower.contains("gpt")
-        {
-            if let Some(eff) = c_eff {
-                if m.percentage < eff {
-                    m.percentage = eff;
-                    m.reset_time.clear();
-                }
-            }
-        }
-    }
-}
-
 const RESET_UNEXPIRED_MIN_LEAD_SECS: i64 = 60;
-/// 恢复满额触发上限：原周限额 <= 97% 且恢复至 100%
 const RESET_FULL_RECOVERY_MAX_PREV_PCT: i32 = 97;
-/// 使用中突增触发阈值：周限额单次突增 > 5%
 const RESET_SURGE_MIN_DELTA_PCT: i32 = 5;
-/// 恢复满额若带有非空 resetTime，须相对原 resetTime 明确向后推进 > 5 分钟
 const RESET_FULL_MIN_TIME_ADVANCE_SECS: i64 = 300;
-/// 非 100% 的使用中突增重置，须伴随 resetTime 相对原 resetTime 明确推进 > 10 分钟
 const RESET_SURGE_MIN_TIME_ADVANCE_SECS: i64 = 600;
-/// 非 100% 的使用中突增重置，新周限额 resetTime 须距今 >= 6 天（确认为新 7 天周期）
 const RESET_SURGE_MIN_NEW_WINDOW_SECS: i64 = 6 * 86_400;
-/// 谷歌提前重置仅计算 Gemini 周限额汇总桶（Claude 额度独立计算，不纳入提前重置检测与冷号联动）
+/// 谷歌提前重置仅针对 Gemini 周限额（Claude 额度独立计算，不参与检测与冷号联动）
 const EARLY_RESET_WEEKLY_BUCKETS: [&str; 1] = ["gemini-weekly"];
 
 fn effective_tier_rank(quota: &crate::models::QuotaData) -> u8 {
@@ -2280,7 +2195,6 @@ fn effective_tier_rank(quota: &crate::models::QuotaData) -> u8 {
     }
 }
 
-/// 将触发提前重置的 Gemini 周汇总桶扩展为 Gemini 组全部汇总桶（Week + 5h；绝不触碰 Claude 组）
 fn expand_triggered_buckets_to_model_groups(triggered: &[&'static str]) -> Vec<&'static str> {
     if triggered.iter().any(|b| is_gemini_summary_bucket_id(b)) {
         vec!["gemini-weekly", "gemini-5h"]
@@ -2365,9 +2279,8 @@ fn detect_early_reset_buckets(
     triggered
 }
 
-/// 运行中双检确认状态机：
-/// - 第 1 次检测到 `<=95% -> >95%`：暂存 `baseline_quota`，返回 `(empty, true)` 表示挂起落盘并强制 3s 后二次复检；
-/// - 连续第 2 次仍 `>95%`：返回确认触发的分桶并清空挂起态；若回落则自动取消挂起态。
+/// 提前重置二次复检状态机：首次命中时暂存 `baseline_quota` 并返回 `(空, true)` 以暂缓落盘、3s 后复检；
+/// 下次轮询对同一账号复用 `baseline_quota` 再次命中才确认触发，否则自动取消防单次抖动误判。
 fn evaluate_live_reset_confirmation(
     pending_slot: &mut Option<PendingLiveReset>,
     account_id: &str,
@@ -2400,9 +2313,8 @@ fn evaluate_live_reset_confirmation(
     (Vec::new(), false)
 }
 
-/// 将检测到的提前重置模型组同步释放到单个休眠冷号：
-/// 仅更新该冷号已存在的同组汇总桶（绝不给 Free 账号凭空新增 5h/3p 桶），
-/// 并写入 `reset_time = now_rfc3339` 使卡片投影显示 `左 (已重置) + 右 100% + 满绿环`。
+/// 仅更新冷号已存在的对应汇总桶（不给 Free 账号凭空新增 5h 桶），
+/// 并写入 `reset_time = now_rfc3339` 以便配额投影识别为 `is_reset = true` 且 `100%`。
 fn apply_early_reset_buckets_to_cold_quota(
     cold_quota: &mut crate::models::QuotaData,
     buckets: &[&str],
@@ -2432,9 +2344,6 @@ fn apply_early_reset_buckets_to_cold_quota(
                 changed = true;
             }
         }
-    }
-    if changed {
-        sync_model_caches_to_ls_summary(cold_quota);
     }
     changed
 }
@@ -2539,7 +2448,7 @@ fn apply_ls_summary_items_to_account(
         }
     }
 
-    // 运行中第 1 次突满待复检时暂缓覆盖本地基准快照，3 秒后连续第 2 次确认再正式落盘并全号传播
+    // 首次命中提前重置待复检时暂缓落盘，保留本地基准快照供 3 秒后二次确认
     if pending_recheck {
         return Some(QuotaApplyOutcome {
             changed: false,
@@ -2595,13 +2504,38 @@ fn apply_ls_summary_items_to_account(
     })
 }
 
-fn is_quota_all_5h_full(quota: &crate::models::QuotaData) -> bool {
+/// 判断所有应生效的 5h 桶是否均满额（100%），用于决定是否退避至 20s 慢轮询。
+/// 防止空洞为真：`gemini_5h` 必须存在且满额；具备 Claude 能力时 `claude_5h` 也必须存在且满额。
+fn is_quota_all_5h_full(quota: &crate::models::QuotaData, now_ts: i64) -> bool {
     let dq = crate::modules::quota::extract_display_quotas(quota);
-    let g5 = dq.gemini_5h.as_ref().map(|m| m.percentage);
-    let c5 = dq.claude_5h.as_ref().map(|m| m.percentage);
-    (g5.is_some() || c5.is_some())
-        && g5.is_none_or(|p| p >= 100)
-        && c5.is_none_or(|p| p >= 100)
+    let g5_full = dq.gemini_5h.as_ref().is_some_and(|m| {
+        crate::modules::quota::project_bucket(
+            crate::modules::quota::BucketKind::FiveHour,
+            m,
+            now_ts,
+        )
+        .percentage
+            >= 100
+    });
+    if !g5_full {
+        return false;
+    }
+    let expects_claude = dq.claude_weekly.is_some()
+        || dq.claude_5h.is_some()
+        || crate::modules::quota::has_claude_model_capability(quota);
+    if expects_claude {
+        dq.claude_5h.as_ref().is_some_and(|m| {
+            crate::modules::quota::project_bucket(
+                crate::modules::quota::BucketKind::FiveHour,
+                m,
+                now_ts,
+            )
+            .percentage
+                >= 100
+        })
+    } else {
+        true
+    }
 }
 
 async fn maybe_trigger_auto_rotate_if_exhausted(
@@ -2609,9 +2543,7 @@ async fn maybe_trigger_auto_rotate_if_exhausted(
     current_email: &str,
     quota: &crate::models::QuotaData,
 ) {
-    if NATIVE_LOGIN_CAPTURE_ACTIVE.load(Ordering::SeqCst)
-        || crate::modules::account::ANTIGRAVITY_SWITCH_GATE.available_permits() == 0
-    {
+    if crate::modules::account::ANTIGRAVITY_SWITCH_GATE.available_permits() == 0 {
         return;
     }
     let cfg = crate::modules::config::get_user_config();
@@ -2631,7 +2563,8 @@ async fn maybe_trigger_auto_rotate_if_exhausted(
         let Ok(st) = state_lock.lock() else {
             return;
         };
-        if st.tripped || st.pending_token.is_some() {
+        let (allowed, _) = can_auto_rotate_attempt(st.tripped, st.tripped_at, Instant::now());
+        if !allowed || st.pending_token.is_some() {
             return;
         }
         if st
@@ -2706,11 +2639,13 @@ async fn maybe_trigger_auto_rotate_if_exhausted(
     }
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    let seq = {
+    let (seq, is_half_open_probe) = {
         let Ok(mut st) = state_lock.lock() else {
             return;
         };
-        if st.tripped
+        let (allowed, half_open) =
+            can_auto_rotate_attempt(st.tripped, st.tripped_at, Instant::now());
+        if !allowed
             || st.pending_token.is_some()
             || st
                 .last_attempt
@@ -2723,7 +2658,7 @@ async fn maybe_trigger_auto_rotate_if_exhausted(
         let s = st.next_seq;
         st.pending_token = Some((s, cancel_flag.clone()));
         st.last_no_candidate_key = None;
-        s
+        (s, half_open)
     };
 
     let target_id = selection.account_id.clone();
@@ -2746,7 +2681,6 @@ async fn maybe_trigger_auto_rotate_if_exhausted(
         let should_abort = |flag: &AtomicBool, expected_from_id: &str| -> bool {
             if flag.load(Ordering::SeqCst)
                 || STOP_REQUESTED.load(Ordering::SeqCst)
-                || NATIVE_LOGIN_CAPTURE_ACTIVE.load(Ordering::SeqCst)
                 || crate::modules::account::ANTIGRAVITY_SWITCH_GATE.available_permits() == 0
                 || crate::service::account_switch_cooldown_remaining_secs().is_some()
             {
@@ -2815,29 +2749,38 @@ async fn maybe_trigger_auto_rotate_if_exhausted(
         {
             Ok(_) => {
                 reset_auto_rotate_circuit_breaker();
-                events::emit(AppEvent::AccountsChanged);
+                let status = tokio::task::spawn_blocking(get_runtime_status).await.ok();
+                if let Some(st) = status {
+                    events::emit(AppEvent::CapsuleStatusChanged(st));
+                }
             }
             Err(err) => {
                 crate::modules::logger::log_warn(&format!(
-                    "[AutoRotate] 自动切号失败 ({} -> {}): {}",
-                    from_email, target_email, err
+                    "[AutoRotate] 自动切号失败 ({} -> {}, half_open={}): {}",
+                    from_email, target_email, is_half_open_probe, err
                 ));
-                let tripped_now = AUTO_ROTATE_STATE
+                let tripped_newly = AUTO_ROTATE_STATE
                     .get_or_init(|| Mutex::new(AutoRotateState::default()))
                     .lock()
                     .map(|mut st| {
-                        st.consecutive_failures += 1;
-                        if st.consecutive_failures >= 2 {
+                        let was_tripped = st.tripped;
+                        st.consecutive_failures = st.consecutive_failures.saturating_add(1);
+                        if st.consecutive_failures >= 2 || was_tripped {
                             st.tripped = true;
-                            true
+                            st.tripped_at = Some(Instant::now());
+                            !was_tripped
                         } else {
                             false
                         }
                     })
                     .unwrap_or(false);
-                if tripped_now {
+                if tripped_newly {
+                    let status = tokio::task::spawn_blocking(get_runtime_status).await.ok();
+                    if let Some(st) = status {
+                        events::emit(AppEvent::CapsuleStatusChanged(st));
+                    }
                     crate::modules::telegram::notify_if_enabled(format!(
-                        "🛑 自动切号已熔断：连续 2 次自动切号失败（最近错误：{}），已暂停自动切号防死循环，请人工处理或手动切号恢复。",
+                        "🛑 自动切号已熔断：连续 2 次自动切号失败（最近错误：{}），已暂停自动切号（15 分钟后自动半开试探，也可在主面板一键恢复）。",
                         err
                     ));
                 }
@@ -2846,14 +2789,10 @@ async fn maybe_trigger_auto_rotate_if_exhausted(
     });
 }
 
-/// 主动向本机官方 `language_server` 发起一次 `RetrieveUserQuotaSummary({"forceRefresh": true})` 强刷。
-/// 不调用 `invalidate_ls_quota_cache()`，也不直接写账号库；仅清 `LAST_QUOTA_SYNC` 并唤醒主循环落盘。
+/// 触发强刷后不调用 `invalidate_ls_quota_cache()` 也不直接写库，仅清 `LAST_QUOTA_SYNC` 唤醒主循环统一对齐落盘（保留 `PENDING_LIVE_RESET` 与已核验邮箱）。
 pub async fn request_force_quota_refresh() -> Result<String, String> {
     if crate::modules::account::ANTIGRAVITY_SWITCH_GATE.available_permits() == 0 {
-        return Err("正在切换账号，请稍后再试".to_string());
-    }
-    if NATIVE_LOGIN_CAPTURE_ACTIVE.load(Ordering::SeqCst) {
-        return Err("正在等待官方客户端登录，请稍后再试".to_string());
+        return Err("正在切换账号或原生登录中，请稍后再试".to_string());
     }
     let Some(hub) = tokio::task::spawn_blocking(discover_active_hub_daemon)
         .await
@@ -2908,16 +2847,19 @@ pub async fn request_force_quota_refresh() -> Result<String, String> {
 }
 
 async fn sync_hot_account_quota_via_hub(hub: &HubDaemonInfo, active_conv_fp: &str) -> bool {
-    if crate::modules::account::ANTIGRAVITY_SWITCH_GATE.available_permits() == 0
-        || NATIVE_LOGIN_CAPTURE_ACTIVE.load(Ordering::SeqCst)
-    {
+    if crate::modules::account::ANTIGRAVITY_SWITCH_GATE.available_permits() == 0 {
         return false;
     }
 
-    let cur_acc = crate::modules::get_current_account().ok().flatten();
-    let cur_email = cur_acc
+    let cur_brief = tokio::task::spawn_blocking(|| {
+        crate::modules::account::get_current_account_brief().ok().flatten()
+    })
+    .await
+    .ok()
+    .flatten();
+    let cur_email = cur_brief
         .as_ref()
-        .map(|a| a.email.trim().to_string())
+        .map(|(_, email)| email.trim().to_string())
         .unwrap_or_default();
 
     let should_skip_by_interval = LAST_QUOTA_SYNC
@@ -2957,7 +2899,7 @@ async fn sync_hot_account_quota_via_hub(hub: &HubDaemonInfo, active_conv_fp: &st
 
     let refresh_mins = crate::modules::config::get_user_config().quota_refresh_minutes;
     let should_force = if refresh_mins > 0
-        && cur_acc.is_some()
+        && cur_brief.is_some()
         && !FORCE_QUOTA_REFRESH_IN_FLIGHT.load(Ordering::SeqCst)
     {
         let now = Instant::now();
@@ -3014,7 +2956,7 @@ async fn sync_hot_account_quota_via_hub(hub: &HubDaemonInfo, active_conv_fp: &st
         return false;
     };
 
-    let Some(acc) = cur_acc else {
+    let Some((cur_id, _)) = cur_brief else {
         if let Some(ls_email) = extract_single_aligned_ls_email(&bundle) {
             set_verified_ls_email(&ls_email);
         }
@@ -3027,15 +2969,13 @@ async fn sync_hot_account_quota_via_hub(hub: &HubDaemonInfo, active_conv_fp: &st
         return true;
     };
 
-    let direct_aligned = is_ls_quota_identity_aligned(&bundle, &cur_email);
     let single_ls_email = extract_single_aligned_ls_email(&bundle);
-    let db_fallback_aligned = !direct_aligned
-        && single_ls_email.is_none()
-        && !bundle.get("authStatus").is_some_and(has_explicit_unauth_flag)
-        && is_local_state_db_email_aligned(&cur_email);
+    let aligned_current =
+        is_bundle_aligned_with_local_fallback(&bundle, &cur_email, single_ls_email.as_deref())
+            .await;
 
-    let (target_acc_id, target_email, aligned) = if direct_aligned || db_fallback_aligned {
-        (acc.id.clone(), cur_email.clone(), true)
+    let (target_acc_id, target_email, aligned) = if aligned_current {
+        (cur_id.clone(), cur_email.clone(), true)
     } else if let Some(ref ls_email) = single_ls_email {
         let ls_email_owned = ls_email.clone();
         let matched_local = tokio::task::spawn_blocking(move || {
@@ -3060,10 +3000,10 @@ async fn sync_hot_account_quota_via_hub(hub: &HubDaemonInfo, active_conv_fp: &st
             events::emit(AppEvent::AccountsChanged);
             (id, em, true)
         } else {
-            (acc.id.clone(), cur_email.clone(), false)
+            (cur_id.clone(), cur_email.clone(), false)
         }
     } else {
-        (acc.id.clone(), cur_email.clone(), false)
+        (cur_id.clone(), cur_email.clone(), false)
     };
 
     if !aligned {
@@ -3100,9 +3040,9 @@ async fn sync_hot_account_quota_via_hub(hub: &HubDaemonInfo, active_conv_fp: &st
         .flatten();
 
         if let Some(outcome) = synced {
-            // 若处于运行中重置第 1 次待复检态，禁用 20s 满额退避，确保 3s 后立即执行第 2 次确认检查
-            let all_5h_full =
-                !outcome.pending_recheck && is_quota_all_5h_full(&outcome.latest_quota);
+            // 提前重置待二次复检时禁用 20s 满额退避，确保 3s 后立即执行复检
+            let all_5h_full = !outcome.pending_recheck
+                && is_quota_all_5h_full(&outcome.latest_quota, chrono::Utc::now().timestamp());
             if let Ok(mut guard) = LAST_QUOTA_SYNC.get_or_init(|| Mutex::new(None)).lock() {
                 *guard = Some((
                     Instant::now(),
@@ -3164,12 +3104,7 @@ async fn service_main_loop() {
                 *guard = None;
             }
             set_runtime_state(false);
-            publish_floating_bar_snapshot_if_changed(FloatingBarSnapshot {
-                compact_count: 0,
-                context_pct_text: "0%".to_string(),
-                cache_updated_epoch_sec: None,
-                tps_text: "0 tok/s".to_string(),
-            });
+            publish_floating_bar_snapshot_if_changed(FloatingBarSnapshot::default());
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                 _ = wake_notify().notified() => {}
@@ -3182,7 +3117,6 @@ async fn service_main_loop() {
             .ok()
             .flatten();
 
-        // 1. 优先按目标窗口标题 + 分栏左栏规则实时锁定当前打开任务（空白新对话直接归零），未获窗口标题时回退最近用户输入对话
         let active_conv = match tokio::task::spawn_blocking(
             resolve_active_conversation_for_floating_bar_sync,
         )
@@ -3252,7 +3186,6 @@ async fn service_main_loop() {
             ),
         };
 
-        // 2. 严格展示当前窗口任务的压缩次数 / 上下文% / 缓存时间戳 / 实时速率（无任务进行显示 0 tok/s）
         let live_tps = compute_live_task_tps(&conv_snap, &run_hint);
         let tps_text = if live_tps > 0.0 {
             format!("{:.1} tok/s", live_tps)
@@ -3276,7 +3209,6 @@ async fn service_main_loop() {
             tps_text,
         });
 
-        // 3. 通过 2B 直连同步热账号双组实时配额与自动切号判定
         if let Some(ref hub) = hub_opt {
             let ok = sync_hot_account_quota_via_hub(hub, &conv_fp).await;
             set_runtime_state(ok);
@@ -3379,7 +3311,6 @@ mod tests {
             out
         };
 
-        // 1. 正常完成响应（同时有 t1 与 t7，且存在 cached_in）：优先取 t7
         let mut usage_ok = Vec::new();
         usage_ok.extend_from_slice(&enc_var(2, 1200));
         usage_ok.extend_from_slice(&enc_var(5, 80_000));
@@ -3389,13 +3320,11 @@ mod tests {
         meta_ok.extend_from_slice(&enc_len(9, &usage_ok));
         assert_eq!(parse_step15_cache_touch_sec(&meta_ok), Some(1_700_000_115));
 
-        // 2. 仅有 t1（尚未写入 t7）且有输入 Token：回退取 t1
         let mut meta_t1 = Vec::new();
         meta_t1.extend_from_slice(&enc_len(1, &enc_ts(1_700_000_200)));
         meta_t1.extend_from_slice(&enc_len(9, &enc_var(2, 500)));
         assert_eq!(parse_step15_cache_touch_sec(&meta_t1), Some(1_700_000_200));
 
-        // 3. 零输入/缓存 Token 的失败步骤：必须忽略返回 None
         let mut meta_zero = Vec::new();
         meta_zero.extend_from_slice(&enc_len(7, &enc_ts(1_700_000_300)));
         meta_zero.extend_from_slice(&enc_len(9, &enc_var(3, 0)));
@@ -3415,19 +3344,16 @@ mod tests {
             );",
         )
         .unwrap();
-        // 后台持续跑任务的对话：last_modified_time 最新，但 last_user_input_time 更早
         conn.execute(
             "INSERT INTO conversation_summaries VALUES ('bg-task', '2026-12-03 01:19:15+00:00', '', 0, '2026-12-03 01:03:14+00:00')",
             [],
         )
         .unwrap();
-        // 子代理对话：nesting_depth = 1，必须被过滤
         conn.execute(
             "INSERT INTO conversation_summaries VALUES ('sub-agent', '2026-12-03 01:20:00+00:00', 'fg-chat', 1, '2026-12-03 01:20:00+00:00')",
             [],
         )
         .unwrap();
-        // 前台用户刚刚发消息的顶层对话：last_user_input_time 最新，应排第一
         conn.execute(
             "INSERT INTO conversation_summaries VALUES ('fg-chat', '2026-12-03 01:15:54+00:00', '', 0, '2026-12-03 01:15:54+00:00')",
             [],
@@ -3462,7 +3388,6 @@ mod tests {
 
     #[test]
     fn downgrade_from_pro_to_free_prunes_stale_buckets_and_marks_label_for_free() {
-        // 模拟账号此前处于 Pro 阶段，本地残留 4 个汇总桶与历史 claude 单模型缓存
         let mut prev = crate::models::QuotaData::new();
         prev.subscription_tier = Some("g1-pro-tier".to_string());
         prev.tier_id = Some("g1-pro-tier".to_string());
@@ -3473,7 +3398,6 @@ mod tests {
         prev.add_model("3p-5h".into(), None, 100, String::new());
         prev.add_model("claude-opus-5-5".into(), None, 90, String::new());
 
-        // 账号降级为 Free（Starter Quota）后，官方 Usage 仅返回 gemini-weekly 1 个桶
         let incoming = vec![(
             "gemini-weekly".to_string(),
             Some("Weekly Limit Remaining".to_string()),
@@ -3502,14 +3426,12 @@ mod tests {
         let dq = crate::modules::quota::extract_display_quotas(&merged);
         assert!(dq.gemini_weekly.is_some());
         assert_eq!(dq.gemini_weekly.as_ref().unwrap().percentage, 100);
-        // 历史僵尸 5h / Claude 汇总桶与 claude 单模型缓存必须全部清除
         assert!(dq.gemini_5h.is_none());
         assert!(dq.claude_weekly.is_none());
         assert!(dq.claude_5h.is_none());
         assert!(!crate::modules::quota::is_pro_quota(&merged));
         assert!(!crate::modules::quota::is_ultra_quota(&merged));
 
-        // 原标签为 Pro/Pixel/Edu 时自动触发降级更新为 Free；已是 Free 或 None 不重复写入
         assert!(should_auto_downgrade_label_to_free(Some("Pro"), &merged));
         assert!(should_auto_downgrade_label_to_free(Some("Pixel"), &merged));
         assert!(!should_auto_downgrade_label_to_free(Some("Free"), &merged));
@@ -3548,9 +3470,6 @@ mod tests {
             .unwrap()
             .to_rfc3339();
 
-        // 1. 仅监控周限额：
-        // - gemini-weekly 76% -> 94%（单次突增 +18% > 5%）-> 触发
-        // - gemini-5h 20% -> 100%（5h 回满，哪怕未到期）-> 绝不单独触发；测试 Claude 组 3p-5h 20% -> 100% 且 3p-weekly 80% -> 78%（正常减少）-> Claude 组绝不触发
         let mut prev = crate::models::QuotaData::new();
         prev.subscription_tier = Some("g1-pro-tier".to_string());
         prev.has_paid_pro_lock = Some(false);
@@ -3569,11 +3488,9 @@ mod tests {
 
         let triggered = detect_early_reset_buckets(&prev, &next, now);
         assert_eq!(triggered, vec!["gemini-weekly"]);
-        // 按触发模型组扩展：Gemini Week 触发后，休眠号整个 Gemini 组（Week + 5h）一并重置，Claude 组保持不动
         let expanded = expand_triggered_buckets_to_model_groups(&triggered);
         assert_eq!(expanded, vec!["gemini-weekly", "gemini-5h"]);
 
-        // 1b. 边界校验：原值 <= 97% -> 100% 触发；原值 98% -> 100%（+2%）不触发；单次 +5%（80% -> 85%）不触发，+6%（80% -> 86%）触发
         let make_wk = |pct: i32, rt: &str| {
             let mut q = crate::models::QuotaData::new();
             q.subscription_tier = Some("g1-pro-tier".to_string());
@@ -3597,7 +3514,6 @@ mod tests {
             detect_early_reset_buckets(&make_wk(80, &far_future), &make_wk(86, &extended_future), now),
             vec!["gemini-weekly"]
         );
-        // 1c. 方案 B 严格周期校验：resetTime 未推进或未进入新 7 天周期时绝不误判为重置
         assert!(
             detect_early_reset_buckets(&make_wk(68, &far_future), &make_wk(74, &far_future), now)
                 .is_empty()
@@ -3618,7 +3534,6 @@ mod tests {
                 .is_empty()
         );
 
-        // 1d. 谷歌重置仅计算 Gemini：即使 Claude (3p-weekly) 未到期从 20% 恢复至 100% 且进入新周期，绝不触发提前重置
         let mut prev_claude_only = crate::models::QuotaData::new();
         prev_claude_only.subscription_tier = Some("g1-pro-tier".to_string());
         prev_claude_only.has_paid_pro_lock = Some(false);
@@ -3631,7 +3546,6 @@ mod tests {
         next_claude_only.add_model("3p-weekly".into(), None, 100, extended_future.clone());
         assert!(detect_early_reset_buckets(&prev_claude_only, &next_claude_only, now).is_empty());
 
-        // 2. 连续两次检查确认：第 1 次挂起不触发，第 2 次仍成立才确认
         let mut pending = None;
         let (c1, hold1) =
             evaluate_live_reset_confirmation(&mut pending, "acc-1", &prev, &next, now);
@@ -3645,21 +3559,18 @@ mod tests {
         assert!(!hold2);
         assert!(pending.is_none());
 
-        // 若第 2 次回落（偶发抖动），自动取消不误触发
         let _ = evaluate_live_reset_confirmation(&mut pending, "acc-1", &prev, &next, now);
         let (c_blip, hold_blip) =
             evaluate_live_reset_confirmation(&mut pending, "acc-1", &prev, &prev, now + 3);
         assert!(c_blip.is_empty());
         assert!(!hold_blip);
 
-        // 3. 单号 Free -> Pro 升级拦截
         let mut prev_free = crate::models::QuotaData::new();
         prev_free.subscription_tier = Some("free-tier".to_string());
         prev_free.has_paid_pro_lock = Some(true);
         prev_free.add_model("gemini-weekly".into(), None, 0, far_future.clone());
         assert!(detect_early_reset_buckets(&prev_free, &next, now).is_empty());
 
-        // 4. 传播到休眠号：已重置槽位写入 <= now 的 reset_time，使投影层识别 `is_reset = true` 且百分比 = 100%
         let mut cold_pro = crate::models::QuotaData::new();
         cold_pro.subscription_tier = Some("g1-pro-tier".to_string());
         cold_pro.add_model("gemini-weekly".into(), None, 0, far_future.clone());
@@ -3685,7 +3596,6 @@ mod tests {
         assert_eq!(gw_proj.percentage, 100);
         assert!(g5_proj.is_reset);
         assert_eq!(g5_proj.percentage, 100);
-        // 未重置的 Claude 组保持 10% 原样
         assert_eq!(dq_pro.claude_weekly.as_ref().unwrap().percentage, 10);
 
         let mut cold_free = crate::models::QuotaData::new();
@@ -3710,7 +3620,6 @@ mod tests {
             .unwrap()
             .to_rfc3339();
 
-        // 1. RetrieveUserQuotaSummary 中 remainingFraction 为 0.0 被 protojson 省略，但带 resetTime
         let summary_groups = vec![serde_json::json!({
             "displayName": "Gemini Models",
             "buckets": [
@@ -3723,7 +3632,6 @@ mod tests {
         assert_eq!(parsed[1].0, "gemini-5h");
         assert_eq!(parsed[1].2, 0);
 
-        // 2. RetrieveUserQuotaSummary 滞后显示 gemini-5h 为 7%，但 GetUserStatus 实时 quotaInfo 已耗尽（省略 0.0 + 未来 resetTime）
         let lagging_incoming = vec![
             ("gemini-weekly".to_string(), None, 76, String::new()),
             ("gemini-5h".to_string(), None, 7, h5_future.clone()),
@@ -3754,8 +3662,6 @@ mod tests {
         assert_eq!(dq.gemini_5h.as_ref().unwrap().percentage, 0);
         assert_eq!(dq.gemini_weekly.as_ref().unwrap().percentage, 76);
 
-        // 3. 同周期单调防回弹：当 5h 跌穿 Week 或 GetUserStatus 丢失导致 gemini_long=None 时，
-        //    未强刷的滞后汇总缓存（74%，同 resetTime）不得把已下压的 68% 反向抬高；但满额 100% 或新周期放行
         let wk_rt = chrono::DateTime::from_timestamp(now + 4 * 86400, 0)
             .unwrap()
             .to_rfc3339();
@@ -3777,7 +3683,6 @@ mod tests {
         let dq_nb = crate::modules::quota::extract_display_quotas(&merged_no_bounce);
         assert_eq!(dq_nb.gemini_weekly.as_ref().unwrap().percentage, 68);
 
-        // 若同一周期内真实恢复满额 100%（resetTime 清空），允许放行以便触发重置确认
         let full_reset_summary = vec![
             ("gemini-weekly".to_string(), None, 100, String::new()),
             ("gemini-5h".to_string(), None, 100, String::new()),
@@ -3790,6 +3695,82 @@ mod tests {
         );
         let dq_full = crate::modules::quota::extract_display_quotas(&merged_full);
         assert_eq!(dq_full.gemini_weekly.as_ref().unwrap().percentage, 100);
+    }
+
+    #[test]
+    fn disabled_exhausted_model_clamps_lagging_5h_while_tier_locked_model_is_ignored() {
+        let now = chrono::Utc::now().timestamp();
+        let h5_future = chrono::DateTime::from_timestamp(now + 4 * 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+        let lagging_incoming = vec![
+            ("gemini-weekly".to_string(), None, 25, String::new()),
+            ("gemini-5h".to_string(), None, 5, h5_future.clone()),
+            ("3p-weekly".to_string(), None, 40, String::new()),
+            ("3p-5h".to_string(), None, 20, h5_future.clone()),
+        ];
+
+        // 1. 非套餐锁但因耗尽被标记 disabled=true 且带未来 resetTime 的模型应将 5% 下压至 0%，GPT 归入 3p-5h
+        let user_status_exhausted = serde_json::json!({
+            "userStatus": {
+                "userTier": { "id": "g1-pro-tier", "name": "Google AI Pro" },
+                "planStatus": { "planInfo": { "teamsTier": "TEAMS_TIER_PRO", "planName": "Pro" } },
+                "cascadeModelConfigData": {
+                    "clientModelConfigs": [
+                        {
+                            "label": "Gemini 4 Neon (High)",
+                            "disabled": true,
+                            "quotaInfo": { "resetTime": h5_future }
+                        },
+                        {
+                            "label": "GPT-OSS 120B",
+                            "disabled": true,
+                            "quotaInfo": { "resetTime": h5_future }
+                        },
+                        {
+                            "label": "Claude Opus 5.5 (High)",
+                            "quotaInfo": { "remainingFraction": 0.2 }
+                        }
+                    ]
+                }
+            }
+        });
+        let live_exhausted = extract_live_user_tier_info_at(Some(&user_status_exhausted), now);
+        assert_eq!(live_exhausted.has_paid_pro_lock, Some(false));
+        let merged = merge_ls_summary_into_quota(None, lagging_incoming.clone(), &live_exhausted, now);
+        let dq = crate::modules::quota::extract_display_quotas(&merged);
+        assert_eq!(dq.gemini_5h.as_ref().unwrap().percentage, 0);
+        assert_eq!(dq.claude_5h.as_ref().unwrap().percentage, 0);
+
+        // 2. Paid Pro 套餐锁禁用模型（即便带 quotaInfo）不得误下压可用额度
+        let user_status_locked = serde_json::json!({
+            "userStatus": {
+                "userTier": { "id": "g1-pro-tier", "name": "Google AI Pro" },
+                "planStatus": { "planInfo": { "teamsTier": "TEAMS_TIER_FREE", "planName": "Free" } },
+                "cascadeModelConfigData": {
+                    "clientModelConfigs": [
+                        {
+                            "label": "Claude Opus 5.5 (High)",
+                            "disabled": true,
+                            "tagTitle": "Paid Pro",
+                            "allowedTiers": ["TEAMS_TIER_PRO"],
+                            "quotaInfo": { "resetTime": h5_future }
+                        },
+                        {
+                            "label": "Gemini 4 Deprecated",
+                            "disabled": true,
+                            "quotaInfo": { "remainingFraction": 0.0 }
+                        }
+                    ]
+                }
+            }
+        });
+        let live_locked = extract_live_user_tier_info_at(Some(&user_status_locked), now);
+        assert_eq!(live_locked.has_paid_pro_lock, Some(true));
+        let merged_locked = merge_ls_summary_into_quota(None, lagging_incoming, &live_locked, now);
+        let dq_locked = crate::modules::quota::extract_display_quotas(&merged_locked);
+        assert_eq!(dq_locked.gemini_5h.as_ref().unwrap().percentage, 5);
+        assert_eq!(dq_locked.claude_5h.as_ref().unwrap().percentage, 20);
     }
 
     #[test]
@@ -3830,7 +3811,6 @@ mod tests {
             },
         ];
 
-        // 1. Antigravity v2.39.0 整串 25 UTF-16 截断：`"1.3 - AgyKit - Antigravity"`（26 码元）→ `"1.3 - AgyKit - Antigravit..."`
         assert_eq!(
             match_window_title_against_summary_rows(&rows, "1.3 - AgyKit - Antigravit..."),
             WindowTitleMatchOutcome::Matched {
@@ -3842,7 +3822,6 @@ mod tests {
             }
         );
 
-        // 2. 带 WSL 后缀与超长标题整体 25 UTF-16 截断均可精准命中
         let long_truncated = format!(
             "{} (WSL: Ubuntu)",
             truncate_utf16_with_ellipsis(
@@ -3855,7 +3834,6 @@ mod tests {
             WindowTitleMatchOutcome::Matched { ref id, .. } if id == "conv-left"
         ));
 
-        // 3. 兼容旧版仅截断对话名段的窗口标题格式
         let legacy_win_title = format!(
             "{} - AgyKit - Antigravity",
             truncate_utf16_with_ellipsis(&rows[1].title, 25)
@@ -3865,13 +3843,11 @@ mod tests {
             WindowTitleMatchOutcome::Matched { ref id, .. } if id == "conv-left"
         ));
 
-        // 4. 无工作区短标题精准命中
         assert!(matches!(
             match_window_title_against_summary_rows(&rows, "自定义设置 - Antigravity"),
             WindowTitleMatchOutcome::Matched { ref id, .. } if id == "conv-noworkspace"
         ));
 
-        // 5. 新建空白对话页 `"AgyKit - Antigravity"` 与首页 `"Antigravity"` 返回 Blank（顶栏归零）
         assert_eq!(
             match_window_title_against_summary_rows(&rows, "AgyKit - Antigravity"),
             WindowTitleMatchOutcome::Blank
@@ -3881,7 +3857,6 @@ mod tests {
             WindowTitleMatchOutcome::Blank
         );
 
-        // 6. 左右多对话分栏下，即使焦点在右侧 `conv-right`，依然锁定最左叶子 `conv-left`
         let app_storage = serde_json::json!({
             "antigravity-multi-conversation-layout-v3-index": "[[\"conv-left\",\"conv-right\"]]",
             "antigravity-multi-conversation-layout-v3-conv-left+conv-right": serde_json::json!({
@@ -3920,17 +3895,14 @@ mod tests {
             is_running: false,
             last_user_input_step_index: Some(118),
         };
-        // 任务已结束（空闲）：必须归零，严禁残留历史 58.4 tok/s
         assert_eq!(compute_live_task_tps(&idle_snap, &idle_hint), 0.0);
 
-        // 新一轮任务刚开始（用户发消息 step=125，尚无晚于 125 的 step15）：归零防旧值串台
         let new_turn_hint = SummaryRunHint {
             is_running: true,
             last_user_input_step_index: Some(125),
         };
         assert_eq!(compute_live_task_tps(&idle_snap, &new_turn_hint), 0.0);
 
-        // 本轮任务已有模型生成（step15=127 > 125）且仍在运行：展示实时速率
         let running_snap = ConversationSnapshot {
             last_tps: 76.7,
             has_active_step: true,
@@ -3938,5 +3910,65 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(compute_live_task_tps(&running_snap, &new_turn_hint), 76.7);
+    }
+
+    #[test]
+    fn auto_rotate_circuit_breaker_allows_half_open_probe_after_15_minutes() {
+        let base = Instant::now();
+        assert_eq!(can_auto_rotate_attempt(false, None, base), (true, false));
+
+        assert_eq!(
+            can_auto_rotate_attempt(true, Some(base), base + Duration::from_secs(14 * 60 + 59)),
+            (false, false)
+        );
+
+        assert_eq!(
+            can_auto_rotate_attempt(true, Some(base), base + AUTO_ROTATE_HALF_OPEN_PROBE_INTERVAL),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn is_quota_all_5h_full_rejects_missing_claude_5h_for_dual_group_and_accepts_single_group() {
+        let now_ts = 1_750_000_000i64;
+        let future_reset = chrono::DateTime::from_timestamp(now_ts + 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        let mut dual_missing_claude_5h = crate::models::QuotaData::new();
+        dual_missing_claude_5h.add_model(
+            "gemini-5h".to_string(),
+            None,
+            100,
+            future_reset.clone(),
+        );
+        dual_missing_claude_5h.add_model(
+            "3p-weekly".to_string(),
+            None,
+            80,
+            future_reset.clone(),
+        );
+        assert!(!is_quota_all_5h_full(&dual_missing_claude_5h, now_ts));
+
+        dual_missing_claude_5h.add_model(
+            "3p-5h".to_string(),
+            None,
+            100,
+            future_reset.clone(),
+        );
+        assert!(is_quota_all_5h_full(&dual_missing_claude_5h, now_ts));
+
+        let mut single_gemini = crate::models::QuotaData::new();
+        single_gemini.add_model(
+            "gemini-5h".to_string(),
+            None,
+            100,
+            future_reset.clone(),
+        );
+        single_gemini.add_model("gemini-weekly".to_string(), None, 60, future_reset);
+        assert!(is_quota_all_5h_full(&single_gemini, now_ts));
+
+        let empty = crate::models::QuotaData::new();
+        assert!(!is_quota_all_5h_full(&empty, now_ts));
     }
 }

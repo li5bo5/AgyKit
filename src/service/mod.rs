@@ -1,11 +1,9 @@
-//! AgyKit 统一异步业务服务层（纯本地黑盒状态快照切换，零 Google 云端请求，零 CDP 注入）
-
 use crate::events::{self, AppEvent};
 use crate::models;
 use crate::modules;
-use crate::modules::antigravity_capsule::{self, CapsuleRuntimeStatus};
+use crate::modules::antigravity_capsule;
 use crate::modules::config::{self, UserConfig};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -17,7 +15,6 @@ static LAST_ACCOUNT_SWITCH_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new(
 
 const ACCOUNT_SWITCH_COOLDOWN: Duration = Duration::from_secs(60);
 
-/// 计算全渠道统一切号冷却剩余秒数（`None` 表示当前允许切号）
 fn compute_switch_cooldown_remaining_secs(
     last_switch: Option<Instant>,
     now: Instant,
@@ -32,7 +29,6 @@ fn compute_switch_cooldown_remaining_secs(
     Some(secs.max(1))
 }
 
-/// 查询当前全渠道切号 60 秒冷却剩余秒数（供自动切号、Telegram 与主窗口共用）
 pub fn account_switch_cooldown_remaining_secs() -> Option<u64> {
     let guard = LAST_ACCOUNT_SWITCH_AT
         .get_or_init(|| Mutex::new(None))
@@ -41,20 +37,12 @@ pub fn account_switch_cooldown_remaining_secs() -> Option<u64> {
     compute_switch_cooldown_remaining_secs(*guard, Instant::now(), ACCOUNT_SWITCH_COOLDOWN)
 }
 
-/// 原子校验并锁定全渠道 60 秒切号冷却窗口（1 分钟内严禁连续切号）
-fn try_reserve_account_switch_cooldown() -> Result<(), u64> {
+fn mark_account_switch_cooldown_now() {
     let lock = LAST_ACCOUNT_SWITCH_AT.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    if let Some(rem) = compute_switch_cooldown_remaining_secs(*guard, now, ACCOUNT_SWITCH_COOLDOWN)
-    {
-        return Err(rem);
-    }
-    *guard = Some(now);
-    Ok(())
+    *guard = Some(Instant::now());
 }
 
-/// 切号触发来源（用于全场景日志与 Telegram 切号结果通知）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchTriggerSource {
     MainUi,
@@ -63,7 +51,7 @@ pub enum SwitchTriggerSource {
 }
 
 impl SwitchTriggerSource {
-    pub fn label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             Self::MainUi => "主窗口手动",
             Self::Telegram => "Telegram 远程",
@@ -71,8 +59,8 @@ impl SwitchTriggerSource {
         }
     }
 
-    /// 本地主窗口手动切号保持静默不推送 TG；仅远程 TG 与自动切号发送通知
-    pub fn should_notify_telegram(self) -> bool {
+    /// 主窗口手动切号静默不推 TG，仅 Telegram 远程与自动切号推送通知
+    fn should_notify_telegram(self) -> bool {
         matches!(self, Self::Telegram | Self::AutoRotate)
     }
 }
@@ -83,11 +71,11 @@ fn notify_switch_telegram(trigger_source: SwitchTriggerSource, message: String) 
     }
 }
 
-/// 获取全局共享的 Tokio 多线程运行时（限定轻量工作线程数，降低多核常驻内存与调度开销）
-pub fn runtime() -> &'static Runtime {
+/// 限定 1 工作线程与 4 阻塞线程，降低桌面轻量常驻内存与空转线程开销
+fn runtime() -> &'static Runtime {
     GLOBAL_RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
             .max_blocking_threads(4)
             .enable_all()
             .thread_name("agykit-bg")
@@ -96,7 +84,6 @@ pub fn runtime() -> &'static Runtime {
     })
 }
 
-/// 在全局运行时上派生异步任务
 pub fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: std::future::Future + Send + 'static,
@@ -105,23 +92,22 @@ where
     runtime().spawn(future)
 }
 
-fn legacy_antigravity_state_db_path() -> Result<PathBuf, String> {
-    let path = modules::antigravity_paths::legacy_state_db_path()?;
+/// 仅在切号写入 state.vscdb 前确保库与 ItemTable 已就绪；只读探测路径禁止调用以免产生建库写副作用
+fn ensure_state_db_initialized(path: &Path) {
     if !path.exists() {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(conn) = rusqlite::Connection::open(&path) {
+        if let Ok(conn) = rusqlite::Connection::open(path) {
             let _ = conn.execute(
                 "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
                 [],
             );
         }
     }
-    Ok(path)
 }
 
-/// 切号拉起客户端后执行 10~20s 轮询健康检查：确认进程存活且当前身份已切换为目标账号
+/// 切号拉起客户端后最长 20s 轮询核验：优先等本机 LanguageServer 对齐目标邮箱，14s 后若本地凭据与 state.vscdb 已对齐则提前返回
 async fn verify_antigravity_post_launch_health(
     target_email: &str,
     expected_refresh_token: &str,
@@ -145,7 +131,6 @@ async fn verify_antigravity_post_launch_health(
         }
         alive_seen = true;
 
-        // 优先确认 2B 本机直连 LanguageServer 已核验对齐目标邮箱
         if antigravity_capsule::get_verified_ls_email_public()
             .is_some_and(|e| e.eq_ignore_ascii_case(target_email))
         {
@@ -153,7 +138,7 @@ async fn verify_antigravity_post_launch_health(
             break;
         }
 
-        if Instant::now() >= deadline - Duration::from_secs(10) {
+        if Instant::now() >= deadline - Duration::from_secs(6) {
             let target_email_owned = target_email.to_string();
             let expected_rt = expected_refresh_token.trim().to_string();
             let local_aligned = tokio::task::spawn_blocking(move || {
@@ -168,7 +153,7 @@ async fn verify_antigravity_post_launch_health(
                         .flatten()
                         .is_some_and(|c| c.refresh_token.trim() == expected_rt)
                 };
-                let db_ok = legacy_antigravity_state_db_path()
+                let db_ok = modules::antigravity_paths::legacy_state_db_path()
                     .ok()
                     .and_then(|p| modules::db::read_state_db_user_email(&p))
                     .is_some_and(|e| e.eq_ignore_ascii_case(&target_email_owned));
@@ -176,7 +161,7 @@ async fn verify_antigravity_post_launch_health(
             })
             .await
             .unwrap_or(false);
-            if local_aligned && Instant::now() >= deadline - Duration::from_secs(6) {
+            if local_aligned {
                 return Ok("进程存活且本地凭据身份已对齐".to_string());
             }
         }
@@ -228,30 +213,23 @@ fn merge_preserving_existing_db_snapshot(
     next
 }
 
-/// 关闭客户端后，将原活跃热账号当前磁盘上最新的三端本地状态快照回存，保留官方客户端运行期间自动续期的最新凭据
-fn save_outgoing_hot_account_snapshot(previous_account_id: Option<&str>) -> Result<(), String> {
-    let Some(prev_id) = previous_account_id else {
-        return Ok(());
-    };
-    let prev_acc = modules::load_account(prev_id)?;
-    let snap = modules::db::capture_full_client_auth_snapshot()?;
+/// 关端后直接复用当轮已捕获的三端内存备份回存原活跃账号快照，消除重复读凭据、SQLite 与 JSON
+fn save_outgoing_hot_account_from_backups(
+    prev_acc: &models::Account,
+    cred: &modules::antigravity_credential::DesktopCredentialSnapshot,
+    db_snap: Option<&modules::db::StateDbAuthSnapshot>,
+    app_snap: Option<&modules::db::AppStorageOnboardingSnapshot>,
+) -> Result<(), String> {
+    let snap = modules::db::build_client_auth_snapshot(cred, db_snap, app_snap);
     if !snap.has_desktop_credentials() {
         return Ok(());
     }
     // 核对本地 state.vscdb / app_storage 邮箱与原热账号一致后再回存，严防串号污染
-    let db_email = modules::antigravity_paths::legacy_state_db_path()
-        .ok()
-        .and_then(|p| modules::db::read_state_db_user_email(&p));
-    let app_email = modules::antigravity_paths::app_storage_json_path()
-        .ok()
-        .and_then(|p| modules::db::read_app_storage_last_login_email(&p));
-    let email_matches = db_email
-        .as_deref()
-        .or(app_email.as_deref())
+    let email_matches = modules::db::extract_local_identity_email(db_snap, app_snap)
         .is_some_and(|e| e.eq_ignore_ascii_case(&prev_acc.email));
     if email_matches {
         let merged = merge_preserving_existing_db_snapshot(snap, prev_acc.auth_snapshot.as_ref());
-        modules::account::update_account_auth_snapshot(prev_id, merged)?;
+        modules::account::update_account_auth_snapshot(&prev_acc.id, merged)?;
         modules::logger::log_info(&format!(
             "[Switch] 已回存原热账号最新三端本地快照: {}",
             prev_acc.email
@@ -260,7 +238,6 @@ fn save_outgoing_hot_account_snapshot(previous_account_id: Option<&str>) -> Resu
     Ok(())
 }
 
-/// 统一重启切号核心逻辑（纯本地黑盒状态快照切换，零 Google 云端请求，零 CDP 参数）
 pub async fn perform_switch_account_internal(
     account_id: String,
     trigger_source: SwitchTriggerSource,
@@ -303,24 +280,16 @@ pub async fn perform_switch_account_internal(
         }
     };
 
-    if let Err(rem_secs) = try_reserve_account_switch_cooldown() {
-        let msg = format!(
-            "切号冷却中（1 分钟内禁止连续切号），请在 {} 秒后再试",
-            rem_secs
-        );
-        if trigger_source == SwitchTriggerSource::Telegram {
-            notify_switch_telegram(trigger_source, format!("⏳ {}", msg));
-        }
-        return Err(msg);
-    }
-    let previous_current_id = tokio::task::spawn_blocking(modules::get_current_account_id)
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .flatten();
-    let is_running = tokio::task::spawn_blocking(modules::process::is_antigravity_running)
-        .await
-        .unwrap_or(false);
+    // 已持有全局单许可 ANTIGRAVITY_SWITCH_GATE，无需重复冷却竞争检查，直接标记冷却起点
+    mark_account_switch_cooldown_now();
+
+    let (previous_current_id, is_running) = tokio::task::spawn_blocking(|| {
+        let prev = modules::get_current_account_id().ok().flatten();
+        let running = modules::process::is_antigravity_running();
+        (prev, running)
+    })
+    .await
+    .unwrap_or((None, false));
 
     modules::logger::log_info(&format!(
         "[Switch] 开始纯本地快照切号: source={}, target={}, client_running={}",
@@ -330,7 +299,10 @@ pub async fn perform_switch_account_internal(
     ));
 
     if is_running {
-        // 切出热账号前先通过 2B 抓取最后一次实时配额落盘，再优雅关闭客户端
+        events::emit(AppEvent::SwitchProgressChanged {
+            account_id: account.id.clone(),
+            stage_text: "关闭端...".to_string(),
+        });
         antigravity_capsule::flush_current_hot_account_quota_before_switch().await;
         if let Err(err) = tokio::task::spawn_blocking(|| modules::process::close_antigravity(10))
             .await
@@ -345,42 +317,36 @@ pub async fn perform_switch_account_internal(
         }
     }
 
+    events::emit(AppEvent::SwitchProgressChanged {
+        account_id: account.id.clone(),
+        stage_text: "写快照...".to_string(),
+    });
     let account_for_cred = account.clone();
     let prev_id_for_save = previous_current_id.clone();
     let write_res = tokio::task::spawn_blocking(move || {
         let mut backup_errors: Vec<String> = Vec::new();
-        let prev_email = prev_id_for_save
-            .as_deref()
-            .and_then(|id| modules::load_account(id).ok())
-            .map(|a| a.email);
+        let prev_acc_res = prev_id_for_save.as_deref().map(modules::load_account);
+        let prev_email = prev_acc_res
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .map(|a| a.email.clone());
         let prev_label = prev_email
             .clone()
             .unwrap_or_else(|| "本机当前登录态".to_string());
 
-        // 关端释放锁后、写入目标账号前，先同步扫描一次 Token 用量，确保原热账号末尾调用及时入账不串号
+        // 关端后、写新账号前同步 Token 用量，避免原账号末尾调用串账到新账号
         modules::token_usage::flush_before_account_switch(prev_email.as_deref());
 
-        // 关端释放锁后，先尝试回存原热账号最新三端本地状态快照；若失败仅记告警与 TG 通知，不中断切号
-        if prev_id_for_save.as_deref() != Some(account_for_cred.id.as_str()) {
-            if let Err(err) = save_outgoing_hot_account_snapshot(prev_id_for_save.as_deref()) {
-                modules::logger::log_warn(&format!(
-                    "[Switch] 回存原热账号最新本地快照失败 ({}): {}",
-                    prev_label, err
-                ));
-                backup_errors.push(format!("回存原账号快照失败: {}", err));
-            }
-        }
-
-        let cred_backup = match modules::antigravity_credential::capture_desktop_credential_snapshot()
-        {
-            Ok(snap) => Some(snap),
-            Err(err) => {
-                modules::logger::log_warn(&format!("[Switch] 切前备份系统凭据失败: {}", err));
-                backup_errors.push(format!("备份系统凭据失败: {}", err));
-                None
-            }
-        };
-        let db_path = legacy_antigravity_state_db_path().ok();
+        let cred_backup =
+            match modules::antigravity_credential::capture_desktop_credential_snapshot() {
+                Ok(snap) => Some(snap),
+                Err(err) => {
+                    modules::logger::log_warn(&format!("[Switch] 切前备份系统凭据失败: {}", err));
+                    backup_errors.push(format!("备份系统凭据失败: {}", err));
+                    None
+                }
+            };
+        let db_path = modules::antigravity_paths::legacy_state_db_path().ok();
         let db_backup = match db_path.as_deref() {
             Some(p) => match modules::db::capture_state_db_auth_snapshot(p) {
                 Ok(snap) => Some(snap),
@@ -411,6 +377,36 @@ pub async fn perform_switch_account_internal(
             None => None,
         };
 
+        // 回存原账号最新快照失败仅告警并通知，不阻断本次切号
+        if prev_id_for_save.as_deref() != Some(account_for_cred.id.as_str()) {
+            match prev_acc_res {
+                Some(Ok(ref prev_acc)) => {
+                    if let Some(ref cred) = cred_backup {
+                        if let Err(err) = save_outgoing_hot_account_from_backups(
+                            prev_acc,
+                            cred,
+                            db_backup.as_ref(),
+                            app_storage_backup.as_ref(),
+                        ) {
+                            modules::logger::log_warn(&format!(
+                                "[Switch] 回存原热账号最新本地快照失败 ({}): {}",
+                                prev_label, err
+                            ));
+                            backup_errors.push(format!("回存原账号快照失败: {}", err));
+                        }
+                    }
+                }
+                Some(Err(err)) => {
+                    modules::logger::log_warn(&format!(
+                        "[Switch] 加载原热账号用于回存快照失败 ({}): {}",
+                        prev_label, err
+                    ));
+                    backup_errors.push(format!("回存原账号快照失败: {}", err));
+                }
+                None => {}
+            }
+        }
+
         if !backup_errors.is_empty() {
             notify_switch_telegram(
                 trigger_source,
@@ -425,11 +421,14 @@ pub async fn perform_switch_account_internal(
 
         modules::antigravity_credential::write_antigravity_desktop_switch_credentials(
             &account_for_cred,
+            cred_backup.as_ref(),
         )?;
         if let Some(ref p) = db_path {
+            ensure_state_db_initialized(p);
             if let Err(db_err) = modules::db::inject_account_token_to_path(p, &account_for_cred) {
                 if let Some(ref snap) = cred_backup {
-                    let _ = modules::antigravity_credential::restore_desktop_credential_snapshot(snap);
+                    let _ =
+                        modules::antigravity_credential::restore_desktop_credential_snapshot(snap);
                 }
                 if let Some(ref db_snap) = db_backup {
                     let _ = modules::db::restore_state_db_auth_snapshot(p, db_snap);
@@ -486,8 +485,14 @@ pub async fn perform_switch_account_internal(
     modules::token_usage::record_explicit_account_switch(&committed.email);
     antigravity_capsule::invalidate_ls_quota_cache();
     antigravity_capsule::wake_capsule_now();
+    // 统一在 commit 成功后广播账号列表变更，确保即便后续拉起或健康检查异常 UI 也始终与真实生效账号一致
+    events::emit(AppEvent::AccountsChanged);
     events::emit(AppEvent::TokenUsageUpdated);
 
+    events::emit(AppEvent::SwitchProgressChanged {
+        account_id: committed.id.clone(),
+        stage_text: "启动中...".to_string(),
+    });
     let launch_res = tokio::task::spawn_blocking(modules::process::launch_antigravity)
         .await
         .map_err(|e| format!("启动 Antigravity 任务失败: {}", e))
@@ -509,6 +514,10 @@ pub async fn perform_switch_account_internal(
         return Err(format!("账号状态已写入，但启动 Antigravity 失败：{}", err));
     }
 
+    events::emit(AppEvent::SwitchProgressChanged {
+        account_id: committed.id.clone(),
+        stage_text: "核验中...".to_string(),
+    });
     let health_res =
         verify_antigravity_post_launch_health(&committed.email, &committed.token.refresh_token)
             .await;
@@ -553,14 +562,15 @@ pub async fn perform_switch_account_internal(
 }
 
 pub async fn switch_account(account_id: String) -> Result<models::Account, String> {
-    let switched =
-        perform_switch_account_internal(account_id, SwitchTriggerSource::MainUi).await?;
-    events::emit(AppEvent::AccountsChanged);
-    Ok(switched)
+    perform_switch_account_internal(account_id, SwitchTriggerSource::MainUi).await
 }
 
 pub fn list_accounts_sync() -> Result<Vec<models::Account>, String> {
     modules::list_accounts()
+}
+
+pub fn get_skipped_corrupted_account_ids_sync() -> Vec<String> {
+    modules::account::get_last_skipped_corrupted_account_ids()
 }
 
 pub fn get_current_account_id_sync() -> Result<Option<String>, String> {
@@ -620,7 +630,7 @@ pub async fn launch_antigravity_client() -> Result<u32, String> {
     Ok(pid)
 }
 
-/// 持有与切号相同的 `ANTIGRAVITY_SWITCH_GATE` 互斥锁，优雅重启原版 Antigravity 客户端（供 Telegram `/restart` 使用）
+/// 复用 ANTIGRAVITY_SWITCH_GATE 互斥锁重启客户端，防止与切号或原生登录并发冲突
 pub async fn restart_antigravity_client() -> Result<u32, String> {
     let _permit =
         modules::account::try_begin_antigravity_switch(&modules::account::ANTIGRAVITY_SWITCH_GATE)
@@ -654,8 +664,6 @@ pub async fn import_from_local() -> Result<models::Account, String> {
     Ok(account)
 }
 
-// ======================= 官方客户端原生登录捕获状态机（零 Google 云端请求） =======================
-
 struct NativeLoginBackup {
     cred_snapshot: modules::antigravity_credential::DesktopCredentialSnapshot,
     db_path: Option<PathBuf>,
@@ -666,40 +674,40 @@ struct NativeLoginBackup {
     was_running: bool,
 }
 
+fn restore_native_login_backup_sync(backup: NativeLoginBackup, close_and_restore_id: bool) {
+    if close_and_restore_id {
+        let _ = modules::process::close_antigravity(8);
+    }
+    if let Err(err) = modules::antigravity_credential::restore_desktop_credential_snapshot(
+        &backup.cred_snapshot,
+    ) {
+        modules::logger::log_warn(&format!("[NativeLogin] 还原系统凭据失败: {}", err));
+    }
+    if let (Some(ref p), Some(ref snap)) = (&backup.db_path, &backup.db_snapshot) {
+        if let Err(err) = modules::db::restore_state_db_auth_snapshot(p, snap) {
+            modules::logger::log_warn(&format!("[NativeLogin] 还原 state.vscdb 失败: {}", err));
+        }
+    }
+    if let (Some(ref p), Some(ref snap)) = (&backup.app_storage_path, &backup.app_storage_snapshot)
+    {
+        let _ = modules::db::restore_app_storage_onboarding_snapshot(p, snap);
+    }
+    if close_and_restore_id {
+        let _ = modules::account::restore_current_account_id(backup.previous_current_id);
+    }
+    if backup.was_running {
+        let _ = modules::process::launch_antigravity();
+    }
+}
+
 async fn rollback_native_login_backup(backup: NativeLoginBackup) {
     modules::logger::log_info("[NativeLogin] 正在回滚原热账号登录态与客户端现场...");
     let _ = tokio::task::spawn_blocking(move || {
-        let _ = modules::process::close_antigravity(8);
-        if let Err(err) = modules::antigravity_credential::restore_desktop_credential_snapshot(
-            &backup.cred_snapshot,
-        ) {
-            modules::logger::log_warn(&format!("[NativeLogin] 还原系统凭据失败: {}", err));
-        }
-        if let (Some(ref p), Some(ref snap)) = (&backup.db_path, &backup.db_snapshot) {
-            if let Err(err) = modules::db::restore_state_db_auth_snapshot(p, snap) {
-                modules::logger::log_warn(&format!("[NativeLogin] 还原 state.vscdb 失败: {}", err));
-            }
-        }
-        if let (Some(ref p), Some(ref snap)) = (&backup.app_storage_path, &backup.app_storage_snapshot)
-        {
-            let _ = modules::db::restore_app_storage_onboarding_snapshot(p, snap);
-        }
-        let _ = modules::account::restore_current_account_id(backup.previous_current_id);
-        if backup.was_running {
-            let _ = modules::process::launch_antigravity();
-        }
+        restore_native_login_backup_sync(backup, true);
     })
     .await;
     antigravity_capsule::invalidate_ls_quota_cache();
     events::emit(AppEvent::AccountsChanged);
-}
-
-pub fn is_native_login_capture_active() -> bool {
-    NATIVE_LOGIN_CANCEL
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .is_some_and(|g| g.is_some())
 }
 
 pub fn cancel_native_login_capture() {
@@ -713,7 +721,7 @@ pub fn cancel_native_login_capture() {
     }
 }
 
-/// 启动官方桌面客户端原生登录捕获流程（零云端请求、零 CDP 参数；取消或提前关闭则原样回滚）
+/// 暂清本地登录态并拉起客户端等待用户登录；取消、超时或提前关端时原样回滚旧账号现场
 pub async fn start_native_login_capture() -> Result<models::Account, String> {
     let _permit =
         modules::account::try_begin_antigravity_switch(&modules::account::ANTIGRAVITY_SWITCH_GATE)
@@ -725,23 +733,21 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
             .get_or_init(|| Mutex::new(None))
             .lock()
             .map_err(|_| "登录会话状态锁损坏".to_string())?;
-        if slot.is_some() {
-            return Err("已有原生客户端登录捕获正在进行中".to_string());
-        }
         *slot = Some(cancel_flag.clone());
     }
-    antigravity_capsule::set_native_login_capture_active(true);
+    antigravity_capsule::abort_pending_auto_rotate_silent();
 
     struct CaptureCleanupGuard;
     impl Drop for CaptureCleanupGuard {
         fn drop(&mut self) {
-            antigravity_capsule::set_native_login_capture_active(false);
             if let Ok(mut slot) = NATIVE_LOGIN_CANCEL
                 .get_or_init(|| Mutex::new(None))
                 .lock()
             {
                 *slot = None;
             }
+            antigravity_capsule::invalidate_ls_quota_cache();
+            antigravity_capsule::wake_capsule_now();
         }
     }
     let _cleanup_guard = CaptureCleanupGuard;
@@ -753,27 +759,21 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
         antigravity_capsule::flush_current_hot_account_quota_before_switch().await;
     }
 
-    // 1. 备份当前热账号三端快照，关端并暂清登录态，再以原版无 CDP 参数拉起官方客户端
     let prep_res = tokio::task::spawn_blocking(move || -> Result<NativeLoginBackup, String> {
         let previous_current_id = modules::get_current_account_id().ok().flatten();
+        let prev_acc = previous_current_id
+            .as_deref()
+            .and_then(|id| modules::load_account(id).ok());
         if was_running {
             modules::process::close_antigravity(10)?;
-            let prev_email = previous_current_id
-                .as_deref()
-                .and_then(|id| modules::load_account(id).ok())
-                .map(|a| a.email);
-            modules::token_usage::flush_before_account_switch(prev_email.as_deref());
-        }
-        if let Err(err) = save_outgoing_hot_account_snapshot(previous_current_id.as_deref()) {
-            modules::logger::log_warn(&format!(
-                "[NativeLogin] 回存原活跃账号本地快照失败: {}",
-                err
-            ));
+            modules::token_usage::flush_before_account_switch(
+                prev_acc.as_ref().map(|a| a.email.as_str()),
+            );
         }
 
         let cred_snapshot =
             modules::antigravity_credential::capture_desktop_credential_snapshot()?;
-        let db_path = legacy_antigravity_state_db_path().ok();
+        let db_path = modules::antigravity_paths::legacy_state_db_path().ok();
         let db_snapshot = db_path
             .as_deref()
             .and_then(|p| modules::db::capture_state_db_auth_snapshot(p).ok());
@@ -781,6 +781,20 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
         let app_storage_snapshot = app_storage_path
             .as_deref()
             .and_then(|p| modules::db::capture_app_storage_onboarding_snapshot(p).ok());
+
+        if let Some(ref acc) = prev_acc {
+            if let Err(err) = save_outgoing_hot_account_from_backups(
+                acc,
+                &cred_snapshot,
+                db_snapshot.as_ref(),
+                app_storage_snapshot.as_ref(),
+            ) {
+                modules::logger::log_warn(&format!(
+                    "[NativeLogin] 回存原活跃账号本地快照失败: {}",
+                    err
+                ));
+            }
+        }
 
         let clear_res = (|| -> Result<(), String> {
             modules::antigravity_credential::clear_antigravity_desktop_credentials()?;
@@ -802,20 +816,7 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
         };
 
         if let Err(err) = clear_res {
-            let _ = modules::antigravity_credential::restore_desktop_credential_snapshot(
-                &backup.cred_snapshot,
-            );
-            if let (Some(ref p), Some(ref snap)) = (&backup.db_path, &backup.db_snapshot) {
-                let _ = modules::db::restore_state_db_auth_snapshot(p, snap);
-            }
-            if let (Some(ref p), Some(ref snap)) =
-                (&backup.app_storage_path, &backup.app_storage_snapshot)
-            {
-                let _ = modules::db::restore_app_storage_onboarding_snapshot(p, snap);
-            }
-            if backup.was_running {
-                let _ = modules::process::launch_antigravity();
-            }
+            restore_native_login_backup_sync(backup, false);
             return Err(err);
         }
 
@@ -824,9 +825,10 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
     .await
     .map_err(|e| format!("准备原生客户端登录环境失败: {}", e))??;
 
-    modules::logger::log_info("[NativeLogin] 已暂清登录态并拉起原版官方 Antigravity，等待用户原生登录...");
+    modules::logger::log_info(
+        "[NativeLogin] 已暂清登录态并拉起原版官方 Antigravity，等待用户原生登录...",
+    );
 
-    // 2. 每 1 秒轮询系统凭据（最长 10 分钟）
     let deadline = Instant::now() + Duration::from_secs(600);
     let launched_at = Instant::now();
     let mut missing_proc_ticks = 0u32;
@@ -867,7 +869,9 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
                 missing_proc_ticks += 1;
                 if missing_proc_ticks >= 2 {
                     rollback_native_login_backup(prep_res).await;
-                    return Err("检测到官方客户端在登录完成前已关闭，已自动恢复原活跃账号".to_string());
+                    return Err(
+                        "检测到官方客户端在登录完成前已关闭，已自动恢复原活跃账号".to_string()
+                    );
                 }
             } else {
                 missing_proc_ticks = 0;
@@ -879,7 +883,6 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
         "[NativeLogin] 已捕获新登录系统凭据，正在通过 2B 本地服务与本地状态读取邮箱、初始额度与完整快照...",
     );
 
-    // 3. 最长等待 10 秒，通过 2B 本机直连与本地 state.vscdb / app_storage 读取邮箱与初始额度（零 Google 云端请求）
     let mut live_snap = antigravity_capsule::LocalLiveAccountSnapshot::default();
     let panel_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < panel_deadline {
@@ -900,26 +903,31 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
         tokio::time::sleep(Duration::from_millis(800)).await;
     }
 
-    // 4. 纯本地补齐邮箱（2B -> state.vscdb -> app_storage.json）并捕获三端完整黑盒快照
-    let (local_db_email, local_app_email, full_snapshot) = tokio::task::spawn_blocking(|| {
-        let db_email = modules::antigravity_paths::legacy_state_db_path()
-            .ok()
-            .and_then(|p| modules::db::read_state_db_user_email(&p));
-        let app_email = modules::antigravity_paths::app_storage_json_path()
-            .ok()
-            .and_then(|p| modules::db::read_app_storage_last_login_email(&p));
+    let (local_email, full_snapshot) = tokio::task::spawn_blocking(|| {
         let snap = modules::db::capture_full_client_auth_snapshot().ok();
-        (db_email, app_email, snap)
+        let email = snap
+            .as_ref()
+            .and_then(modules::db::extract_email_from_client_auth_snapshot)
+            .or_else(|| {
+                modules::antigravity_paths::legacy_state_db_path()
+                    .ok()
+                    .and_then(|p| modules::db::read_state_db_user_email(&p))
+            })
+            .or_else(|| {
+                modules::antigravity_paths::app_storage_json_path()
+                    .ok()
+                    .and_then(|p| modules::db::read_app_storage_last_login_email(&p))
+            });
+        (email, snap)
     })
     .await
-    .unwrap_or((None, None, None));
+    .unwrap_or((None, None));
 
     let email = live_snap
         .email
         .clone()
         .filter(|e| e.contains('@'))
-        .or_else(|| local_db_email.filter(|e| e.contains('@')))
-        .or_else(|| local_app_email.filter(|e| e.contains('@')));
+        .or_else(|| local_email.filter(|e| e.contains('@')));
 
     let Some(email) = email else {
         rollback_native_login_backup(prep_res).await;
@@ -929,36 +937,14 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
         );
     };
 
-    let token_data = models::TokenData::new(
-        String::new(),
+    let saved_account = modules::import::persist_captured_local_account(
+        email,
         captured_refresh_token,
-        0,
-        Some(email.clone()),
-        live_snap.quota.as_ref().and_then(|q| q.project_id.clone()),
-        None,
-    );
-    let display_name = live_snap.display_name.clone();
-    let initial_quota = live_snap.quota.clone();
-
-    let saved_account = tokio::task::spawn_blocking(move || -> Result<models::Account, String> {
-        let mut acc = modules::account::upsert_account_full(
-            email,
-            display_name,
-            token_data,
-            initial_quota,
-            None,
-            None,
-            Some(true),
-            true,
-        )?;
-        if let Some(snap) = full_snapshot {
-            modules::account::update_account_auth_snapshot(&acc.id, snap.clone())?;
-            acc.auth_snapshot = Some(snap);
-        }
-        Ok(acc)
-    })
-    .await
-    .map_err(|e| format!("保存新登录账号失败: {}", e))??;
+        Some(live_snap),
+        full_snapshot,
+        "保存新登录账号失败",
+    )
+    .await?;
 
     modules::token_usage::record_explicit_account_switch(&saved_account.email);
     antigravity_capsule::invalidate_ls_quota_cache();
@@ -974,36 +960,18 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
     Ok(saved_account)
 }
 
-// ======================= 设置管理与轻量后台监听 =======================
-
-pub fn get_app_settings() -> UserConfig {
-    config::get_user_config()
-}
-
-pub fn get_telegram_bot_token_sync() -> String {
-    config::get_telegram_bot_token()
-}
-
-pub fn get_capsule_status_sync() -> CapsuleRuntimeStatus {
-    antigravity_capsule::get_runtime_status()
-}
-
-pub async fn refresh_active_account_quota() -> Result<String, String> {
-    antigravity_capsule::request_force_quota_refresh().await
-}
-
-pub fn query_token_usage_summary(
-    range: modules::token_usage::UsageRange,
-) -> modules::token_usage::UsageSummary {
-    modules::token_usage::query_summary(range)
-}
-
 pub async fn refresh_token_usage_now() -> Result<bool, String> {
     let changed = tokio::task::spawn_blocking(modules::token_usage::sync_now)
         .await
         .map_err(|e| format!("同步 Token 用量任务失败: {}", e))??;
     events::emit(AppEvent::TokenUsageUpdated);
     Ok(changed)
+}
+
+pub async fn clear_token_usage() -> Result<(), String> {
+    tokio::task::spawn_blocking(modules::token_usage::clear_usage_data)
+        .await
+        .map_err(|e| format!("清空用量统计任务异常: {}", e))?
 }
 
 pub async fn save_app_settings(
@@ -1021,6 +989,7 @@ pub async fn save_app_settings(
         .map_err(|e| format!("同步桌面快捷方式任务失败: {}", e))??;
     }
 
+    let has_new_tg_token = telegram_bot_token.is_some();
     if let Some(tok) = telegram_bot_token {
         tokio::task::spawn_blocking(move || config::save_telegram_bot_token(&tok))
             .await
@@ -1039,7 +1008,12 @@ pub async fn save_app_settings(
         }
     }
 
-    modules::telegram::sync_telegram_runtime();
+    if has_new_tg_token
+        || prev.telegram_enabled != saved.telegram_enabled
+        || prev.telegram_chat_id != saved.telegram_chat_id
+    {
+        let _ = tokio::task::spawn_blocking(modules::telegram::sync_telegram_runtime).await;
+    }
 
     if let Ok(status) = tokio::task::spawn_blocking(antigravity_capsule::get_runtime_status).await {
         events::emit(AppEvent::CapsuleStatusChanged(status));
@@ -1051,6 +1025,11 @@ pub fn cancel_auto_switch_countdown() {
     antigravity_capsule::cancel_pending_auto_rotate_by_user();
 }
 
+pub fn reset_auto_rotate_circuit_breaker() {
+    antigravity_capsule::reset_auto_rotate_circuit_breaker();
+    schedule_capsule_status_probe(Duration::from_millis(0));
+}
+
 pub async fn test_telegram_notification(
     token: String,
     chat_id: String,
@@ -1058,42 +1037,38 @@ pub async fn test_telegram_notification(
     modules::telegram::send_test_notification(&token, &chat_id).await
 }
 
-/// 启动轻量后台运行态监听（零定时云端刷新，仅按需同步客户端运行态、系统深浅色与 Telegram 控制面）
 pub fn start_background_schedulers() {
     modules::telegram::sync_telegram_runtime();
     modules::token_usage::start_background_sync();
 
     spawn(async {
-        let mut last_status: Option<(bool, bool, bool)> = None;
+        let mut last_status: Option<(bool, bool, bool, bool)> = None;
         let mut last_dark = crate::platform::window_state::detect_system_dark_mode();
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let watch_system_theme = config::get_user_config().theme == "system";
-            let probe = tokio::task::spawn_blocking(move || {
-                let status = antigravity_capsule::get_runtime_status();
-                let is_dark = if watch_system_theme {
-                    Some(crate::platform::window_state::detect_system_dark_mode())
-                } else {
-                    None
-                };
-                (status, is_dark)
-            })
-            .await
-            .ok();
+            let status_opt = tokio::task::spawn_blocking(antigravity_capsule::get_runtime_status)
+                .await
+                .ok();
 
-            if let Some((status, is_dark_opt)) = probe {
-                let busy = modules::account::ANTIGRAVITY_SWITCH_GATE.available_permits() == 0
-                    || is_native_login_capture_active();
-                let key = (status.antigravity_running, status.hub_connected, busy);
+            if let Some(status) = status_opt {
+                let busy = modules::account::ANTIGRAVITY_SWITCH_GATE.available_permits() == 0;
+                let key = (
+                    status.antigravity_running,
+                    status.hub_connected,
+                    status.auto_rotate_tripped,
+                    busy,
+                );
                 if last_status != Some(key) {
                     last_status = Some(key);
                     events::emit(AppEvent::CapsuleStatusChanged(status));
                 }
-                if let Some(is_dark) = is_dark_opt {
-                    if is_dark != last_dark {
-                        last_dark = is_dark;
-                        events::emit(AppEvent::SystemThemeChanged);
-                    }
+            }
+
+            if config::get_user_config().theme == "system" {
+                let is_dark = crate::platform::window_state::detect_system_dark_mode();
+                if is_dark != last_dark {
+                    last_dark = is_dark;
+                    events::emit(AppEvent::SystemThemeChanged);
                 }
             }
         }
@@ -1147,7 +1122,10 @@ mod tests {
     fn account_switch_cooldown_enforces_full_60s_window() {
         let base = Instant::now();
         let cooldown = Duration::from_secs(60);
-        assert_eq!(compute_switch_cooldown_remaining_secs(None, base, cooldown), None);
+        assert_eq!(
+            compute_switch_cooldown_remaining_secs(None, base, cooldown),
+            None
+        );
         assert_eq!(
             compute_switch_cooldown_remaining_secs(Some(base), base, cooldown),
             Some(60)

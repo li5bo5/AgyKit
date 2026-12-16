@@ -3,7 +3,6 @@ import { Theme } from "../theme.slint";
 import { ManagedAccountItem } from "../types.slint";
 import { KitButton, KitIconButton } from "../components/controls.slint";
 
-/// 账号管理弹窗（虚拟化 ListView 账号列表 + 行内二次确认删除 + 统一基础按钮与键盘焦点）
 export component AccountManagerModal inherits Rectangle {
     in property <[ManagedAccountItem]> accounts: [];
     in property <bool> any-switching: false;
@@ -77,7 +76,6 @@ export component AccountManagerModal inherits Rectangle {
                 padding: Theme.sp-2xl;
                 spacing: Theme.sp-lg;
 
-                // ===== 顶部标题栏 =====
                 HorizontalLayout {
                     height: 26px;
                     spacing: Theme.sp-md;
@@ -114,7 +112,6 @@ export component AccountManagerModal inherits Rectangle {
                     }
                 }
 
-                // ===== 中部自适应高度账号列表区（ListView 按需虚拟化）=====
                 if accounts.length == 0 : Rectangle {
                     height: 48px;
                     border-radius: Theme.r-panel;
@@ -267,7 +264,6 @@ export component AccountManagerModal inherits Rectangle {
                     }
                 }
 
-                // ===== 底部操作栏：主按钮靠右，统一层级 =====
                 if !native-login-pending : HorizontalLayout {
                     spacing: Theme.sp-md;
                     height: 34px;

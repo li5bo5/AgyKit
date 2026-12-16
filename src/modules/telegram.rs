@@ -1,21 +1,15 @@
-//! AgyKit 内置零驻留 Telegram 独立控制面与全场景通知模块
-//!
-//! 特点：
-//! - 关闭开关（或未配置 Token / Chat ID）时不启动任何后台协程、不分配轮询缓冲，零常驻运行内存；
-//! - 首次启动长轮询先以 `offset=-1&timeout=0` 排空离线积压的历史指令，严禁一开开关误执行旧命令；
-//! - 严格校验 `Chat ID` 白名单；所有通知与回执采用纯文本按 3800 字符安全分片，规避 MarkdownV2 转义报错丢消息；
-//! - 支持 `/acc`（兼容 `/account`）、`/acc <序号|关键词>`、`/refresh`、`/enable_all`、`/status`（兼容 `/statue`）、`/restart`、`/logs`。
-
 use crate::modules::{account, antigravity_capsule, config, logger, process, quota};
 use serde::Deserialize;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+// Telegram 单条上限 4096 字符；留余量按 3800 字符分片，统一纯文本发送以规避 MarkdownV2 转义丢消息
 const MAX_TG_MSG_CHARS: usize = 3800;
 
 struct TelegramWorkerHandle {
-    fingerprint: String,
+    token: String,
+    chat_ids: Vec<i64>,
     cancel_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -60,65 +54,78 @@ fn stop_worker_locked(slot: &mut Option<TelegramWorkerHandle>) {
     }
 }
 
-/// 根据当前配置同步 Telegram 控制面生命周期（关闭时立即停止，零后台协程、零内存占用）
 pub fn sync_telegram_runtime() {
     let cfg = config::get_user_config();
-    let token = config::get_telegram_bot_token();
-    let chat_ids = config::parse_telegram_chat_ids(&cfg.telegram_chat_id);
+    let chat_ids = if cfg.telegram_enabled {
+        config::parse_telegram_chat_ids(&cfg.telegram_chat_id)
+    } else {
+        Vec::new()
+    };
+
+    if !cfg.telegram_enabled || chat_ids.is_empty() {
+        if let Ok(mut slot) = worker_slot().lock() {
+            stop_worker_locked(&mut slot);
+        }
+        return;
+    }
+
+    let token_raw = config::get_telegram_bot_token();
+    let token_trimmed = token_raw.trim();
 
     let Ok(mut slot) = worker_slot().lock() else {
         return;
     };
 
-    if !cfg.telegram_enabled || token.trim().is_empty() || chat_ids.is_empty() {
+    if token_trimmed.is_empty() {
         stop_worker_locked(&mut slot);
         return;
     }
 
-    let fingerprint = format!(
-        "{:x}:{:?}",
-        md5::compute(token.as_bytes()),
-        chat_ids
-    );
     if slot
         .as_ref()
-        .is_some_and(|h| h.fingerprint == fingerprint)
+        .is_some_and(|h| h.token == token_trimmed && h.chat_ids == chat_ids)
     {
         return;
     }
 
     stop_worker_locked(&mut slot);
     let (cancel_tx, cancel_rx) = oneshot::channel();
+    let token_owned = token_trimmed.to_string();
     *slot = Some(TelegramWorkerHandle {
-        fingerprint,
+        token: token_owned.clone(),
+        chat_ids: chat_ids.clone(),
         cancel_tx: Some(cancel_tx),
     });
 
-    crate::service::spawn(run_telegram_polling_loop(token, chat_ids, cancel_rx));
+    crate::service::spawn(run_telegram_polling_loop(token_owned, chat_ids, cancel_rx));
 }
 
-/// 程序退出时立即中止 Telegram 轮询协程
 pub fn shutdown_telegram() {
     if let Ok(mut slot) = worker_slot().lock() {
         stop_worker_locked(&mut slot);
     }
 }
 
-/// 若已启用且配置了有效的 Bot Token 与白名单 Chat ID，则异步向全部白名单会话推送纯文本通知
 pub fn notify_if_enabled(text: impl Into<String>) {
     let cfg = config::get_user_config();
     if !cfg.telegram_enabled {
         return;
     }
-    let token = config::get_telegram_bot_token();
     let chat_ids = config::parse_telegram_chat_ids(&cfg.telegram_chat_id);
-    if token.trim().is_empty() || chat_ids.is_empty() {
+    if chat_ids.is_empty() {
         return;
     }
     let message = text.into();
     crate::service::spawn(async move {
+        let token = tokio::task::spawn_blocking(config::get_telegram_bot_token)
+            .await
+            .unwrap_or_default();
+        let token = token.trim();
+        if token.is_empty() {
+            return;
+        }
         for chat_id in chat_ids {
-            if let Err(err) = send_plain_message(&token, chat_id, &message).await {
+            if let Err(err) = send_plain_message(token, chat_id, &message).await {
                 logger::log_warn(&format!(
                     "[Telegram] 推送通知失败 (chat_id={}): {}",
                     chat_id, err
@@ -128,7 +135,6 @@ pub fn notify_if_enabled(text: impl Into<String>) {
     });
 }
 
-/// 供设置页「测试推送」按钮校验 Token 与 Chat IDs 连通性
 pub async fn send_test_notification(token: &str, chat_id_raw: &str) -> Result<String, String> {
     let token = token.trim();
     if token.is_empty() {
@@ -156,7 +162,9 @@ pub async fn send_test_notification(token: &str, chat_id_raw: &str) -> Result<St
         }
     }
     if sent == 0 {
-        return Err(first_err.unwrap_or_else(|| "测试推送失败，请检查网络代理、Bot Token 与 Chat ID".to_string()));
+        return Err(first_err.unwrap_or_else(|| {
+            "测试推送失败，请检查网络代理、Bot Token 与 Chat ID".to_string()
+        }));
     }
     Ok(format!("测试消息已发送至 {} 个 Telegram 会话", sent))
 }
@@ -292,7 +300,7 @@ async fn fetch_updates(
     let parsed: TgUpdatesResponse = resp
         .json()
         .await
-        .map_err(|e| format!("解析 Telegram 响应失败: {}", e))?;
+        .map_err(|e| format!("解析 Telegram 响应失败: {}", e.without_url()))?;
     if !parsed.ok {
         return Err("Telegram API 返回 ok=false".to_string());
     }
@@ -309,30 +317,36 @@ async fn run_telegram_polling_loop(
         allowed_chat_ids.len()
     ));
 
-    // 启动首轮排空离线期间积压的历史指令（offset=-1, timeout=0），严禁开机即误执行历史旧指令
+    // 启动阶段必须先成功完成一次 offset=-1&timeout=0 排空离线积压更新，避免开机代理延迟导致重放历史指令
     let mut next_offset: Option<i64> = None;
-    let drain_res = tokio::select! {
-        _ = &mut cancel_rx => return,
-        res = fetch_updates(&token, Some(-1), 0) => res,
-    };
-    if let Ok(updates) = drain_res {
-        if let Some(max_id) = updates.iter().map(|u| u.update_id).max() {
-            next_offset = Some(max_id + 1);
-            logger::log_info(&format!(
-                "[Telegram] 启动已排空离线积压消息，起始 offset={}",
-                max_id + 1
-            ));
-        }
-    }
-
+    let mut drained = false;
     let mut backoff_secs = 2u64;
+
     loop {
-        let poll_res = tokio::select! {
-            _ = &mut cancel_rx => break,
-            res = fetch_updates(&token, next_offset, 25) => res,
+        let poll_res = if !drained {
+            tokio::select! {
+                _ = &mut cancel_rx => break,
+                res = fetch_updates(&token, Some(-1), 0) => res,
+            }
+        } else {
+            tokio::select! {
+                _ = &mut cancel_rx => break,
+                res = fetch_updates(&token, next_offset, 25) => res,
+            }
         };
 
         match poll_res {
+            Ok(updates) if !drained => {
+                drained = true;
+                backoff_secs = 2;
+                if let Some(max_id) = updates.iter().map(|u| u.update_id).max() {
+                    next_offset = Some(max_id + 1);
+                    logger::log_info(&format!(
+                        "[Telegram] 启动已排空离线积压消息，起始 offset={}",
+                        max_id + 1
+                    ));
+                }
+            }
             Ok(updates) => {
                 backoff_secs = 2;
                 for upd in updates {
@@ -355,8 +369,10 @@ async fn run_telegram_polling_loop(
             }
             Err(err) => {
                 logger::log_warn(&format!(
-                    "[Telegram] 长轮询失败（{}s 后重试）: {}",
-                    backoff_secs, err
+                    "[Telegram] {}失败（{}s 后重试）: {}",
+                    if drained { "长轮询" } else { "启动排空积压消息" },
+                    backoff_secs,
+                    err
                 ));
                 let sleep_dur = Duration::from_secs(backoff_secs);
                 backoff_secs = (backoff_secs * 2).min(30);
@@ -377,7 +393,7 @@ fn parse_bot_command(raw: &str) -> Option<(String, String)> {
     let first_line = trimmed.lines().next()?.trim();
     let mut parts = first_line.splitn(2, char::is_whitespace);
     let head = parts.next()?.trim_start_matches('/');
-    // 兼容 `/account@MyBotName` 格式
+    // 剥离群聊中的 @BotName 后缀
     let cmd = head.split('@').next()?.trim().to_ascii_lowercase();
     if cmd.is_empty() {
         return None;
@@ -422,7 +438,11 @@ fn format_telegram_accounts_list() -> String {
         Err(err) => return format!("❌ 读取本地账号库失败：{}", err),
     };
     let current_id = crate::modules::get_current_account_id().ok().flatten();
-    format_telegram_accounts_list_from(&accounts, current_id.as_deref(), chrono::Utc::now().timestamp())
+    format_telegram_accounts_list_from(
+        &accounts,
+        current_id.as_deref(),
+        chrono::Utc::now().timestamp(),
+    )
 }
 
 fn format_telegram_accounts_list_from(
@@ -460,7 +480,8 @@ fn format_telegram_accounts_list_from(
                 let fmt_pair = |h5: Option<&crate::models::quota::ModelQuota>,
                                 wk: Option<&crate::models::quota::ModelQuota>|
                  -> String {
-                    let wk_proj = wk.map(|s| quota::project_bucket(quota::BucketKind::Weekly, s, now_ts));
+                    let wk_proj =
+                        wk.map(|s| quota::project_bucket(quota::BucketKind::Weekly, s, now_ts));
                     let mut p = Vec::new();
                     if quota::should_display_five_hour_bucket(wk_proj.as_ref()) {
                         if let Some(s) = h5 {
@@ -509,10 +530,7 @@ fn format_telegram_accounts_list_from(
 }
 
 async fn handle_account_cmd(token: &str, chat_id: i64, arg: &str) {
-    if arg.is_empty()
-        || arg.eq_ignore_ascii_case("list")
-        || arg.eq_ignore_ascii_case("ls")
-    {
+    if arg.is_empty() || arg.eq_ignore_ascii_case("list") || arg.eq_ignore_ascii_case("ls") {
         let text = tokio::task::spawn_blocking(format_telegram_accounts_list)
             .await
             .unwrap_or_else(|_| "读取账号列表失败".to_string());
@@ -537,9 +555,7 @@ async fn handle_account_cmd(token: &str, chat_id: i64, arg: &str) {
                 }
                 Ok((acc.id.clone(), acc.email.clone()))
             }
-            account::AccountLookupResult::NoAccounts => {
-                Err("暂无已保存账号。".to_string())
-            }
+            account::AccountLookupResult::NoAccounts => Err("暂无已保存账号。".to_string()),
             account::AccountLookupResult::OutOfRange { index, total } => {
                 Err(format!("序号 {} 超出范围（有效范围 1..={}）。", index, total))
             }
@@ -588,13 +604,13 @@ async fn handle_account_cmd(token: &str, chat_id: i64, arg: &str) {
         token,
         chat_id,
         &format!(
-            "⏳ 正在切换至 {}，并执行 10~30s 客户端启动健康检查，请稍候…",
+            "⏳ 正在切换至 {}，并执行 10~20s 客户端启动健康检查，请稍候…",
             target_email
         ),
     )
     .await;
 
-    // 统一走 perform_switch_account_internal，内部会自动完成健康检查并统一向 TG 推送成败结果
+    // 健康检查、AccountsChanged 事件及成功/失败通知均由 perform_switch_account_internal 内部统一分发
     if let Err(err) = crate::service::perform_switch_account_internal(
         target_id,
         crate::service::SwitchTriggerSource::Telegram,
@@ -602,8 +618,6 @@ async fn handle_account_cmd(token: &str, chat_id: i64, arg: &str) {
     .await
     {
         logger::log_warn(&format!("[Telegram] 远程切号失败 ({}): {}", target_email, err));
-    } else {
-        crate::events::emit(crate::events::AppEvent::AccountsChanged);
     }
 }
 
@@ -669,7 +683,8 @@ async fn handle_restart_cmd(token: &str, chat_id: i64) {
             if alive {
                 format!("✅ Antigravity 已重启上线（PID: {}）", pid)
             } else {
-                "⚠️ 已触发重启但 4 秒后未检测到 Antigravity 进程，请发送 /logs 查看详情。".to_string()
+                "⚠️ 已触发重启但 4 秒后未检测到 Antigravity 进程，请发送 /logs 查看详情。"
+                    .to_string()
             }
         }
         Err(err) => format!("❌ 重启 Antigravity 失败：{}", err),
@@ -730,16 +745,17 @@ fn compact_tg_info_message(msg: &str) -> String {
             other if !other.is_empty() => other,
             _ => "已完成",
         };
-        return format!("[切号] 完成 → {}（{}s，{}，{}）", target, total_s, source, health);
+        return format!(
+            "[切号] 完成 → {}（{}s，{}，{}）",
+            target, total_s, source, health
+        );
     }
     if msg.starts_with("AgyKit v") && msg.contains("启动") {
-        let ver = msg
-            .split_whitespace()
-            .nth(1)
-            .unwrap_or("v?");
+        let ver = msg.split_whitespace().nth(1).unwrap_or("v?");
         return format!("[启动] AgyKit {}", ver);
     }
-    if let Some(rest) = msg.strip_prefix("[Telegram] 启动内置控制面长轮询（白名单会话数=") {
+    if let Some(rest) = msg.strip_prefix("[Telegram] 启动内置控制面长轮询（白名单会话数=")
+    {
         let cnt = rest.trim_end_matches('）');
         return format!("[TG] 控制面已启动（白名单 {}）", cnt);
     }
@@ -759,7 +775,6 @@ fn compact_tg_info_message(msg: &str) -> String {
     msg.to_string()
 }
 
-/// 精简格式化 Telegram `/logs` 视图：仅保留 `HH:MM:SS`、过滤底层重复流水、始终保留 WARN/ERROR
 fn format_telegram_logs(raw: &str, max_entries: usize) -> String {
     let mut entries = Vec::new();
     for line in raw.lines() {
@@ -784,7 +799,11 @@ fn format_telegram_logs(raw: &str, max_entries: usize) -> String {
     let keep = max_entries.max(1);
     let start = entries.len().saturating_sub(keep);
     let selected = &entries[start..];
-    format!("📄 最近日志（共 {} 条）\n\n{}", selected.len(), selected.join("\n"))
+    format!(
+        "📄 最近日志（共 {} 条）\n\n{}",
+        selected.len(),
+        selected.join("\n")
+    )
 }
 
 async fn handle_logs_cmd(token: &str, chat_id: i64) {
@@ -871,7 +890,9 @@ mod tests {
         assert!(!formatted.contains("日志系统已完成初始化"));
         assert!(!formatted.contains("offset="));
         assert!(formatted.contains("16:46:17 [切号] 开始 → li***9@g***l.com（主窗口手动）"));
-        assert!(formatted.contains("16:46:31 [切号] 完成 → li***9@g***l.com（15.0s，主窗口手动，凭据已对齐）"));
+        assert!(formatted.contains(
+            "16:46:31 [切号] 完成 → li***9@g***l.com（15.0s，主窗口手动，凭据已对齐）"
+        ));
         assert!(formatted.contains("18:19:22 [启动] AgyKit v1.2.0"));
         assert!(formatted.contains("18:19:22 [TG] 控制面已启动（白名单 1）"));
         assert!(formatted.contains("18:19:25 ⚠ [Telegram] 长轮询失败（2s 后重试）: timeout"));
@@ -879,7 +900,8 @@ mod tests {
     }
 
     #[test]
-    fn format_telegram_accounts_list_uses_compact_g_c_and_hides_five_hour_on_weekly_zero_or_reset() {
+    fn format_telegram_accounts_list_uses_compact_g_c_and_hides_five_hour_on_weekly_zero_or_reset()
+    {
         let base = 1_700_000_000i64;
         let past = chrono::DateTime::from_timestamp(base - 60, 0)
             .unwrap()
@@ -894,17 +916,14 @@ mod tests {
             3600,
             Some("gm@gmail.com".into()),
             None,
-            None,
         );
         let mut acc = crate::models::Account::new("a1".into(), "gm@gmail.com".into(), token);
         acc.custom_label = Some("Pro".into());
         let mut q = crate::models::QuotaData::new();
         q.subscription_tier = Some("g1-pro-tier".into());
         q.has_paid_pro_lock = Some(false);
-        // Gemini：已重置休眠态 -> 隐藏 5h，仅显示 Week 已重置
         q.add_model("gemini-weekly".into(), None, 0, past);
         q.add_model("gemini-5h".into(), None, 100, String::new());
-        // Claude：周额度 0% -> 隐藏 5h，仅显示 Week 0% (1d6h)
         q.add_model("3p-weekly".into(), None, 0, wk_future);
         q.add_model("3p-5h".into(), None, 100, String::new());
         acc.quota = Some(q);

@@ -3,12 +3,6 @@ import { AccountCardData } from "../types.slint";
 import { KitButton, KitIconButton } from "controls.slint";
 import { UsageRow } from "usage_ring.slint";
 
-/// 单张账号卡片：
-/// - 当前活跃卡四周呈柔和浅蓝边框与轻微外发光，无左侧竖条；
-/// - 整张卡片非按钮区域均支持按住拖动排序（4px 位移阈值防误触）；
-/// - 第 1 行：邮箱 + 归属地紧凑图标按钮；
-/// - 第 2 行：状态/紧凑贴合文字的启用切换 + 原位身份标签下拉触发器 + 独立操作按钮；
-/// - 配额区：Gemini / Claude 分组 + Week / 5h 全宽紧凑横向进度条。
 export component AccountCard inherits Rectangle {
     in property <AccountCardData> account;
     in property <int> slot-index: -1;
@@ -18,19 +12,21 @@ export component AccountCard inherits Rectangle {
     in property <length> grid-stride-x: 0px;
     in property <length> grid-stride-y: 0px;
     in property <bool> is-ghost: false;
-    in property <bool> is-dragging: false;
-    in property <bool> is-drag-over: false;
     in property <bool> any-switching: false;
     in property <bool> client-running: false;
     in property <bool> refreshing-quota: false;
+
+    property <bool> is-dragging: !root.is-ghost && root.slot-index >= 0 && root.dragging-index == root.slot-index;
+    property <bool> is-drag-over: !root.is-ghost && root.slot-index >= 0 && root.dragging-index >= 0
+        && root.drag-over-index == root.slot-index && root.dragging-index != root.slot-index;
 
     callback switch-clicked(string);
     callback refresh-quota-clicked(string);
     callback country-clicked(string);
     callback toggle-enabled-clicked(string, bool);
     callback label-dropdown-clicked(string, string, length, length, length);
-    callback drag-started(string, int, length, length, length, length);
-    callback drag-pointer-moved(string, length, length);
+    callback drag-started(int, length, length, length, length);
+    callback drag-pointer-moved(int, length, length);
     callback drag-released();
 
     pure function compute-shifted-index() -> int {
@@ -67,7 +63,7 @@ export component AccountCard inherits Rectangle {
     height: body.preferred-height;
     background: transparent;
 
-    // 底层 TouchArea 槽位在拖拽期间保持原地静止（防指针坐标正反馈抽搐），视觉层 `card-surface` 独立平滑位移动画
+    // 通过 card-surface 位移实现让位动画而不改动父网格布局；被拖卡片自身 target-shift 恒为 0，避免指针坐标正反馈抖动
     card-surface := Rectangle {
         x: root.target-shift-x;
         y: root.target-shift-y;
@@ -93,7 +89,7 @@ export component AccountCard inherits Rectangle {
             easing: cubic-bezier(0.2, 0.8, 0.2, 1.0);
         }
 
-        // 全卡底层拖拽触发热区（位于 4 个交互按钮下方，平时保持常规箭头光标，按住移动超过 4px 启动拖拽排序并切换抓手）
+        // 拖拽热区须置于 body 之前（底层 Z 序），确保卡片内交互控件优先响应点击，空白区触发 4px 阈值拖拽
         card-drag-ta := TouchArea {
             width: 100%;
             height: 100%;
@@ -122,7 +118,6 @@ export component AccountCard inherits Rectangle {
                     {
                         self.drag-active = true;
                         root.drag-started(
-                            account.id,
                             root.slot-index,
                             root.width,
                             root.height,
@@ -132,7 +127,7 @@ export component AccountCard inherits Rectangle {
                     }
                     if self.drag-active {
                         root.drag-pointer-moved(
-                            account.id,
+                            root.slot-index,
                             self.mouse-x - self.pressed-x,
                             self.mouse-y - self.pressed-y
                         );
@@ -145,11 +140,9 @@ export component AccountCard inherits Rectangle {
             padding: Theme.sp-lg;
             spacing: 10px;
 
-            // ===== 头部两行 =====
             VerticalLayout {
                 spacing: Theme.sp-sm;
 
-                // 第 1 行：邮箱 + 归属地外链图标按钮
                 HorizontalLayout {
                     spacing: Theme.sp-sm;
                     height: Theme.h-ctrl-xs;
@@ -181,7 +174,7 @@ export component AccountCard inherits Rectangle {
                         }
                     }
 
-                    KitIconButton {
+                    country-btn := KitIconButton {
                         width: 22px;
                         height: 22px;
                         radius: Theme.r-badge;
@@ -194,12 +187,10 @@ export component AccountCard inherits Rectangle {
                     }
                 }
 
-                // 第 2 行：左侧贴合文字的状态/启用切换 + 弹性空白 + 贴合文字的身份标签 + 唯一操作按钮
                 HorizontalLayout {
                     spacing: Theme.sp-sm;
                     height: Theme.h-ctrl-xs;
 
-                    // 当前活跃号：静态纯文本状态指示
                     if account.is-current : HorizontalLayout {
                         horizontal-stretch: 0;
                         spacing: 5px;
@@ -225,7 +216,6 @@ export component AccountCard inherits Rectangle {
                         }
                     }
 
-                    // 非当前号：宽度严格贴合文字的启用/停用切换按钮
                     if !account.is-current : Rectangle {
                         horizontal-stretch: 0;
                         width: enable-row.preferred-width;
@@ -297,7 +287,6 @@ export component AccountCard inherits Rectangle {
                         background: transparent;
                     }
 
-                    // 身份标签（严格贴合文字宽度 + 高对比度语义文字色 + 原位下拉菜单锚点）
                     label-chip := Rectangle {
                         horizontal-stretch: 0;
                         width: label-row.preferred-width;
@@ -374,7 +363,6 @@ export component AccountCard inherits Rectangle {
                         }
                     }
 
-                    // 唯一主操作按钮
                     KitButton {
                         property <bool> action-enabled: account.is-current
                             ? (root.client-running && !root.any-switching && !root.refreshing-quota)
@@ -391,7 +379,9 @@ export component AccountCard inherits Rectangle {
                             ? (root.refreshing-quota ? "刷新中..." : "刷新额度")
                             : !account.enabled
                                 ? "已停用"
-                                : account.is-switching ? "切换中..." : "切换";
+                                : account.is-switching
+                                    ? (account.switching-stage != "" ? account.switching-stage : "切换中...")
+                                    : "切换";
                         clicked => {
                             if account.is-current {
                                 root.refresh-quota-clicked(account.id);
@@ -403,7 +393,6 @@ export component AccountCard inherits Rectangle {
                 }
             }
 
-            // ===== 额度面板（Gemini / Claude 分组 + Week / 5h 紧凑全宽横向进度条）=====
             Rectangle {
                 height: quota-col.preferred-height;
                 border-radius: Theme.r-panel;
@@ -465,6 +454,28 @@ export component AccountCard inherits Rectangle {
                         }
                     }
                 }
+            }
+        }
+
+        if country-btn.hovered && !root.is-ghost : Rectangle {
+            x: Math.max(8px, parent.width - self.width - 36px);
+            y: 12px;
+            width: country-tip-lbl.preferred-width + 12px;
+            height: 20px;
+            border-radius: Theme.r-badge;
+            border-width: 1px;
+            border-color: Theme.border-strong;
+            background: Theme.card;
+            drop-shadow-blur: 6px;
+            drop-shadow-color: Theme.shadow-toast;
+            drop-shadow-offset-y: 2px;
+
+            country-tip-lbl := Text {
+                text: "账号归属地核验";
+                font-size: Theme.fs-caption;
+                color: Theme.text-sec;
+                horizontal-alignment: center;
+                vertical-alignment: center;
             }
         }
     }

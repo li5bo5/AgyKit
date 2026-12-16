@@ -1,14 +1,16 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::models::{Account, AccountIndex, AccountSummary, QuotaData, TokenData};
+use crate::models::{
+    Account, AccountIndex, AccountSummary, ClientAuthSnapshot, QuotaData, TokenData,
+};
 use crate::modules;
 
 static ACCOUNT_INDEX_LOCK: std::sync::LazyLock<Mutex<()>> =
     std::sync::LazyLock::new(|| Mutex::new(()));
-// 主界面、Hook、Telegram 与自动切号共用同一把互斥信号量，防止并发切号竞态
+// 切号（主界面/Telegram/自动）、原生登录捕获与客户端重启共用互斥信号量，防止并发竞态
 pub(crate) static ANTIGRAVITY_SWITCH_GATE: std::sync::LazyLock<
     std::sync::Arc<tokio::sync::Semaphore>,
 > = std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
@@ -25,6 +27,15 @@ static LIST_ACCOUNTS_CACHE: std::sync::LazyLock<Mutex<Option<ListAccountsCacheEn
     std::sync::LazyLock::new(|| Mutex::new(None));
 static LIST_ACCOUNTS_LOAD_LOCK: std::sync::LazyLock<Mutex<()>> =
     std::sync::LazyLock::new(|| Mutex::new(()));
+static LAST_SKIPPED_CORRUPTED_ACCOUNT_IDS: std::sync::LazyLock<Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub fn get_last_skipped_corrupted_account_ids() -> Vec<String> {
+    LAST_SKIPPED_CORRUPTED_ACCOUNT_IDS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
 
 const LIST_ACCOUNTS_CACHE_TTL_MS: u64 = 2500;
 
@@ -38,46 +49,53 @@ struct ListAccountsCacheEntry {
     current_account_id: Option<String>,
 }
 
+fn file_corrupted_error(file_name: &str, file_path: &str, original_error: &str) -> String {
+    format!(
+        "数据文件 {} 已损坏或无法读取（路径: {}，原因: {}）",
+        file_name, file_path, original_error
+    )
+}
+
 fn invalidate_list_accounts_cache() {
     if let Ok(mut cache) = LIST_ACCOUNTS_CACHE.lock() {
         *cache = None;
     }
 }
 
-fn read_list_accounts_cache() -> Option<Vec<Account>> {
+fn with_valid_list_accounts_cache<T>(
+    f: impl FnOnce(&ListAccountsCacheEntry) -> Option<T>,
+) -> Option<T> {
     let Ok(cache) = LIST_ACCOUNTS_CACHE.lock() else {
         return None;
     };
-
     let entry = cache.as_ref()?;
-
     if entry.cached_at.elapsed() > Duration::from_millis(LIST_ACCOUNTS_CACHE_TTL_MS) {
         return None;
     }
+    f(entry)
+}
 
-    Some(entry.accounts.clone())
+fn read_list_accounts_cache() -> Option<Vec<Account>> {
+    with_valid_list_accounts_cache(|entry| Some(entry.accounts.clone()))
 }
 
 fn read_cached_current_account_id() -> Option<Option<String>> {
-    let Ok(cache) = LIST_ACCOUNTS_CACHE.lock() else {
-        return None;
-    };
-    let entry = cache.as_ref()?;
-    if entry.cached_at.elapsed() > Duration::from_millis(LIST_ACCOUNTS_CACHE_TTL_MS) {
-        return None;
-    }
-    Some(entry.current_account_id.clone())
+    with_valid_list_accounts_cache(|entry| Some(entry.current_account_id.clone()))
+}
+
+fn read_cached_current_account_brief() -> Option<Option<(String, String)>> {
+    with_valid_list_accounts_cache(|entry| match entry.current_account_id.as_deref() {
+        None => Some(None),
+        Some(cid) => entry
+            .accounts
+            .iter()
+            .find(|a| a.id == cid)
+            .map(|a| Some((a.id.clone(), a.email.clone()))),
+    })
 }
 
 fn read_cached_current_account() -> Option<Option<Account>> {
-    let Ok(cache) = LIST_ACCOUNTS_CACHE.lock() else {
-        return None;
-    };
-    let entry = cache.as_ref()?;
-    if entry.cached_at.elapsed() > Duration::from_millis(LIST_ACCOUNTS_CACHE_TTL_MS) {
-        return None;
-    }
-    match entry.current_account_id.as_deref() {
+    with_valid_list_accounts_cache(|entry| match entry.current_account_id.as_deref() {
         None => Some(None),
         Some(cid) => entry
             .accounts
@@ -85,7 +103,7 @@ fn read_cached_current_account() -> Option<Option<Account>> {
             .find(|a| a.id == cid)
             .cloned()
             .map(Some),
-    }
+    })
 }
 
 fn write_list_accounts_cache(accounts: &[Account], current_account_id: Option<String>) {
@@ -98,10 +116,7 @@ fn write_list_accounts_cache(accounts: &[Account], current_account_id: Option<St
     }
 }
 
-fn deserialize_account_from_storage(
-    account_path: &PathBuf,
-    content: &str,
-) -> Result<Account, String> {
+fn deserialize_account_from_storage(account_path: &Path, content: &str) -> Result<Account, String> {
     use sha2::{Digest, Sha256};
 
     let account = match decode_account_storage_snapshot(content) {
@@ -145,21 +160,13 @@ fn deserialize_account_from_storage(
 }
 
 fn decode_account_storage_snapshot(content: &str) -> Result<Account, String> {
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let value = serde_json::from_str::<serde_json::Value>(content)
-        .map_err(|e| format!("解析账号数据失败: {}", e))?;
-    if value.get("ciphertext").is_some() {
-        return modules::secure_account_storage::deserialize_encrypted_snapshot(content);
-    }
-    serde_json::from_value::<Account>(value).map_err(|e| format!("解析账号数据失败: {}", e))
+    modules::secure_account_storage::decode_envelope_or_plaintext(content)
 }
 
-/// 获取统一数据目录路径（收口至 `modules::data_paths::get_data_dir`）
 fn get_data_dir() -> Result<PathBuf, String> {
     modules::data_paths::get_data_dir()
 }
 
-/// 获取账号目录路径
 fn get_accounts_dir() -> Result<PathBuf, String> {
     let data_dir = get_data_dir()?;
     let accounts_dir = data_dir.join(ACCOUNTS_DIR);
@@ -196,12 +203,7 @@ fn repair_account_index_from_details_unlocked(reason: &str) -> Result<Option<Acc
         return Ok(None);
     }
 
-    crate::modules::account_index_repair::sort_accounts_by_recency(
-        &mut accounts,
-        |account| account.last_used,
-        |account| account.created_at,
-        |account| account.id.as_str(),
-    );
+    crate::modules::account_index_repair::sort_accounts_by_recency(&mut accounts);
 
     let mut index = AccountIndex::new();
     index.accounts = accounts
@@ -248,7 +250,7 @@ fn repair_account_index_from_details_unlocked(reason: &str) -> Result<Option<Acc
     Ok(Some(index))
 }
 
-/// 内部加载账号索引（调用方必须已持有 `ACCOUNT_INDEX_LOCK`）
+/// 调用方必须已持有 ACCOUNT_INDEX_LOCK
 fn load_account_index_unlocked() -> Result<AccountIndex, String> {
     let data_dir = get_data_dir()?;
     let index_path = data_dir.join(ACCOUNTS_INDEX);
@@ -288,7 +290,7 @@ fn load_account_index_unlocked() -> Result<AccountIndex, String> {
             if let Some(index) = repair_account_index_from_details_unlocked("索引文件损坏")? {
                 return Ok(index);
             }
-            Err(crate::error::file_corrupted_error(
+            Err(file_corrupted_error(
                 ACCOUNTS_INDEX,
                 &index_path.to_string_lossy(),
                 &e.to_string(),
@@ -297,7 +299,6 @@ fn load_account_index_unlocked() -> Result<AccountIndex, String> {
     }
 }
 
-/// 加载账号索引（并发安全，内部加锁保护修复与读盘）
 fn load_account_index() -> Result<AccountIndex, String> {
     let _lock = ACCOUNT_INDEX_LOCK
         .lock()
@@ -305,7 +306,6 @@ fn load_account_index() -> Result<AccountIndex, String> {
     load_account_index_unlocked()
 }
 
-/// 保存账号索引
 fn save_account_index(index: &AccountIndex) -> Result<(), String> {
     let data_dir = get_data_dir()?;
     let index_path = data_dir.join(ACCOUNTS_INDEX);
@@ -319,7 +319,6 @@ fn save_account_index(index: &AccountIndex) -> Result<(), String> {
     Ok(())
 }
 
-/// 加载账号数据
 pub fn load_account(account_id: &str) -> Result<Account, String> {
     let accounts_dir = get_accounts_dir()?;
     let account_path = accounts_dir.join(format!("{}.json", account_id));
@@ -349,32 +348,24 @@ pub fn load_account(account_id: &str) -> Result<Account, String> {
         if q.project_id.is_none() && q.is_gcp_tos == Some(true) {
             q.is_gcp_tos = None;
         }
-        modules::quota::reconcile_summary_buckets_with_models(q);
     }
     Ok(account)
 }
 
-/// 保存账号数据
 fn save_account(account: &Account) -> Result<(), String> {
     let accounts_dir = get_accounts_dir()?;
     let account_path = accounts_dir.join(format!("{}.json", account.id));
 
-    crate::modules::secure_account_storage::write_account_preserving_switch_time(
-        &account_path, "antigravity", account)?;
+    crate::modules::secure_account_storage::write_account_encrypted(
+        &account_path,
+        "antigravity",
+        account,
+    )?;
     invalidate_list_accounts_cache();
     Ok(())
 }
 
-fn normalize_optional_note_value(value: String) -> Option<String> {
-    let trimmed = value.trim().to_string();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
-}
-
-/// 更新账号手动身份标签（Ultra / Pro / Pixel / Edu / Free）
+/// 传入 Some("") 清除标签，None 保持不变；非空值须为 Ultra / Pro / Pixel / Edu / Free
 pub fn update_account_preferences(
     account_id: &str,
     custom_label: Option<String>,
@@ -397,7 +388,6 @@ pub fn update_account_preferences(
     Ok(account)
 }
 
-/// 更新账号手动启用状态（当前正在使用的活跃账号不可停用）
 pub fn set_account_enabled(account_id: &str, enabled: bool) -> Result<Account, String> {
     let _lock = ACCOUNT_INDEX_LOCK
         .lock()
@@ -412,7 +402,7 @@ pub fn set_account_enabled(account_id: &str, enabled: bool) -> Result<Account, S
     Ok(account)
 }
 
-/// 一键启用全部停用账号，返回 `(本次新启用数, 总账号数)`
+/// 返回 (本次新启用数, 总账号数)
 pub fn enable_all_accounts() -> Result<(usize, usize), String> {
     let _lock = ACCOUNT_INDEX_LOCK
         .lock()
@@ -431,7 +421,6 @@ pub fn enable_all_accounts() -> Result<(usize, usize), String> {
     Ok((newly_enabled, total))
 }
 
-/// 列出所有账号
 pub fn list_accounts() -> Result<Vec<Account>, String> {
     if let Some(accounts) = read_list_accounts_cache() {
         return Ok(accounts);
@@ -447,6 +436,7 @@ pub fn list_accounts() -> Result<Vec<Account>, String> {
 
     let index = load_account_index()?;
     let mut accounts = Vec::new();
+    let mut skipped_corrupted_ids = Vec::new();
 
     for summary in &index.accounts {
         match load_account(&summary.id) {
@@ -455,6 +445,7 @@ pub fn list_accounts() -> Result<Vec<Account>, String> {
             }
             Err(e) => {
                 modules::logger::log_error(&format!("加载账号失败: {}", e));
+                skipped_corrupted_ids.push(summary.id.clone());
             }
         }
     }
@@ -466,6 +457,10 @@ pub fn list_accounts() -> Result<Vec<Account>, String> {
         ));
     }
 
+    if let Ok(mut skipped) = LAST_SKIPPED_CORRUPTED_ACCOUNT_IDS.lock() {
+        *skipped = skipped_corrupted_ids;
+    }
+
     write_list_accounts_cache(&accounts, index.current_account_id.clone());
     Ok(accounts)
 }
@@ -475,12 +470,6 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 }
 
 fn is_strict_account_identity_match(existing: &Account, email: &str, token: &TokenData) -> bool {
-    if let Some(session_id) = non_empty(token.session_id.as_deref()) {
-        if non_empty(existing.token.session_id.as_deref()) == Some(session_id) {
-            return true;
-        }
-    }
-
     if let Some(refresh_token) = non_empty(Some(token.refresh_token.as_str())) {
         if non_empty(Some(existing.token.refresh_token.as_str())) == Some(refresh_token) {
             return true;
@@ -498,8 +487,7 @@ fn is_strict_account_identity_match(existing: &Account, email: &str, token: &Tok
     false
 }
 
-/// 生成基于邮箱的确定性账号存储 ID（与 Codex 等平台对齐）
-pub fn build_account_storage_id(email: &str) -> String {
+fn build_account_storage_id(email: &str) -> String {
     let seed = email.trim().to_lowercase();
     format!("antigravity_{:x}", md5::compute(seed.as_bytes()))
 }
@@ -566,17 +554,12 @@ fn find_matching_account_id(
     Ok(None)
 }
 
-/// 添加或更新账号（支持一并写入初始配额、标签、备注、启用状态以及设为当前活跃热账号）
-#[allow(clippy::too_many_arguments)]
 pub fn upsert_account_full(
     email: String,
     name: Option<String>,
     token: TokenData,
     initial_quota: Option<QuotaData>,
-    custom_label: Option<String>,
-    notes: Option<String>,
-    enabled: Option<bool>,
-    set_as_current: bool,
+    auth_snapshot: Option<ClientAuthSnapshot>,
 ) -> Result<Account, String> {
     let email = email.trim().to_string();
     let _lock = ACCOUNT_INDEX_LOCK
@@ -591,51 +574,48 @@ pub fn upsert_account_full(
             .map(|s| s.id.clone())
     });
 
-    let mut account = if let Some(account_id) = existing_account_id {
-        let mut account = load_account(&account_id)?;
-        let mut next_token = token;
-        if next_token.project_id.is_none() {
-            next_token.project_id = account.token.project_id.clone();
-        }
-        if next_token.project_id == account.token.project_id && next_token.is_gcp_tos.is_none() {
-            next_token.is_gcp_tos = account.token.is_gcp_tos;
-        }
-        if next_token.refresh_token == account.token.refresh_token && next_token.id_token.is_none()
-        {
-            next_token.id_token = account.token.id_token.clone();
-        }
-        if next_token.session_id.is_none() {
-            next_token.session_id = account.token.session_id.clone();
-        }
-        account.token = next_token;
-        account.email = email.clone();
-        account.update_last_used();
-        account
-    } else {
-        Account::new(build_account_storage_id(&email), email.clone(), token)
+    let mut account = match existing_account_id {
+        Some(account_id) => match load_account(&account_id) {
+            Ok(mut account) => {
+                let mut next_token = token;
+                if next_token.project_id.is_none() {
+                    next_token.project_id = account.token.project_id.clone();
+                }
+                if next_token.project_id == account.token.project_id
+                    && next_token.is_gcp_tos.is_none()
+                {
+                    next_token.is_gcp_tos = account.token.is_gcp_tos;
+                }
+                if next_token.refresh_token == account.token.refresh_token
+                    && next_token.id_token.is_none()
+                {
+                    next_token.id_token = account.token.id_token.clone();
+                }
+                account.token = next_token;
+                account.email = email.clone();
+                account.update_last_used();
+                account
+            }
+            Err(err) => {
+                modules::logger::log_warn(&format!(
+                    "旧账号详情文件已损坏，将以新有效快照自愈覆盖: id={}, error={}",
+                    account_id, err
+                ));
+                Account::new(account_id, email.clone(), token)
+            }
+        },
+        None => Account::new(build_account_storage_id(&email), email.clone(), token),
     };
-    if let Some(en) = enabled {
-        account.enabled = en;
-    }
+    account.enabled = true;
+    account.last_switched_at = Some(account.last_used);
     if name.is_some() {
         account.name = name;
     }
     if let Some(quota) = initial_quota {
         account.update_quota(quota);
     }
-    if let Some(label) = custom_label {
-        if let Some(normalized) = modules::quota::normalize_custom_label(Some(&label)) {
-            account.custom_label = Some(normalized.to_string());
-        }
-    }
-    if let Some(note_val) = notes {
-        if let Some(cleaned) = normalize_optional_note_value(note_val) {
-            account.notes = Some(cleaned);
-        }
-    }
-    if set_as_current {
-        account.enabled = true;
-        account.last_switched_at = Some(account.last_used);
+    if let Some(snap) = auth_snapshot {
+        account.auth_snapshot = Some(snap);
     }
     save_account(&account)?;
     if let Some(summary) = index.accounts.iter_mut().find(|item| item.id == account.id) {
@@ -651,14 +631,11 @@ pub fn upsert_account_full(
             last_used: account.last_used,
         });
     }
-    if set_as_current {
-        index.current_account_id = Some(account.id.clone());
-    }
+    index.current_account_id = Some(account.id.clone());
     save_account_index(&index)?;
     Ok(account)
 }
 
-/// 删除账号（同步清理详情主文件与 `.json.bak` 残留密文快照）
 pub fn delete_account(account_id: &str) -> Result<(), String> {
     let _lock = ACCOUNT_INDEX_LOCK
         .lock()
@@ -697,7 +674,6 @@ pub fn delete_account(account_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 重新排序账号列表
 pub fn reorder_accounts(account_ids: &[String]) -> Result<(), String> {
     let _lock = ACCOUNT_INDEX_LOCK
         .lock()
@@ -728,7 +704,6 @@ pub fn reorder_accounts(account_ids: &[String]) -> Result<(), String> {
     save_account_index(&index)
 }
 
-/// 获取当前账号 ID（优先命中 2.5s 内存缓存，避免高频重复读盘）
 pub fn get_current_account_id() -> Result<Option<String>, String> {
     if let Some(cached) = read_cached_current_account_id() {
         return Ok(cached);
@@ -737,7 +712,24 @@ pub fn get_current_account_id() -> Result<Option<String>, String> {
     Ok(index.current_account_id)
 }
 
-/// 获取当前激活账号（优先命中 2.5s 内存缓存，避免重复读索引与二次解密）
+/// 仅从明文索引直接提取当前活跃账号 `(id, email)`（无新增静态缓存），免解密详情文件供高频轮询前置节流判断
+pub(crate) fn get_current_account_brief() -> Result<Option<(String, String)>, String> {
+    if let Some(cached) = read_cached_current_account_brief() {
+        return Ok(cached);
+    }
+    let index = load_account_index()?;
+    let Some(cid) = index.current_account_id else {
+        return Ok(None);
+    };
+    let email = index
+        .accounts
+        .iter()
+        .find(|s| s.id == cid)
+        .map(|s| s.email.clone())
+        .or_else(|| load_account(&cid).ok().map(|a| a.email));
+    Ok(email.map(|em| (cid, em)))
+}
+
 pub fn get_current_account() -> Result<Option<Account>, String> {
     if let Some(cached) = read_cached_current_account() {
         return Ok(cached);
@@ -750,14 +742,14 @@ pub fn get_current_account() -> Result<Option<Account>, String> {
     }
 }
 
-/// 更新账号配额（加索引写锁防与切号并发丢更新）
+/// 持有 ACCOUNT_INDEX_LOCK 防止与切号并发读改写丢更新
 pub fn update_account_quota(account_id: &str, quota: QuotaData) -> Result<(), String> {
     let _lock = ACCOUNT_INDEX_LOCK
         .lock()
         .map_err(|e| format!("获取锁失败: {}", e))?;
     let mut account = load_account(account_id)?;
 
-    // 容错：如果新获取的 models 为空但之前有同项目数据，保留原有 models 仅更新元信息
+    // 新配额 models 为空且同项目同档位时，保留既有 models 仅刷新元信息
     if quota.models.is_empty() {
         if let Some(ref existing_quota) = account.quota {
             if !existing_quota.models.is_empty()
@@ -786,7 +778,6 @@ pub fn update_account_quota(account_id: &str, quota: QuotaData) -> Result<(), St
     Ok(())
 }
 
-/// 更新指定账号的三端本地黑盒登录态快照（切出热号、原生登录与本机导入时落盘，零云端请求）
 pub fn update_account_auth_snapshot(
     account_id: &str,
     snapshot: crate::models::ClientAuthSnapshot,
@@ -817,7 +808,6 @@ pub(crate) fn commit_switched_account(account_id: &str) -> Result<Account, Strin
     Ok(account)
 }
 
-/// 恢复原当前激活账号 ID（原生登录捕获取消回滚使用）
 pub(crate) fn restore_current_account_id(current_id: Option<String>) -> Result<(), String> {
     let _lock = ACCOUNT_INDEX_LOCK
         .lock()
@@ -827,7 +817,7 @@ pub(crate) fn restore_current_account_id(current_id: Option<String>) -> Result<(
     save_account_index(&index)
 }
 
-/// 准备账号切换：纯本地校验账号启用态与本地快照/凭据完整性（零外部云端请求，Token 续期交由官方客户端自行完成）
+/// 仅校验启用态与本地凭据完整性，不主动刷新 Token（续期由官方客户端自行完成）
 pub async fn prepare_account_for_injection(account_id: &str) -> Result<Account, String> {
     let account_id = account_id.to_owned();
     let account = tokio::task::spawn_blocking(move || load_account(&account_id))
@@ -853,7 +843,6 @@ pub async fn prepare_account_for_injection(account_id: &str) -> Result<Account, 
     Ok(account)
 }
 
-/// 供 Telegram 远程切号指令（`/account <序号|关键词>`）使用的账号匹配结果
 #[derive(Debug)]
 pub enum AccountLookupResult<'a> {
     Matched(&'a Account),
@@ -928,10 +917,9 @@ pub fn lookup_account_by_arg<'a>(
     }
 }
 
-/// 幂等静默清理历史版本遗留的本地 `/acc` Hook 配置（`~/.gemini/config/hooks.json` 中的 `agykit-account` 项、
-/// `agykit-hook.cmd` 及历史 `SKILL.md`），防止升级后客户端调用已移除的本地 Hook 脚本。
+/// 清理历史版本遗留的本地 /acc Hook 文件与 hooks.json 中的 agykit-account 项，防止升级后客户端误调已移除脚本
 pub fn cleanup_legacy_local_account_hook_files() {
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = crate::utils::home_dir() else {
         return;
     };
     let config_dir = home.join(".gemini").join("config");

@@ -28,13 +28,10 @@ export {
 
 export struct AccountRowData {
     count: int,
-    c0: AccountCardData,
-    c1: AccountCardData,
-    c2: AccountCardData,
-    c3: AccountCardData,
+    cards: [AccountCardData],
 }
 
-/// 单槽位复用组件：自然向上传递卡片真实高度，末行空槽严格等宽占位
+/// 单列槽位占位组件：空槽（`present == false`）仍等宽占位防止末行卡片拉伸，并自然向上传递卡片高度
 component AccountCardSlot inherits VerticalLayout {
     in property <bool> present: false;
     in property <AccountCardData> account;
@@ -44,8 +41,6 @@ component AccountCardSlot inherits VerticalLayout {
     in property <int> drag-over-index: -1;
     in property <length> grid-stride-x: 0px;
     in property <length> grid-stride-y: 0px;
-    in property <string> dragging-id: "";
-    in property <string> drag-over-id: "";
     in property <bool> any-switching: false;
     in property <bool> client-running: false;
     in property <bool> refreshing-quota: false;
@@ -55,8 +50,8 @@ component AccountCardSlot inherits VerticalLayout {
     callback country-clicked(string);
     callback toggle-enabled-clicked(string, bool);
     callback label-dropdown-clicked(string, string, length, length, length);
-    callback drag-started(string, int, length, length, length, length);
-    callback drag-pointer-moved(string, length, length);
+    callback drag-started(int, length, length, length, length);
+    callback drag-pointer-moved(int, length, length);
     callback drag-released();
 
     horizontal-stretch: 1;
@@ -72,8 +67,6 @@ component AccountCardSlot inherits VerticalLayout {
         drag-over-index: root.drag-over-index;
         grid-stride-x: root.grid-stride-x;
         grid-stride-y: root.grid-stride-y;
-        is-dragging: root.dragging-id == root.account.id;
-        is-drag-over: root.dragging-id != "" && root.drag-over-id == root.account.id && root.dragging-id != root.account.id;
         any-switching: root.any-switching;
         client-running: root.client-running;
         refreshing-quota: root.refreshing-quota;
@@ -84,13 +77,12 @@ component AccountCardSlot inherits VerticalLayout {
         label-dropdown-clicked(id, cur, ax, ay, ah) => {
             root.label-dropdown-clicked(id, cur, ax, ay, ah);
         }
-        drag-started(id, idx, w, h, ax, ay) => { root.drag-started(id, idx, w, h, ax, ay); }
-        drag-pointer-moved(id, dx, dy) => { root.drag-pointer-moved(id, dx, dy); }
+        drag-started(idx, w, h, ax, ay) => { root.drag-started(idx, w, h, ax, ay); }
+        drag-pointer-moved(idx, dx, dy) => { root.drag-pointer-moved(idx, dx, dy); }
         drag-released() => { root.drag-released(); }
     }
 }
 
-/// 原位锚定身份标签下拉菜单（纯净 5 项，靠近窗口底边自动向上翻转，点击外部/滚轮/Esc 即收起）
 component LabelDropdownMenu inherits Rectangle {
     in property <string> account-id: "";
     in property <string> current-label: "";
@@ -233,11 +225,12 @@ export component AppWindow inherits Window {
         Palette.color-scheme = is-dark ? ColorScheme.dark : ColorScheme.light;
     }
 
-    // ===== 顶栏导航与运行状态 =====
     /// 0 = 账号列表, 1 = 用量统计
     in-out property <int> active-tab: 0;
     in property <bool> is-maximized: false;
     in property <bool> client-running: false;
+    in property <bool> hub-connected: false;
+    in property <bool> auto-rotate-tripped: false;
     in property <bool> launching-client: false;
     in property <bool> any-switching: false;
     in property <bool> refreshing-quota: false;
@@ -245,15 +238,13 @@ export component AppWindow inherits Window {
     in-out property <int> grid-cols: 4;
     in property <[AccountRowData]> account-rows: [];
 
-    // ===== Token 用量统计页状态（仅 active-tab == 1 时挂载视图）=====
     in property <int> usage-range: 0;
     in property <bool> usage-refreshing: false;
+    in property <bool> usage-clearing: false;
+    in property <bool> usage-loading: false;
     in property <UsageOverviewData> usage-overview;
     in property <[UsageAccountGroupItem]> usage-account-groups: [];
 
-    // ===== 拖拽排序态 =====
-    in-out property <string> dragging-account-id: "";
-    in-out property <string> drag-over-account-id: "";
     in-out property <int> dragging-index: -1;
     in-out property <int> drag-over-index: -1;
     in-out property <AccountCardData> dragging-account;
@@ -264,7 +255,6 @@ export component AppWindow inherits Window {
     in-out property <length> drag-pointer-dx: 0px;
     in-out property <length> drag-pointer-dy: 0px;
 
-    // ===== 原位身份标签下拉菜单态（纯 UI 坐标锚定）=====
     in-out property <string> label-dropdown-id: "";
     in-out property <string> label-dropdown-current: "";
     in-out property <length> label-dropdown-x: 0px;
@@ -283,19 +273,16 @@ export component AppWindow inherits Window {
         root.label-dropdown-id = "";
     }
 
-    // ===== Toast =====
     in property <bool> toast-visible: false;
     in property <ToastKind> toast-kind: ToastKind.info;
     in property <string> toast-text: "";
 
-    // ===== 账号管理弹窗状态 =====
     in-out property <bool> show-account-manager-modal: false;
     in property <[ManagedAccountItem]> managed-accounts: [];
     in-out property <string> manager-pending-delete-id: "";
     in property <bool> native-login-pending: false;
     in property <bool> adding-account: false;
 
-    // ===== 设置弹窗状态 =====
     in-out property <bool> show-settings-modal: false;
     in property <string> setting-theme-mode: "system";
     in property <int> setting-quota-refresh-minutes: 3;
@@ -305,11 +292,11 @@ export component AppWindow inherits Window {
     in-out property <string> setting-telegram-bot-token: "";
     in-out property <string> setting-telegram-chat-id: "";
     in property <bool> testing-telegram: false;
+    in property <bool> setting-telegram-token-loading: false;
     in property <bool> setting-hide-tray: false;
     in property <bool> setting-launch-with-antigravity: false;
     in property <bool> saving-settings: false;
 
-    // ===== 窗口与标题栏回调 =====
     callback viewport-width-changed(float);
     callback titlebar-drag();
     callback minimize-clicked();
@@ -317,33 +304,31 @@ export component AppWindow inherits Window {
     callback close-clicked();
     callback tab-changed(int);
     callback launch-client-clicked();
+    callback reset-auto-rotate-clicked();
     callback open-account-manager-clicked();
     callback open-settings-clicked();
     callback dismiss-toast-clicked();
 
-    // ===== Token 用量统计页回调 =====
     callback usage-range-changed(int);
     callback usage-refresh-clicked();
+    callback usage-clear-clicked();
     callback toggle-usage-account-collapsed(string);
 
-    // ===== 账号卡片回调 =====
     callback switch-account-clicked(string);
     callback refresh-quota-clicked(string);
     callback open-country-url(string);
     callback toggle-account-enabled(string, bool);
     callback change-account-label(string, string);
-    callback drag-started(string, int);
-    callback drag-pointer-moved(string, float, float);
+    callback drag-started(int);
+    callback drag-pointer-moved(int, float, float);
     callback drag-finished();
 
-    // ===== 账号管理弹窗回调 =====
     callback close-account-manager-modal();
     callback delete-managed-account(string, string);
     callback start-native-login();
     callback cancel-native-login();
     callback import-local();
 
-    // ===== 设置弹窗回调 =====
     callback close-settings-modal();
     callback change-theme(string);
     callback change-quota-refresh-minutes(int);
@@ -397,7 +382,6 @@ export component AppWindow inherits Window {
                 width: root.is-maximized ? parent.width : parent.width - 2px;
                 height: root.is-maximized ? parent.height : parent.height - 2px;
 
-                // ===== 一体式无边框标题栏 =====
                 Rectangle {
                     height: 40px;
                     background: Theme.header;
@@ -435,7 +419,6 @@ export component AppWindow inherits Window {
                         padding-left: 14px;
                         padding-right: 0px;
 
-                        // 左区（固定贴左）：品牌（Logo / 标题 / 版本号）+ 运行状态
                         HorizontalLayout {
                             horizontal-stretch: 0;
                             spacing: 10px;
@@ -489,8 +472,53 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // 客户端运行态指示 / 启动按钮
-                            if client-running && !launching-client : VerticalLayout {
+                            if auto-rotate-tripped : VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                Rectangle {
+                                    horizontal-stretch: 0;
+                                    width: tripped-row.preferred-width;
+                                    height: Theme.h-ctrl-sm;
+                                    border-radius: 13px;
+                                    border-width: 1px;
+                                    border-color: Theme.warn-5h;
+                                    background: tripped-ta.pressed
+                                        ? Theme.pressed
+                                        : tripped-ta.has-hover ? Theme.danger-bg-strong : Theme.danger-bg;
+
+                                    tripped-row := HorizontalLayout {
+                                        padding-left: 10px;
+                                        padding-right: 10px;
+                                        spacing: 5px;
+                                        alignment: center;
+
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: 6px;
+                                                height: 6px;
+                                                border-radius: 3px;
+                                                background: Theme.warn-5h;
+                                            }
+                                        }
+
+                                        Text {
+                                            text: "切号已熔断 · 点击恢复";
+                                            font-size: Theme.fs-body;
+                                            font-weight: 500;
+                                            color: Theme.danger-text;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    tripped-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.reset-auto-rotate-clicked(); }
+                                    }
+                                }
+                            }
+
+                            if !auto-rotate-tripped && client-running && !launching-client : VerticalLayout {
                                 horizontal-stretch: 0;
                                 alignment: center;
                                 Rectangle {
@@ -499,7 +527,7 @@ export component AppWindow inherits Window {
                                     height: Theme.h-ctrl-sm;
                                     border-radius: 13px;
                                     border-width: 1px;
-                                    border-color: Theme.border;
+                                    border-color: hub-connected ? Theme.border : Theme.warn-5h;
                                     background: Theme.subtle;
 
                                     run-row := HorizontalLayout {
@@ -514,12 +542,12 @@ export component AppWindow inherits Window {
                                                 width: 6px;
                                                 height: 6px;
                                                 border-radius: 3px;
-                                                background: Theme.ok-5h;
+                                                background: hub-connected ? Theme.ok-5h : Theme.warn-5h;
                                             }
                                         }
 
                                         Text {
-                                            text: "运行中";
+                                            text: hub-connected ? "运行中" : "连接中";
                                             font-size: Theme.fs-body;
                                             font-weight: 500;
                                             color: Theme.text-sec;
@@ -529,7 +557,7 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            if !client-running || launching-client : VerticalLayout {
+                            if !auto-rotate-tripped && (!client-running || launching-client) : VerticalLayout {
                                 horizontal-stretch: 0;
                                 alignment: center;
                                 KitButton {
@@ -543,13 +571,12 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        // 中部弹性留白（事件穿透到底层 title-drag-ta 供拖拽与双击最大化）
+                        // 透明留白不拦截事件，穿透到底层 title-drag-ta 供拖拽与双击最大化
                         Rectangle {
                             horizontal-stretch: 1;
                             background: transparent;
                         }
 
-                        // 右区（固定贴右）：账号管理 + 设置 + 窗口控制图标按钮
                         HorizontalLayout {
                             horizontal-stretch: 0;
                             spacing: Theme.sp-sm;
@@ -636,7 +663,7 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // 中区（宽窗 ≥ 740px）：严格锚定窗口几何正中央的分段导航
+                    // 独立于左右 HorizontalLayout，使宽窗分段导航严格居中于窗口几何中心
                     if !root.narrow-header : KitSegmented {
                         x: (parent.width - self.width) / 2;
                         y: (parent.height - self.height) / 2;
@@ -674,7 +701,6 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // ===== 窄窗口二级导航栏（< 740px 自动下移，防窄窗拥挤）=====
                 if root.narrow-header : Rectangle {
                     height: 36px;
                     background: Theme.header;
@@ -715,12 +741,11 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // ===== 主内容区（双标签页按需条件挂载释放闲置内存）=====
+                // 双标签页采用条件挂载而非 visible 切换，释放闲置视图内存
                 Rectangle {
                     vertical-stretch: 1;
                     background: Theme.bg;
 
-                    // Tab 0 空状态（水平 + 垂直双居中）
                     if root.active-tab == 0 && account-count == 0 : VerticalLayout {
                         padding: 24px;
                         alignment: center;
@@ -775,7 +800,6 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Tab 0：1~4 列响应式账号卡片滚动网格
                     if root.active-tab == 0 && account-count > 0 : ScrollView {
                         width: 100%;
                         height: 100%;
@@ -804,17 +828,15 @@ export component AppWindow inherits Window {
                                     for row[row-idx] in root.account-rows : HorizontalLayout {
                                         spacing: Theme.sp-lg;
 
-                                        AccountCardSlot {
-                                            present: row.count > 0;
-                                            account: row.c0;
-                                            slot-index: row-idx * root.grid-cols + 0;
+                                        for card[col-idx] in row.cards : AccountCardSlot {
+                                            present: col-idx < row.count;
+                                            account: card;
+                                            slot-index: row-idx * root.grid-cols + col-idx;
                                             grid-cols: root.grid-cols;
                                             dragging-index: root.dragging-index;
                                             drag-over-index: root.drag-over-index;
                                             grid-stride-x: root.drag-card-width + Theme.sp-lg;
                                             grid-stride-y: root.drag-card-height + Theme.sp-lg;
-                                            dragging-id: root.dragging-account-id;
-                                            drag-over-id: root.drag-over-account-id;
                                             any-switching: root.any-switching;
                                             client-running: root.client-running;
                                             refreshing-quota: root.refreshing-quota;
@@ -825,136 +847,25 @@ export component AppWindow inherits Window {
                                             label-dropdown-clicked(id, cur, ax, ay, ah) => {
                                                 root.open-label-dropdown(id, cur, ax, ay, ah);
                                             }
-                                            drag-started(id, idx, w, h, ax, ay) => {
+                                            drag-started(idx, w, h, ax, ay) => {
                                                 root.close-label-dropdown();
                                                 root.drag-origin-x = ax - grid-stage.absolute-position.x;
                                                 root.drag-origin-y = ay - grid-stage.absolute-position.y;
                                                 root.drag-card-width = w;
                                                 root.drag-card-height = h;
-                                                root.drag-started(id, idx);
+                                                root.drag-started(idx);
                                             }
-                                            drag-pointer-moved(id, dx, dy) => {
+                                            drag-pointer-moved(idx, dx, dy) => {
                                                 root.drag-pointer-dx = dx;
                                                 root.drag-pointer-dy = dy;
-                                                root.drag-pointer-moved(id, dx / 1px, dy / 1px);
-                                            }
-                                            drag-released() => { root.drag-finished(); }
-                                        }
-
-                                        if root.grid-cols > 1 : AccountCardSlot {
-                                            present: row.count > 1;
-                                            account: row.c1;
-                                            slot-index: row-idx * root.grid-cols + 1;
-                                            grid-cols: root.grid-cols;
-                                            dragging-index: root.dragging-index;
-                                            drag-over-index: root.drag-over-index;
-                                            grid-stride-x: root.drag-card-width + Theme.sp-lg;
-                                            grid-stride-y: root.drag-card-height + Theme.sp-lg;
-                                            dragging-id: root.dragging-account-id;
-                                            drag-over-id: root.drag-over-account-id;
-                                            any-switching: root.any-switching;
-                                            client-running: root.client-running;
-                                            refreshing-quota: root.refreshing-quota;
-                                            switch-clicked(id) => { root.switch-account-clicked(id); }
-                                            refresh-quota-clicked(id) => { root.refresh-quota-clicked(id); }
-                                            country-clicked(email) => { root.open-country-url(email); }
-                                            toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
-                                            label-dropdown-clicked(id, cur, ax, ay, ah) => {
-                                                root.open-label-dropdown(id, cur, ax, ay, ah);
-                                            }
-                                            drag-started(id, idx, w, h, ax, ay) => {
-                                                root.close-label-dropdown();
-                                                root.drag-origin-x = ax - grid-stage.absolute-position.x;
-                                                root.drag-origin-y = ay - grid-stage.absolute-position.y;
-                                                root.drag-card-width = w;
-                                                root.drag-card-height = h;
-                                                root.drag-started(id, idx);
-                                            }
-                                            drag-pointer-moved(id, dx, dy) => {
-                                                root.drag-pointer-dx = dx;
-                                                root.drag-pointer-dy = dy;
-                                                root.drag-pointer-moved(id, dx / 1px, dy / 1px);
-                                            }
-                                            drag-released() => { root.drag-finished(); }
-                                        }
-
-                                        if root.grid-cols > 2 : AccountCardSlot {
-                                            present: row.count > 2;
-                                            account: row.c2;
-                                            slot-index: row-idx * root.grid-cols + 2;
-                                            grid-cols: root.grid-cols;
-                                            dragging-index: root.dragging-index;
-                                            drag-over-index: root.drag-over-index;
-                                            grid-stride-x: root.drag-card-width + Theme.sp-lg;
-                                            grid-stride-y: root.drag-card-height + Theme.sp-lg;
-                                            dragging-id: root.dragging-account-id;
-                                            drag-over-id: root.drag-over-account-id;
-                                            any-switching: root.any-switching;
-                                            client-running: root.client-running;
-                                            refreshing-quota: root.refreshing-quota;
-                                            switch-clicked(id) => { root.switch-account-clicked(id); }
-                                            refresh-quota-clicked(id) => { root.refresh-quota-clicked(id); }
-                                            country-clicked(email) => { root.open-country-url(email); }
-                                            toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
-                                            label-dropdown-clicked(id, cur, ax, ay, ah) => {
-                                                root.open-label-dropdown(id, cur, ax, ay, ah);
-                                            }
-                                            drag-started(id, idx, w, h, ax, ay) => {
-                                                root.close-label-dropdown();
-                                                root.drag-origin-x = ax - grid-stage.absolute-position.x;
-                                                root.drag-origin-y = ay - grid-stage.absolute-position.y;
-                                                root.drag-card-width = w;
-                                                root.drag-card-height = h;
-                                                root.drag-started(id, idx);
-                                            }
-                                            drag-pointer-moved(id, dx, dy) => {
-                                                root.drag-pointer-dx = dx;
-                                                root.drag-pointer-dy = dy;
-                                                root.drag-pointer-moved(id, dx / 1px, dy / 1px);
-                                            }
-                                            drag-released() => { root.drag-finished(); }
-                                        }
-
-                                        if root.grid-cols > 3 : AccountCardSlot {
-                                            present: row.count > 3;
-                                            account: row.c3;
-                                            slot-index: row-idx * root.grid-cols + 3;
-                                            grid-cols: root.grid-cols;
-                                            dragging-index: root.dragging-index;
-                                            drag-over-index: root.drag-over-index;
-                                            grid-stride-x: root.drag-card-width + Theme.sp-lg;
-                                            grid-stride-y: root.drag-card-height + Theme.sp-lg;
-                                            dragging-id: root.dragging-account-id;
-                                            drag-over-id: root.drag-over-account-id;
-                                            any-switching: root.any-switching;
-                                            client-running: root.client-running;
-                                            refreshing-quota: root.refreshing-quota;
-                                            switch-clicked(id) => { root.switch-account-clicked(id); }
-                                            refresh-quota-clicked(id) => { root.refresh-quota-clicked(id); }
-                                            country-clicked(email) => { root.open-country-url(email); }
-                                            toggle-enabled-clicked(id, en) => { root.toggle-account-enabled(id, en); }
-                                            label-dropdown-clicked(id, cur, ax, ay, ah) => {
-                                                root.open-label-dropdown(id, cur, ax, ay, ah);
-                                            }
-                                            drag-started(id, idx, w, h, ax, ay) => {
-                                                root.close-label-dropdown();
-                                                root.drag-origin-x = ax - grid-stage.absolute-position.x;
-                                                root.drag-origin-y = ay - grid-stage.absolute-position.y;
-                                                root.drag-card-width = w;
-                                                root.drag-card-height = h;
-                                                root.drag-started(id, idx);
-                                            }
-                                            drag-pointer-moved(id, dx, dy) => {
-                                                root.drag-pointer-dx = dx;
-                                                root.drag-pointer-dy = dy;
-                                                root.drag-pointer-moved(id, dx / 1px, dy / 1px);
+                                                root.drag-pointer-moved(idx, dx / 1px, dy / 1px);
                                             }
                                             drag-released() => { root.drag-finished(); }
                                         }
                                     }
                                 }
 
-                                // 60fps 悬浮跟手预览卡（Drag Ghost）
+                                // 拖拽预览卡置于 grid-rows 之后以覆盖卡片层，并复用 grid-stage 坐标系
                                 if root.dragging-index >= 0 && root.drag-card-width > 0px : AccountCard {
                                     is-ghost: true;
                                     account: root.dragging-account;
@@ -970,22 +881,23 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    // Tab 1：Token 用量统计页（按需条件挂载）
                     if root.active-tab == 1 : UsageStatsView {
                         width: 100%;
                         height: 100%;
                         selected-range: root.usage-range;
                         refreshing: root.usage-refreshing;
+                        clearing: root.usage-clearing;
+                        loading: root.usage-loading;
                         overview: root.usage-overview;
                         account-groups: root.usage-account-groups;
                         range-changed(r) => { root.usage-range-changed(r); }
                         refresh-clicked() => { root.usage-refresh-clicked(); }
+                        clear-clicked() => { root.usage-clear-clicked(); }
                         toggle-account-collapsed(key) => { root.toggle-usage-account-collapsed(key); }
                     }
                 }
             }
 
-            // ===== 原位身份标签下拉菜单（按需条件挂载，无暗色全屏遮罩）=====
             if label-dropdown-id != "" : LabelDropdownMenu {
                 account-id: root.label-dropdown-id;
                 current-label: root.label-dropdown-current;
@@ -996,7 +908,6 @@ export component AppWindow inherits Window {
                 label-selected(id, lbl) => { root.change-account-label(id, lbl); }
             }
 
-            // ===== 账号管理弹窗（按需条件挂载）=====
             if show-account-manager-modal : AccountManagerModal {
                 accounts: root.managed-accounts;
                 any-switching: root.any-switching;
@@ -1010,7 +921,6 @@ export component AppWindow inherits Window {
                 import-local-clicked => { root.import-local(); }
             }
 
-            // ===== 设置弹窗（按需条件挂载）=====
             if show-settings-modal : SettingsModal {
                 theme-mode: root.setting-theme-mode;
                 quota-refresh-minutes: root.setting-quota-refresh-minutes;
@@ -1020,6 +930,7 @@ export component AppWindow inherits Window {
                 telegram-bot-token <=> root.setting-telegram-bot-token;
                 telegram-chat-id <=> root.setting-telegram-chat-id;
                 testing-telegram: root.testing-telegram;
+                telegram-token-loading: root.setting-telegram-token-loading;
                 hide-tray: root.setting-hide-tray;
                 launch-with-antigravity: root.setting-launch-with-antigravity;
                 saving: root.saving-settings;
@@ -1036,7 +947,6 @@ export component AppWindow inherits Window {
                 open-author-url-clicked => { root.open-author-url(); }
             }
 
-            // ===== 右下角自适应折行 Toast 通知条（单色 SVG 图标 + Theme 令牌阴影）=====
             if toast-visible : Rectangle {
                 width: Math.min(Math.max(toast-layout.preferred-width, 180px), Math.min(460px, parent.width - 32px));
                 height: toast-layout.preferred-height;
@@ -1091,7 +1001,7 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // ===== 主窗口 1px 清晰外边框（圆角交由 Win11 DWM 原生裁切，虚拟机/Win10 下呈现干净直角边界，置顶绘制且鼠标穿透）=====
+            // 1px 外边框置于顶层且无 TouchArea（鼠标穿透）；圆角交由 Win11 DWM 原生裁切，Win10 下保持直角边界
             if !root.is-maximized : Rectangle {
                 x: 0px;
                 y: 0px;

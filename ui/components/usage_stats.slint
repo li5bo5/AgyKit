@@ -48,6 +48,59 @@ component MetricDivider inherits VerticalLayout {
     }
 }
 
+component UsageRangeSelector inherits KitSegmented {
+    in property <int> selected-range: 0;
+    in property <length> option-pad-x: 10px;
+    callback range-selected(int);
+
+    KitSegmentOption { text: "今日"; pad-x: root.option-pad-x; selected: root.selected-range == 0; clicked => { root.range-selected(0); } }
+    KitSegmentOption { text: "近 7 天"; pad-x: root.option-pad-x; selected: root.selected-range == 1; clicked => { root.range-selected(1); } }
+    KitSegmentOption { text: "近 30 天"; pad-x: root.option-pad-x; selected: root.selected-range == 2; clicked => { root.range-selected(2); } }
+    KitSegmentOption { text: "累计"; pad-x: root.option-pad-x; selected: root.selected-range == 3; clicked => { root.range-selected(3); } }
+}
+
+component UsageToolbarActions inherits HorizontalLayout {
+    in property <bool> refreshing: false;
+    in property <bool> clearing: false;
+    in property <bool> loading: false;
+    in property <bool> has-data: false;
+    in-out property <bool> confirming-clear: false;
+
+    callback refresh-clicked();
+    callback clear-clicked();
+
+    horizontal-stretch: 0;
+    spacing: 6px;
+
+    KitButton {
+        compact: true;
+        has-icon: true;
+        icon: @image-url("../../assets/icons/refresh.svg");
+        icon-size: 12px;
+        text: root.refreshing ? "同步中..." : "刷新";
+        enabled: !root.refreshing && !root.clearing;
+        clicked => {
+            root.confirming-clear = false;
+            root.refresh-clicked();
+        }
+    }
+
+    KitButton {
+        compact: true;
+        variant: root.confirming-clear ? "danger-solid" : "ghost";
+        text: root.clearing ? "清空中..." : (root.confirming-clear ? "确认清空" : "清空");
+        enabled: !root.refreshing && !root.clearing && !root.loading && (root.has-data || root.confirming-clear);
+        clicked => {
+            if root.confirming-clear {
+                root.confirming-clear = false;
+                root.clear-clicked();
+            } else {
+                root.confirming-clear = true;
+            }
+        }
+    }
+}
+
 component AccountModelRow inherits Rectangle {
     in property <UsageModelItem> item;
     in property <bool> narrow: false;
@@ -209,7 +262,6 @@ component AccountUsageCard inherits Rectangle {
     clip: true;
 
     card-col := VerticalLayout {
-        // ===== 账号头部汇总（点击折叠/展开下方模型明细）=====
         Rectangle {
             height: header-col.preferred-height;
             background: !root.has-models
@@ -372,7 +424,6 @@ component AccountUsageCard inherits Rectangle {
             }
         }
 
-        // ===== 该账号下的基础模型明细（展开时按需条件挂载）=====
         if root.expanded : Rectangle {
             height: 1px;
             background: Theme.border;
@@ -398,17 +449,29 @@ component AccountUsageCard inherits Rectangle {
     }
 }
 
-/// Token 用量统计主视图：顶部紧凑总计卡（锁定自然高度）+ 下方可折叠账号卡片列表（总计框与账号框左右严格等宽）
 export component UsageStatsView inherits Rectangle {
     /// 0=今日 / 1=近7天 / 2=近30天 / 3=累计
     in property <int> selected-range: 0;
     in property <bool> refreshing: false;
+    in property <bool> clearing: false;
+    in property <bool> loading: false;
     in property <UsageOverviewData> overview;
     in property <[UsageAccountGroupItem]> account-groups: [];
 
     callback range-changed(int);
     callback refresh-clicked();
+    callback clear-clicked();
     callback toggle-account-collapsed(string);
+
+    private property <bool> confirming-clear: false;
+
+    Timer {
+        interval: 3s;
+        running: root.confirming-clear;
+        triggered => {
+            root.confirming-clear = false;
+        }
+    }
 
     property <bool> compact-layout: root.width < 680px;
 
@@ -423,25 +486,24 @@ export component UsageStatsView inherits Rectangle {
         padding-bottom: Theme.sp-md;
         spacing: 10px;
 
-        // 顶部固定区（左右 16px 边距，内部宽度严格为 root.width - 32px）
         VerticalLayout {
             vertical-stretch: 0;
             padding-left: Theme.sp-xl;
             padding-right: Theme.sp-xl;
             spacing: 10px;
 
-        // ===== 顶部工具栏 =====
         if !compact-layout : HorizontalLayout {
             vertical-stretch: 0;
             height: 28px;
             spacing: Theme.sp-md;
             alignment: space-between;
 
-            KitSegmented {
-                KitSegmentOption { text: "今日"; selected: selected-range == 0; clicked => { root.range-changed(0); } }
-                KitSegmentOption { text: "近 7 天"; selected: selected-range == 1; clicked => { root.range-changed(1); } }
-                KitSegmentOption { text: "近 30 天"; selected: selected-range == 2; clicked => { root.range-changed(2); } }
-                KitSegmentOption { text: "累计"; selected: selected-range == 3; clicked => { root.range-changed(3); } }
+            UsageRangeSelector {
+                selected-range: root.selected-range;
+                range-selected(r) => {
+                    root.confirming-clear = false;
+                    root.range-changed(r);
+                }
             }
 
             HorizontalLayout {
@@ -450,20 +512,20 @@ export component UsageStatsView inherits Rectangle {
                 alignment: end;
 
                 Text {
-                    text: overview.sync-status-text;
+                    text: root.loading ? "加载周期数据..." : overview.sync-status-text;
                     font-size: Theme.fs-caption;
                     color: Theme.text-muted;
                     vertical-alignment: center;
                 }
 
-                KitButton {
-                    compact: true;
-                    has-icon: true;
-                    icon: @image-url("../../assets/icons/refresh.svg");
-                    icon-size: 12px;
-                    text: refreshing ? "同步中..." : "刷新";
-                    enabled: !refreshing;
-                    clicked => { root.refresh-clicked(); }
+                UsageToolbarActions {
+                    refreshing: root.refreshing;
+                    clearing: root.clearing;
+                    loading: root.loading;
+                    has-data: root.overview.has-data;
+                    confirming-clear <=> root.confirming-clear;
+                    refresh-clicked() => { root.refresh-clicked(); }
+                    clear-clicked() => { root.clear-clicked(); }
                 }
             }
         }
@@ -474,11 +536,13 @@ export component UsageStatsView inherits Rectangle {
 
             HorizontalLayout {
                 alignment: start;
-                KitSegmented {
-                    KitSegmentOption { text: "今日"; pad-x: 9px; selected: selected-range == 0; clicked => { root.range-changed(0); } }
-                    KitSegmentOption { text: "近 7 天"; pad-x: 9px; selected: selected-range == 1; clicked => { root.range-changed(1); } }
-                    KitSegmentOption { text: "近 30 天"; pad-x: 9px; selected: selected-range == 2; clicked => { root.range-changed(2); } }
-                    KitSegmentOption { text: "累计"; pad-x: 9px; selected: selected-range == 3; clicked => { root.range-changed(3); } }
+                UsageRangeSelector {
+                    selected-range: root.selected-range;
+                    option-pad-x: 9px;
+                    range-selected(r) => {
+                        root.confirming-clear = false;
+                        root.range-changed(r);
+                    }
                 }
             }
 
@@ -489,26 +553,25 @@ export component UsageStatsView inherits Rectangle {
                 Text {
                     horizontal-stretch: 1;
                     min-width: 0px;
-                    text: overview.sync-status-text;
+                    text: root.loading ? "加载周期数据..." : overview.sync-status-text;
                     font-size: Theme.fs-caption;
                     color: Theme.text-muted;
                     vertical-alignment: center;
                     overflow: elide;
                 }
 
-                KitButton {
-                    compact: true;
-                    has-icon: true;
-                    icon: @image-url("../../assets/icons/refresh.svg");
-                    icon-size: 12px;
-                    text: refreshing ? "同步中..." : "刷新";
-                    enabled: !refreshing;
-                    clicked => { root.refresh-clicked(); }
+                UsageToolbarActions {
+                    refreshing: root.refreshing;
+                    clearing: root.clearing;
+                    loading: root.loading;
+                    has-data: root.overview.has-data;
+                    confirming-clear <=> root.confirming-clear;
+                    refresh-clicked() => { root.refresh-clicked(); }
+                    clear-clicked() => { root.clear-clicked(); }
                 }
             }
         }
 
-        // ===== 熔断错误提示条 =====
         if overview.error-text != "" : Rectangle {
             vertical-stretch: 0;
             height: err-row.preferred-height;
@@ -545,7 +608,6 @@ export component UsageStatsView inherits Rectangle {
             }
         }
 
-        // ===== 顶部紧凑「总计」卡片（锁定自然高度 + 四周柔和浅蓝微光）=====
         Rectangle {
             vertical-stretch: 0;
             height: total-col.preferred-height;
@@ -553,9 +615,14 @@ export component UsageStatsView inherits Rectangle {
             border-width: 1px;
             border-color: Theme.selected-border;
             background: Theme.card;
+            opacity: root.loading ? 0.55 : 1.0;
             drop-shadow-blur: 8px;
             drop-shadow-offset-y: 0px;
             drop-shadow-color: Theme.selected-glow;
+
+            animate opacity {
+                duration: Theme.t-fast;
+            }
 
             total-col := VerticalLayout {
                 padding-left: 14px;
@@ -564,7 +631,6 @@ export component UsageStatsView inherits Rectangle {
                 padding-bottom: 10px;
                 spacing: 8px;
 
-                // 行 1：总计实际消耗 + 缓存命中率紧凑对照
                 HorizontalLayout {
                     height: 24px;
                     spacing: 12px;
@@ -657,7 +723,6 @@ export component UsageStatsView inherits Rectangle {
                     background: Theme.border;
                 }
 
-                // 行 2：单行紧凑横向细项（窄窗自动分两行）
                 if !compact-layout : HorizontalLayout {
                     height: 18px;
                     spacing: 12px;
@@ -707,7 +772,6 @@ export component UsageStatsView inherits Rectangle {
         }
         }
 
-        // ===== 下方按账号及账号内基础模型统计列表（与总计框严格等宽：均为 root.width - 32px）=====
         if account-groups.length == 0 : HorizontalLayout {
             vertical-stretch: 1;
             padding-left: Theme.sp-xl;
@@ -734,8 +798,8 @@ export component UsageStatsView inherits Rectangle {
             }
         }
 
-        // ScrollView 占据 [0 .. root.width - 2px]，纵向滚动条落在右侧 16px 外边距槽位内；
-        // groups-col 宽 root.width - 16px 且左内边距 16px，使每个账号框与总计框左右边缘完全齐平。
+        // ScrollView 占 [0 .. root.width - 2px]，使纵向滚动条落入右侧 16px 槽位；
+        // groups-col 宽 root.width - 16px 且左内边距 16px，使账号卡片与上方总计框（左右各 16px 边距）左右齐平
         if account-groups.length > 0 : HorizontalLayout {
             vertical-stretch: 1;
             padding-right: 2px;
@@ -758,6 +822,10 @@ export component UsageStatsView inherits Rectangle {
                     for group in root.account-groups : AccountUsageCard {
                         group: group;
                         narrow: root.compact-layout;
+                        opacity: root.loading ? 0.55 : 1.0;
+                        animate opacity {
+                            duration: Theme.t-fast;
+                        }
                         toggle-collapsed(key) => { root.toggle-account-collapsed(key); }
                     }
                 }

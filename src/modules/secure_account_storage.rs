@@ -1,11 +1,8 @@
-//! 账号详情文件 AES-256-GCM 静态加密封装。
-//!
-//! 索引摘要文件保持明文；仅单账号详情 JSON 加密落盘，兼容读取历史明文文件并在下次保存时转为密文。
+//! 单账号详情与敏感配置 AES-256-GCM 加密存储（索引明文；兼容读取历史明文，下次保存自动转密文）
 
-use aes_gcm::aead::Aead;
+use aes_gcm::aead::{rand_core::RngCore, Aead, OsRng};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64::{engine::general_purpose, Engine as _};
-use rand::RngCore;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,7 +44,7 @@ fn read_or_create_key_at(path: &Path) -> Result<[u8; 32], String> {
     if path.exists() {
         return read_key(path);
     }
-    // 首次创建密钥时使用跨进程排他文件锁，避免并发初始化产生冲突密钥
+    // 首次创建密钥时使用跨进程排他文件锁阻塞排队，避免并发初始化产生冲突密钥或瞬时假失败
     let lock_path = path.with_extension("key.lock");
     if lock_path.is_symlink() {
         return Err("账号详情加密密钥锁无效".into());
@@ -59,14 +56,14 @@ fn read_or_create_key_at(path: &Path) -> Result<[u8; 32], String> {
         .truncate(false)
         .open(lock_path)
         .map_err(|e| format!("创建账号详情加密密钥锁失败: {}", e))?;
-    fs2::FileExt::try_lock_exclusive(&lock)
-        .map_err(|_| "账号详情加密密钥正在初始化，请重试".to_string())?;
+    lock.lock()
+        .map_err(|e| format!("获取账号详情加密密钥锁失败: {}", e))?;
     if path.exists() {
         return read_key(path);
     }
 
     let mut key = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut key);
+    OsRng.fill_bytes(&mut key);
     let encoded = general_purpose::STANDARD.encode(key);
     crate::modules::atomic_write::write_secret_string_atomic(path, &encoded)
         .map_err(|e| format!("写入账号详情加密密钥失败: {}", e))?;
@@ -100,11 +97,11 @@ fn decrypt_envelope<T: DeserializeOwned>(
     serde_json::from_slice(&plaintext).map_err(|e| format!("解析账号详情明文失败: {}", e))
 }
 
-pub fn serialize_account_file<T: Serialize>(kind: &str, account: &T) -> Result<String, String> {
+fn serialize_account_file<T: Serialize>(kind: &str, account: &T) -> Result<String, String> {
     let plaintext =
         serde_json::to_vec(account).map_err(|e| format!("序列化账号详情失败: {}", e))?;
     let mut nonce_bytes = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    OsRng.fill_bytes(&mut nonce_bytes);
     let ciphertext = cipher()?
         .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_ref())
         .map_err(|e| format!("加密账号详情失败: {:?}", e))?;
@@ -120,54 +117,17 @@ pub fn serialize_account_file<T: Serialize>(kind: &str, account: &T) -> Result<S
     serde_json::to_string_pretty(&envelope).map_err(|e| format!("序列化账号详情密文失败: {}", e))
 }
 
-/// 写入单账号详情并保留单调递增的 last_switched_at；若原磁盘文件损坏，仅记 warn 并允许新有效快照自愈覆盖
-pub(crate) fn write_account_preserving_switch_time<T: Serialize>(
+/// 直接以 AES-256-GCM 加密并原子落盘（调用方已在 ACCOUNT_INDEX_LOCK 内基于最新磁盘对象更新）
+pub(crate) fn write_account_encrypted(
     path: &Path,
     kind: &str,
-    account: &T,
+    account: &crate::models::Account,
 ) -> Result<(), String> {
-    let mut next = serde_json::to_value(account).map_err(|error| error.to_string())?;
-    crate::modules::atomic_write::update_string_atomic(path, |current| {
-        if let Some(current) = current {
-            let current = current.strip_prefix('\u{feff}').unwrap_or(current);
-            let previous_res: Result<serde_json::Value, String> =
-                serde_json::from_str::<serde_json::Value>(current)
-                    .map_err(|error| format!("读取账号切号记录失败: {error}"))
-                    .and_then(|envelope| {
-                        if envelope.get("ciphertext").is_some() {
-                            deserialize_encrypted_snapshot::<serde_json::Value>(current)
-                        } else {
-                            Ok(envelope)
-                        }
-                    });
-            match previous_res {
-                Ok(previous) if previous.get("id") == next.get("id") => {
-                    let timestamp = previous
-                        .get("last_switched_at")
-                        .and_then(serde_json::Value::as_i64)
-                        .max(
-                            next.get("last_switched_at")
-                                .and_then(serde_json::Value::as_i64),
-                        );
-                    if let Some(timestamp) = timestamp {
-                        next["last_switched_at"] = timestamp.into();
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    crate::modules::logger::log_warn(&format!(
-                        "[SecureStorage] 读取旧账号快照失败，将以新有效快照自愈覆盖: path={}, err={}",
-                        path.display(),
-                        err
-                    ));
-                }
-            }
-        }
-        serialize_account_file(kind, &next)
-    })
+    let payload = serialize_account_file(kind, account)?;
+    crate::modules::atomic_write::write_string_atomic(path, &payload)
 }
 
-/// 使用同目录 AES-256-GCM 主密钥将敏感字符串写入独立无 .bak 密文文件；为空时原子移除
+/// 复用主密钥加密写入独立无 .bak 文件；空串时原子删除目标文件
 pub fn write_encrypted_secret_string(
     path: &Path,
     kind: &str,
@@ -182,7 +142,6 @@ pub fn write_encrypted_secret_string(
     crate::modules::atomic_write::write_secret_string_atomic(path, &payload)
 }
 
-/// 读取独立密文文件中的敏感字符串（文件不存在返回 Ok(None)）
 pub fn read_encrypted_secret_string(path: &Path) -> Result<Option<String>, String> {
     let content = match fs::read_to_string(path) {
         Ok(c) => c,
@@ -202,14 +161,29 @@ pub fn read_encrypted_secret_string(path: &Path) -> Result<Option<String>, Strin
     }
 }
 
-/// 解密单账号密文快照（不覆盖文件、不重建缺失密钥，便于先校验再决定是否从备份恢复）
-pub(crate) fn deserialize_encrypted_snapshot<T: DeserializeOwned>(
-    content: &str,
+fn decrypt_loaded_envelope<T: DeserializeOwned>(
+    envelope: &SecureAccountEnvelope,
 ) -> Result<T, String> {
-    let envelope: SecureAccountEnvelope = serde_json::from_str(content)
-        .map_err(|error| format!("Invalid encrypted account snapshot: {error}"))?;
     let cipher = Aes256Gcm::new_from_slice(&read_key(&key_path()?)?)
         .map_err(|error| format!("Cannot initialize snapshot decryption: {error}"))?;
-    decrypt_envelope(&envelope, cipher)
+    decrypt_envelope(envelope, cipher)
+}
+
+/// 单遍尝试按加密信封解密，非加密信封时回退按历史明文 JSON 反序列化
+pub(crate) fn decode_envelope_or_plaintext<T: DeserializeOwned>(
+    content: &str,
+) -> Result<T, String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    if let Ok(envelope) = serde_json::from_str::<SecureAccountEnvelope>(content) {
+        return decrypt_loaded_envelope(&envelope);
+    }
+    serde_json::from_str::<T>(content).map_err(|e| format!("解析账号数据失败: {}", e))
+}
+
+/// 纯只读解密，不自动创建缺失密钥，供独立密文配置读取
+fn deserialize_encrypted_snapshot<T: DeserializeOwned>(content: &str) -> Result<T, String> {
+    let envelope: SecureAccountEnvelope = serde_json::from_str(content)
+        .map_err(|error| format!("Invalid encrypted account snapshot: {error}"))?;
+    decrypt_loaded_envelope(&envelope)
 }
 

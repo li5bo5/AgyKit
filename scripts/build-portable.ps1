@@ -1,12 +1,8 @@
-﻿# AgyKit 纯 Rust + Slint 单文件便携版打包脚本
-# 流程：强杀 AgyKit 旧进程 -> 零警告 clippy -> cargo test -> cargo build --release -> 归档唯一单文件 exe
-
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 $RustRoot = Split-Path -Parent $PSScriptRoot
 $CargoToml = Join-Path $RustRoot "Cargo.toml"
 
-# 从 Cargo.toml 提取版本号
 $VersionMatch = Select-String -Path $CargoToml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
 if (-not $VersionMatch) {
     throw "[打包] 无法从 Cargo.toml 读取版本号"
@@ -14,11 +10,9 @@ if (-not $VersionMatch) {
 $Version = $VersionMatch.Matches[0].Groups[1].Value.Trim()
 Write-Host "[打包] 目标版本: v$Version"
 
-# 1. 终结可能占用输出文件的 AgyKit 旧进程
 Write-Host "[打包] 检查并终结可能运行中的 AgyKit 旧进程..."
 Stop-Process -Name "AgyKit*" -Force -ErrorAction SilentlyContinue
 
-# 2. 零警告硬门禁：clippy + 全量单元测试
 $prevRustFlags = $env:RUSTFLAGS
 $env:RUSTFLAGS = "-D warnings"
 try {
@@ -30,7 +24,6 @@ try {
     cargo test --manifest-path $CargoToml
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    # 3. 构建 Release 单文件版本
     Write-Host "[打包] 开始构建 AgyKit v$Version Release 版本..."
     cargo build --release --manifest-path $CargoToml
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -42,7 +35,6 @@ try {
     }
 }
 
-# 4. 清空 release-portable 并归档唯一带版本号 exe
 $ReleaseExe = Join-Path $RustRoot "target\release\AgyKit.exe"
 if (-not (Test-Path $ReleaseExe)) {
     throw "[打包] 未找到 Release 产物: $ReleaseExe"

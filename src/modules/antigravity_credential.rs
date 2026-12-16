@@ -70,13 +70,13 @@ struct StoredAntigravityCredentialPayload {
     token: StoredAntigravityCredentialToken,
 }
 
-/// 系统凭据中实际在用的部分（仅 refresh_token，其余字段由 serde 忽略）
+/// 仅提取当前业务所需的 refresh_token，系统凭据 JSON 中其余字段忽略
 #[derive(Debug, Clone)]
 pub struct AntigravitySystemCredential {
     pub refresh_token: String,
 }
 
-/// 桌面端全套凭据快照（Windows Credential Manager + 桌面回退文件 + CLI 会话文件）
+/// 桌面端三处凭据快照（Windows Credential Manager、桌面回退文件、CLI 会话文件）
 #[derive(Debug, Clone, Default)]
 pub struct DesktopCredentialSnapshot {
     pub system_secret: Option<String>,
@@ -91,6 +91,12 @@ fn normalize_non_empty(value: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
+}
+
+pub(crate) fn extract_refresh_token_from_raw_secret(secret: &str) -> Option<String> {
+    parse_antigravity_system_credential(secret)
+        .ok()
+        .map(|c| c.refresh_token)
 }
 
 fn parse_antigravity_system_credential(
@@ -166,12 +172,16 @@ fn read_optional_file(path: &std::path::Path) -> Result<Option<String>, String> 
     }
 }
 
-/// 捕获当前桌面端全套凭据快照（切号失败回滚 / 原生登录捕获取消还原）
-pub fn capture_desktop_credential_snapshot() -> Result<DesktopCredentialSnapshot, String> {
-    let home = dirs::home_dir().ok_or("无法获取 Home 目录")?;
+fn resolve_desktop_credential_paths() -> Result<(PathBuf, Option<PathBuf>), String> {
+    let home = crate::utils::home_dir().ok_or("无法获取 Home 目录")?;
     let gemini_dir = home.join(".gemini");
     let fallback_path = gemini_dir.join("jetski-standalone-oauth-token");
     let cli_path = initialized_cli_session_path(&gemini_dir)?;
+    Ok((fallback_path, cli_path))
+}
+
+pub fn capture_desktop_credential_snapshot() -> Result<DesktopCredentialSnapshot, String> {
+    let (fallback_path, cli_path) = resolve_desktop_credential_paths()?;
 
     let system_secret = read_antigravity_system_credential_secret()?;
     let fallback_content = read_optional_file(&fallback_path)?;
@@ -189,12 +199,8 @@ pub fn capture_desktop_credential_snapshot() -> Result<DesktopCredentialSnapshot
     })
 }
 
-/// 清空桌面端登录凭据（用于原生客户端登录捕获前暂清登录态）
 pub fn clear_antigravity_desktop_credentials() -> Result<(), String> {
-    let home = dirs::home_dir().ok_or("无法获取 Home 目录")?;
-    let gemini_dir = home.join(".gemini");
-    let fallback_path = gemini_dir.join("jetski-standalone-oauth-token");
-    let cli_path = initialized_cli_session_path(&gemini_dir)?;
+    let (fallback_path, cli_path) = resolve_desktop_credential_paths()?;
 
     delete_antigravity_system_payload()?;
     let _ = crate::modules::atomic_write::remove_file_locked(&fallback_path)?;
@@ -204,7 +210,6 @@ pub fn clear_antigravity_desktop_credentials() -> Result<(), String> {
     Ok(())
 }
 
-/// 还原此前备份的桌面端全套凭据快照
 pub fn restore_desktop_credential_snapshot(
     snapshot: &DesktopCredentialSnapshot,
 ) -> Result<(), String> {
@@ -238,89 +243,98 @@ pub fn restore_desktop_credential_snapshot(
     Ok(())
 }
 
-/// 将账号的本地黑盒桌面凭据快照原样写入系统凭据、桌面回退与 CLI 会话（任一步失败自动回滚）；
-/// 若历史旧账号尚未保存 `auth_snapshot`，平滑回退为根据 `account.token` 构造写入。
-pub fn write_antigravity_desktop_switch_credentials(account: &Account) -> Result<(), String> {
-    if let Some(ref snap) = account.auth_snapshot {
-        if snap.has_desktop_credentials() {
-            let home = dirs::home_dir().ok_or("无法获取 Home 目录")?;
-            let gemini_dir = home.join(".gemini");
-            let fallback_path = gemini_dir.join("jetski-standalone-oauth-token");
-            let cli_session = initialized_cli_session_path(&gemini_dir)?;
-            let previous = capture_desktop_credential_snapshot().ok();
+fn build_snapshot_desktop_target(
+    snap: &crate::models::ClientAuthSnapshot,
+    fallback_path: PathBuf,
+    cli_session: Option<PathBuf>,
+) -> DesktopCredentialSnapshot {
+    let non_empty_opt = |opt: &Option<String>| -> Option<String> {
+        opt.as_ref().filter(|s| !s.trim().is_empty()).cloned()
+    };
+    let sys_raw = non_empty_opt(&snap.system_credential_raw);
+    let fb_raw = non_empty_opt(&snap.fallback_token_raw);
+    let cli_raw = non_empty_opt(&snap.cli_token_raw);
 
-            let target = DesktopCredentialSnapshot {
-                system_secret: snap
-                    .system_credential_raw
-                    .clone()
-                    .or_else(|| snap.fallback_token_raw.clone()),
-                fallback_path: Some(fallback_path),
-                fallback_content: snap
-                    .fallback_token_raw
-                    .clone()
-                    .or_else(|| snap.system_credential_raw.clone()),
-                cli_path: cli_session.clone(),
-                cli_content: snap
-                    .cli_token_raw
-                    .clone()
-                    .or_else(|| snap.system_credential_raw.clone())
-                    .or_else(|| snap.fallback_token_raw.clone()),
-            };
+    // 系统凭据原本为空且桌面回退文件超出 2560 字节上限时，保持 system_secret 为 None 防切号溢出报错
+    let system_secret = sys_raw.clone().or_else(|| {
+        fb_raw
+            .as_ref()
+            .filter(|raw| raw.len() <= CRED_MAX_CREDENTIAL_BLOB_SIZE)
+            .cloned()
+    });
+    let fallback_content = fb_raw.clone().or_else(|| sys_raw.clone());
+    let cli_content = cli_session
+        .as_ref()
+        .and_then(|_| cli_raw.or(sys_raw).or(fb_raw));
 
+    DesktopCredentialSnapshot {
+        system_secret,
+        fallback_path: Some(fallback_path),
+        fallback_content,
+        cli_path: cli_session,
+        cli_content,
+    }
+}
+
+/// 优先原样写回 auth_snapshot；缺失时兼容按 account.token 构造，任一步失败复用已有备份自动回滚旧凭据
+pub fn write_antigravity_desktop_switch_credentials(
+    account: &Account,
+    previous_backup: Option<&DesktopCredentialSnapshot>,
+) -> Result<(), String> {
+    let (fallback_path, cli_session) = resolve_desktop_credential_paths()?;
+    let target = match account
+        .auth_snapshot
+        .as_ref()
+        .filter(|s| s.has_desktop_credentials())
+    {
+        Some(snap) => {
             crate::modules::logger::log_info(&format!(
                 "[Antigravity 2.0] 原样恢复本地黑盒桌面凭据快照: {}",
                 account.email
             ));
-            if let Err(err) = restore_desktop_credential_snapshot(&target) {
-                if let Some(prev) = previous.as_ref() {
-                    let _ = restore_desktop_credential_snapshot(prev);
-                }
-                return Err(err);
+            build_snapshot_desktop_target(snap, fallback_path, cli_session)
+        }
+        None => {
+            let payload_json = build_antigravity_credential_payload(account)?;
+            crate::modules::logger::log_info(&format!(
+                "[Antigravity 2.0] 写入兼容系统凭据: {}",
+                account.email
+            ));
+            let cli_content = cli_session.as_ref().map(|_| payload_json.clone());
+            DesktopCredentialSnapshot {
+                system_secret: Some(payload_json.clone()),
+                fallback_path: Some(fallback_path),
+                fallback_content: Some(payload_json),
+                cli_path: cli_session,
+                cli_content,
             }
-            return Ok(());
         }
-    }
-
-    let payload_json = build_antigravity_credential_payload(account)?;
-    let home = dirs::home_dir().ok_or("无法获取 Home 目录")?;
-    let gemini_dir = home.join(".gemini");
-    let fallback_path = gemini_dir.join("jetski-standalone-oauth-token");
-    let cli_session = initialized_cli_session_path(&gemini_dir)?;
-    let previous = capture_desktop_credential_snapshot().ok();
-
-    crate::modules::logger::log_info(&format!(
-        "[Antigravity 2.0] 写入兼容系统凭据: {}",
-        account.email
-    ));
-
-    let write_all = || -> Result<(), String> {
-        write_antigravity_system_payload(&payload_json)?;
-        crate::modules::atomic_write::write_secret_string_atomic(&fallback_path, &payload_json)
-            .map_err(|error| {
-                format!("系统凭据已写入，但同步 Antigravity 桌面回退凭据失败，请重试切号: {error}")
-            })?;
-        if let Some(path) = cli_session.as_deref() {
-            crate::modules::atomic_write::write_secret_string_atomic(path, &payload_json)
-                .map_err(|error| format!("ANTIGRAVITY_SWITCH_STATE_SAVE_FAILED: agy: {error}"))?;
-        }
-        Ok(())
     };
 
-    if let Err(err) = write_all() {
-        if let Some(snapshot) = previous.as_ref() {
+    let owned_previous;
+    let previous = match previous_backup {
+        Some(snap) => Some(snap),
+        None => {
+            owned_previous = capture_desktop_credential_snapshot().ok();
+            owned_previous.as_ref()
+        }
+    };
+    if let Err(err) = restore_desktop_credential_snapshot(&target) {
+        if let Some(snapshot) = previous {
             if let Err(rb_err) = restore_desktop_credential_snapshot(snapshot) {
                 crate::modules::logger::log_warn(&format!(
                     "[Antigravity 2.0] 写凭据失败后回滚快照也失败: {}",
                     rb_err
                 ));
             } else {
-                crate::modules::logger::log_info("[Antigravity 2.0] 写凭据失败，已自动回滚原热账号凭据");
+                crate::modules::logger::log_info(
+                    "[Antigravity 2.0] 写凭据失败，已自动回滚原热账号凭据",
+                );
             }
         }
         return Err(err);
     }
 
-    crate::modules::logger::log_info("[Antigravity 2.0] 系统凭据与桌面回退凭据写入完成");
     Ok(())
 }
 
@@ -461,12 +475,26 @@ mod tests {
             3600,
             Some("user@example.com".to_string()),
             None,
-            None,
         );
         token.id_token = Some("x".repeat(3000));
         let acc = Account::new("id1".to_string(), "user@example.com".to_string(), token);
         let payload = build_antigravity_credential_payload(&acc).expect("should build trimmed payload");
         assert!(payload.len() <= CRED_MAX_CREDENTIAL_BLOB_SIZE);
         assert!(!payload.contains("id_token"));
+    }
+
+    #[test]
+    fn oversize_fallback_only_snapshot_keeps_system_secret_none() {
+        let snap = crate::models::ClientAuthSnapshot {
+            system_credential_raw: None,
+            fallback_token_raw: Some("y".repeat(CRED_MAX_CREDENTIAL_BLOB_SIZE + 200)),
+            ..Default::default()
+        };
+        let target = build_snapshot_desktop_target(&snap, PathBuf::from("fb"), None);
+        assert!(target.system_secret.is_none());
+        assert_eq!(
+            target.fallback_content.as_ref().map(String::len),
+            Some(CRED_MAX_CREDENTIAL_BLOB_SIZE + 200)
+        );
     }
 }

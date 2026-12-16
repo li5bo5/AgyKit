@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-/// 模型配额信息
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelQuota {
     pub name: String,
@@ -10,24 +9,19 @@ pub struct ModelQuota {
     pub reset_time: String,
 }
 
-/// 配额数据结构
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuotaData {
     pub models: Vec<ModelQuota>,
     pub last_updated: i64,
-    /// 订阅等级 (FREE/PRO/ULTRA)
     #[serde(default)]
     pub subscription_tier: Option<String>,
-    /// 账号层级 ID（如 free-tier、g1-pro-tier）
     #[serde(default)]
     pub tier_id: Option<String>,
-    /// 是否使用 GCP ToS
     #[serde(default)]
     pub is_gcp_tos: Option<bool>,
-    /// GCP / Enterprise 项目 ID
     #[serde(default)]
     pub project_id: Option<String>,
-    /// 是否在模型列表中检测到 Paid Pro 专属锁定项（disabled=true 且 tagTitle="Paid Pro"）
+    /// 模型列表检测到 Paid Pro 锁定（含 allowedTiers 受限）或无可用 Claude 模型时为 Some(true)，用于区分 Edu 与 Pro
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_paid_pro_lock: Option<bool>,
 }
