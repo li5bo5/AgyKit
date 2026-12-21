@@ -17,6 +17,18 @@ pub struct ClientAuthSnapshot {
     /// `%USERPROFILE%\.gemini\antigravity-cli\antigravity-oauth-token` 原文
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_token_raw: Option<String>,
+    /// Windows Credential Manager `gemini:antigravity-unified` 原文 JSON（Antigravity v2.41.3+）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_credential_raw: Option<String>,
+    /// `%USERPROFILE%\.gemini\jetski-standalone-oauth-token-unified` 原文（Antigravity v2.42.0+）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_fallback_token_raw: Option<String>,
+    /// `%USERPROFILE%\.gemini\antigravity-cli\antigravity-oauth-token-unified` 原文（Antigravity v2.42.0+）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_cli_token_raw: Option<String>,
+    /// `%USERPROFILE%\.gemini\antigravity-unified-session` 开关是否存在；None 表示历史单槽快照
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified_session_flag: Option<bool>,
     /// `state.vscdb` 中 `antigravityUnifiedStateSync.oauthToken` 原始字节 Base64
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_db_oauth_token_b64: Option<String>,
@@ -37,14 +49,18 @@ pub struct ClientAuthSnapshot {
 }
 
 impl ClientAuthSnapshot {
+    pub fn is_unified_active(&self) -> bool {
+        let non_empty = |opt: &Option<String>| opt.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_unified = non_empty(&self.unified_credential_raw)
+            || non_empty(&self.unified_fallback_token_raw);
+        self.unified_session_flag.unwrap_or(has_unified) && has_unified
+    }
+
     pub fn has_desktop_credentials(&self) -> bool {
-        self.system_credential_raw
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            || self
-                .fallback_token_raw
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
+        let non_empty = |opt: &Option<String>| opt.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_legacy = non_empty(&self.system_credential_raw)
+            || non_empty(&self.fallback_token_raw);
+        self.is_unified_active() || has_legacy
     }
 }
 

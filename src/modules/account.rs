@@ -786,6 +786,13 @@ pub fn update_account_auth_snapshot(
         .lock()
         .map_err(|e| format!("获取锁失败: {}", e))?;
     let mut account = load_account(account_id)?;
+    if let Some(rt) =
+        modules::antigravity_credential::active_refresh_token_from_client_snapshot(&snapshot)
+    {
+        if !rt.trim().is_empty() && account.token.refresh_token != rt {
+            account.token.refresh_token = rt;
+        }
+    }
     account.auth_snapshot = Some(snapshot);
     save_account(&account)
 }

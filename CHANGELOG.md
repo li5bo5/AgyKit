@@ -1,5 +1,24 @@
 # AgyKit 更新日志
 
+## v1.7.0 (2026-12-21) — 适配 Antigravity v2.42.0 双槽凭据隔离 · 切号核验自锁修复 · 客户端权威额度覆盖
+
+自 `v1.6.0` 以来的全部核心适配、缺陷修复与全仓残留清理记录如下：
+
+### 一、全面适配 Antigravity `v2.41.3+` / `v2.42.0` 双槽凭据与严格单槽隔离
+- **完整接管 Legacy / Unified 双槽与开关文件**：扩展 `ClientAuthSnapshot` 与桌面凭据管理器，同时支持 Windows Credential Manager `gemini:antigravity` / `gemini:antigravity-unified`、对应桌面回退文件（`jetski-standalone-oauth-token` / `-unified`）、CLI 凭据文件及 `~/.gemini/antigravity-unified-session` 0 字节开关文件；关闭 Unified 时先删开关再清槽，启用 Unified 时先写槽再原子创建开关。
+- **对称单激活槽恢复与禁止跨槽回退**：恢复 Unified 账号时自动清理磁盘残留 Legacy 槽，恢复 Legacy 账号时自动清理 Unified 槽与开关，严禁新旧不同 OAuth Client 槽位跨槽混拷或跨槽回退读取；未带开关的孤儿 Unified 凭据不再误判为有效登录态。
+- **全三端跨号净化与纯 Unified 空库清场**：快照捕获、热号回存（合并后净化）与本地导入自动按 `id_token_email` 与当前激活槽剥离异号桌面凭据槽、陈旧 `state.vscdb` 与 `app_storage.json` 缓存；无 `state.vscdb` 认证字节的纯 Unified 新账号切号时仅清空上一账号残留认证三键，不再错误回退将 Unified Token 注入旧库槽。
+
+### 二、切号核验 14s 自锁修复与 `v2.42.0` `hasValidAuth` 适配
+- **消除 `ANTIGRAVITY_SWITCH_GATE` 核验自锁**：切号拉起客户端后由健康核验直接通过 `probe_and_sync_switched_account` 只读探测本机 `language_server`，不再苦等因互斥锁阻塞的后台胶囊轮询，切号核验耗时显著缩短；切号结束后先释放互斥锁再唤醒后台胶囊。
+- **适配 `v2.42.0` `GetAuthStatus` 协议变更**：`has_explicit_unauth_flag` 兼容 `{"authResult": {"hasValidAuth": true/false}}`（含 proto3 省略 `false` 场景），准确识别未认证或待验证状态。
+
+### 三、客户端实时额度权威覆盖与全仓旧版身份回退升级
+- **切号后与强刷时客户端权威覆盖软件额度**：新增 `QuotaApplyMode::AuthoritativeClientOverwrite`，在切号核验、切号后首轮同步与手动强刷时跳过旧软件百分比单调压低与 `pending_recheck` 暂缓，立即以客户端实时额度覆盖软件记录（同时保留 `is_gcp_tos` / `project_id` 非桶元数据及冷号 2 步提前重置联动基准）。
+- **全仓本地身份回退升级为激活桌面槽优先**：新增 `db::read_current_local_identity_email()`（激活桌面槽 `id_token_email` -> `state.vscdb` -> `app_storage.json`），统一替换 `antigravity_capsule` LS 无邮箱回退、`token_usage` 活跃邮箱探测、切号 14s 兜底及原生登录邮箱读取中的旧版 `state.vscdb` 优先逻辑。
+
+---
+
 ## v1.6.0 (2026-12-16) — 配额同步串行防竞态 · 周限额下限精准归类 · 双组监控归零语义对齐
 
 自 `v1.5.0` 以来的全部核心修复与改进记录如下：

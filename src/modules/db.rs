@@ -150,9 +150,15 @@ pub fn extract_email_from_user_status_bytes(bytes: &[u8]) -> Option<String> {
 }
 
 pub fn extract_local_identity_email(
+    desktop: Option<&crate::modules::antigravity_credential::DesktopCredentialSnapshot>,
     db_snap: Option<&StateDbAuthSnapshot>,
     app_snap: Option<&AppStorageOnboardingSnapshot>,
 ) -> Option<String> {
+    if let Some(email) =
+        desktop.and_then(crate::modules::antigravity_credential::active_email_from_desktop_snapshot)
+    {
+        return Some(email);
+    }
     let db_email = db_snap
         .and_then(|s| s.user_status.as_deref())
         .and_then(extract_email_from_user_status_bytes);
@@ -170,6 +176,11 @@ pub fn extract_local_identity_email(
 pub fn extract_email_from_client_auth_snapshot(
     snap: &crate::models::ClientAuthSnapshot,
 ) -> Option<String> {
+    if let Some(email) =
+        crate::modules::antigravity_credential::active_email_from_client_snapshot(snap)
+    {
+        return Some(email);
+    }
     let db_email = snap
         .state_db_user_status_b64
         .as_deref()
@@ -184,6 +195,97 @@ pub fn extract_email_from_client_auth_snapshot(
         .map(str::trim)
         .filter(|s| s.contains('@'))
         .map(str::to_owned)
+}
+
+/// 按当前激活桌面凭据槽 -> state.vscdb -> app_storage.json 顺序只读提取本机当前身份邮箱
+pub fn read_current_local_identity_email() -> Option<String> {
+    if let Some(email) = crate::modules::antigravity_credential::read_active_antigravity_email() {
+        return Some(email);
+    }
+    if let Ok(path) = crate::modules::antigravity_paths::legacy_state_db_path() {
+        if let Some(email) = read_state_db_user_email(&path) {
+            return Some(email);
+        }
+    }
+    if let Ok(path) = crate::modules::antigravity_paths::app_storage_json_path() {
+        if let Some(email) = read_app_storage_last_login_email(&path) {
+            return Some(email);
+        }
+    }
+    None
+}
+
+/// 剥离快照中属于其他账号或非激活槽位的陈旧凭据、state.vscdb 与 app_storage.json 缓存，防跨号污染
+pub fn sanitize_client_auth_snapshot_for_email(
+    snap: &mut crate::models::ClientAuthSnapshot,
+    expected_email: &str,
+) {
+    let expected = expected_email.trim();
+    if expected.is_empty() {
+        return;
+    }
+    let slot_has_mismatched_email = |items: [&Option<String>; 3]| -> bool {
+        items
+            .into_iter()
+            .filter_map(|opt| opt.as_deref())
+            .filter_map(
+                crate::modules::antigravity_credential::extract_id_token_email_from_raw_secret,
+            )
+            .any(|e| !e.eq_ignore_ascii_case(expected))
+    };
+    if slot_has_mismatched_email([
+        &snap.unified_credential_raw,
+        &snap.unified_fallback_token_raw,
+        &snap.unified_cli_token_raw,
+    ]) {
+        snap.unified_credential_raw = None;
+        snap.unified_fallback_token_raw = None;
+        snap.unified_cli_token_raw = None;
+        snap.unified_session_flag = Some(false);
+    }
+    if slot_has_mismatched_email([
+        &snap.system_credential_raw,
+        &snap.fallback_token_raw,
+        &snap.cli_token_raw,
+    ]) {
+        snap.system_credential_raw = None;
+        snap.fallback_token_raw = None;
+        snap.cli_token_raw = None;
+    }
+    if snap.is_unified_active() {
+        snap.system_credential_raw = None;
+        snap.fallback_token_raw = None;
+        snap.cli_token_raw = None;
+        snap.unified_session_flag = Some(true);
+    } else {
+        snap.unified_credential_raw = None;
+        snap.unified_fallback_token_raw = None;
+        snap.unified_cli_token_raw = None;
+        snap.unified_session_flag = Some(false);
+    }
+
+    let db_mismatch = snap
+        .state_db_user_status_b64
+        .as_deref()
+        .and_then(|b64| general_purpose::STANDARD.decode(b64.trim()).ok())
+        .and_then(|bytes| extract_email_from_user_status_bytes(&bytes))
+        .is_some_and(|e| !e.eq_ignore_ascii_case(expected));
+    if db_mismatch {
+        snap.state_db_oauth_token_b64 = None;
+        snap.state_db_user_status_b64 = None;
+        snap.state_db_enterprise_pref_b64 = None;
+    }
+    let app_mismatch = snap
+        .app_storage_last_login_user
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.contains('@'))
+        .is_some_and(|e| !e.eq_ignore_ascii_case(expected));
+    if app_mismatch {
+        snap.app_storage_last_login_user = None;
+        snap.app_storage_last_login_gcp_tos = None;
+    }
 }
 
 pub fn build_client_auth_snapshot(
@@ -201,6 +303,10 @@ pub fn build_client_auth_snapshot(
         system_credential_raw: desktop.system_secret.clone(),
         fallback_token_raw: desktop.fallback_content.clone(),
         cli_token_raw: desktop.cli_content.clone(),
+        unified_credential_raw: desktop.unified_secret.clone(),
+        unified_fallback_token_raw: desktop.unified_fallback_content.clone(),
+        unified_cli_token_raw: desktop.unified_cli_content.clone(),
+        unified_session_flag: Some(desktop.unified_flag_present),
         state_db_oauth_token_b64: encode_opt(db_snap.and_then(|s| s.oauth_token.as_deref())),
         state_db_user_status_b64: encode_opt(db_snap.and_then(|s| s.user_status.as_deref())),
         state_db_enterprise_pref_b64: encode_opt(
@@ -405,7 +511,7 @@ pub fn read_state_db_user_email(db_path: &Path) -> Option<String> {
     extract_email_from_user_status_bytes(&bytes)
 }
 
-/// 优先原样事务恢复 auth_snapshot 中的 state.vscdb 字节；缺失时回退按账号字段构造注入
+/// 优先原样事务恢复 auth_snapshot 中的 state.vscdb 字节；纯 Unified 无库字节时清场防旧号残留；其余旧号回退构造注入
 pub fn inject_account_token_to_path(db_path: &Path, account: &Account) -> Result<String, String> {
     if let Some(ref snap) = account.auth_snapshot {
         if let Some(db_snap) = StateDbAuthSnapshot::from_client_auth_snapshot(snap) {
@@ -415,6 +521,18 @@ pub fn inject_account_token_to_path(db_path: &Path, account: &Account) -> Result
                 account.email
             ));
             return Ok("已原样恢复 state.vscdb 登录态快照".to_string());
+        }
+        if snap.is_unified_active() {
+            restore_state_db_auth_snapshot_internal(
+                db_path,
+                &StateDbAuthSnapshot::default(),
+                true,
+            )?;
+            crate::modules::logger::log_info(&format!(
+                "[DB] 已清理纯 Unified 账号 state.vscdb 残留认证键: {}",
+                account.email
+            ));
+            return Ok("已清理纯 Unified 账号 state.vscdb 残留认证键".to_string());
         }
     }
 
@@ -801,5 +919,118 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw_bad);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_extract_local_identity_email_prefers_active_desktop_slot_and_sanitizes_stale_db() {
+        let stale_payload = protobuf::create_minimal_user_status_payload("stale@gmail.com");
+        let stale_topic = protobuf::create_unified_topic_entry("userStatusSentinelKey", &stale_payload);
+        let stale_b64_bytes = general_purpose::STANDARD.encode(&stale_topic).into_bytes();
+
+        let desktop = crate::modules::antigravity_credential::DesktopCredentialSnapshot {
+            system_secret: Some(
+                r#"{"token":{"refresh_token":"1//stale_leg"},"id_token_email":"stale@gmail.com"}"#
+                    .to_string(),
+            ),
+            fallback_content: Some(r#"{"token":{"refresh_token":"1//stale_leg_no_email"}}"#.to_string()),
+            unified_secret: Some(
+                r#"{"token":{"refresh_token":"1//uni"},"unified":true,"id_token_email":"fresh@gmail.com"}"#
+                    .to_string(),
+            ),
+            unified_flag_present: true,
+            ..Default::default()
+        };
+        let db_snap = StateDbAuthSnapshot {
+            oauth_token: Some(b"stale_oauth".to_vec()),
+            user_status: Some(stale_b64_bytes),
+            enterprise_preferences: Some(b"stale_pref".to_vec()),
+        };
+        let app_snap = AppStorageOnboardingSnapshot {
+            existed: true,
+            last_login_username: Some(serde_json::Value::String("stale@gmail.com".to_string())),
+            last_login_is_gcp_tos: Some(serde_json::Value::String("false".to_string())),
+        };
+
+        assert_eq!(
+            extract_local_identity_email(Some(&desktop), Some(&db_snap), Some(&app_snap)).as_deref(),
+            Some("fresh@gmail.com")
+        );
+
+        let mut built = build_client_auth_snapshot(&desktop, Some(&db_snap), Some(&app_snap));
+        assert_eq!(built.unified_session_flag, Some(true));
+        assert_eq!(
+            extract_email_from_client_auth_snapshot(&built).as_deref(),
+            Some("fresh@gmail.com")
+        );
+
+        sanitize_client_auth_snapshot_for_email(&mut built, "fresh@gmail.com");
+        assert!(built.state_db_oauth_token_b64.is_none());
+        assert!(built.state_db_user_status_b64.is_none());
+        assert!(built.state_db_enterprise_pref_b64.is_none());
+        assert!(built.app_storage_last_login_user.is_none());
+        assert!(built.app_storage_last_login_gcp_tos.is_none());
+        assert!(built.system_credential_raw.is_none());
+        assert!(built.fallback_token_raw.is_none());
+        assert!(built.cli_token_raw.is_none());
+        assert!(built.unified_credential_raw.is_some());
+        assert_eq!(built.unified_session_flag, Some(true));
+    }
+
+    #[test]
+    fn test_pure_unified_account_without_db_snapshot_clears_previous_state_db_keys() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("agykit_pure_uni_{}.vscdb", unique));
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("CREATE TABLE ItemTable(key TEXT PRIMARY KEY, value TEXT);")
+                .unwrap();
+        }
+        // 先写入上一 Legacy 账号的 state.vscdb 认证键
+        let prev_acc = make_test_account(Some(false), None);
+        inject_account_token_to_path(&db_path, &prev_acc).unwrap();
+        assert_eq!(
+            read_state_db_user_email(&db_path).as_deref(),
+            Some("test@example.com")
+        );
+
+        // 切入无 state_db_* 字节的纯 Unified 新账号：应清空旧 state.vscdb 认证键且保留 antigravityOnboarding=true
+        let mut uni_acc = Account::new(
+            "id-uni".to_string(),
+            "uni@example.com".to_string(),
+            TokenData::new(
+                String::new(),
+                "1//unified_only_rt".to_string(),
+                0,
+                Some("uni@example.com".to_string()),
+                None,
+            ),
+        );
+        uni_acc.auth_snapshot = Some(crate::models::ClientAuthSnapshot {
+            unified_credential_raw: Some(
+                r#"{"token":{"refresh_token":"1//unified_only_rt"},"unified":true,"id_token_email":"uni@example.com"}"#
+                    .to_string(),
+            ),
+            unified_session_flag: Some(true),
+            ..Default::default()
+        });
+        inject_account_token_to_path(&db_path, &uni_acc).unwrap();
+        let after = capture_state_db_auth_snapshot(&db_path).unwrap();
+        assert!(after.oauth_token.is_none());
+        assert!(after.user_status.is_none());
+        assert!(after.enterprise_preferences.is_none());
+        let conn = open_state_db_readonly(&db_path).unwrap();
+        let onboarding: Option<String> = conn
+            .query_row(
+                "SELECT value FROM ItemTable WHERE key = ?",
+                [ONBOARDING_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap();
+        assert_eq!(onboarding.as_deref(), Some("true"));
+        let _ = std::fs::remove_file(&db_path);
     }
 }

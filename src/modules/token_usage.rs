@@ -665,21 +665,8 @@ fn detect_current_active_email() -> Option<String> {
             return Some(norm);
         }
     }
-    if let Ok(path) = crate::modules::antigravity_paths::legacy_state_db_path() {
-        if let Some(email) = crate::modules::db::read_state_db_user_email(&path) {
-            if let Some(norm) = normalize_email(&email) {
-                return Some(norm);
-            }
-        }
-    }
-    if let Ok(path) = crate::modules::antigravity_paths::app_storage_json_path() {
-        if let Some(email) = crate::modules::db::read_app_storage_last_login_email(&path) {
-            if let Some(norm) = normalize_email(&email) {
-                return Some(norm);
-            }
-        }
-    }
-    None
+    crate::modules::db::read_current_local_identity_email()
+        .and_then(|email| normalize_email(&email))
 }
 
 fn collect_conversation_db_files(dir: &Path) -> Vec<(String, PathBuf)> {

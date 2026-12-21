@@ -58,17 +58,12 @@ pub async fn import_from_local_logic() -> Result<Account, String> {
                 .to_string()
         })?;
 
-    let refresh_token = full_snapshot
-        .system_credential_raw
-        .as_deref()
-        .and_then(modules::antigravity_credential::extract_refresh_token_from_raw_secret)
-        .or_else(|| {
-            full_snapshot
-                .fallback_token_raw
-                .as_deref()
-                .and_then(modules::antigravity_credential::extract_refresh_token_from_raw_secret)
-        })
-        .unwrap_or_default();
+    let mut full_snapshot = full_snapshot;
+    modules::db::sanitize_client_auth_snapshot_for_email(&mut full_snapshot, &email);
+
+    let refresh_token =
+        modules::antigravity_credential::active_refresh_token_from_client_snapshot(&full_snapshot)
+            .unwrap_or_default();
 
     let saved = persist_captured_local_account(
         email,

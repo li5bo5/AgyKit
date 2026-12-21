@@ -98,6 +98,7 @@ struct PendingLiveReset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuotaApplyMode {
     LiveSessionPoll,
+    AuthoritativeClientOverwrite,
     FlushBeforeSwitch,
 }
 
@@ -127,6 +128,7 @@ static SUMMARY_ACTIVE_CONV_CACHE: OnceLock<Mutex<SummaryActiveConvCache>> = Once
 static APP_STORAGE_SPLIT_CACHE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
 static FOREGROUND_WIN_CTX: OnceLock<Mutex<Option<ForegroundWindowContext>>> = OnceLock::new();
 static PENDING_LIVE_RESET: OnceLock<Mutex<Option<PendingLiveReset>>> = OnceLock::new();
+static AUTHORITATIVE_SYNCED_ACCOUNT_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static VERIFIED_LS_EMAIL: OnceLock<Mutex<Option<(Instant, String)>>> = OnceLock::new();
 static LAST_QUOTA_SYNC: OnceLock<Mutex<Option<LastQuotaSyncRecord>>> = OnceLock::new();
 static LAST_FORCE_QUOTA_REFRESH: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
@@ -288,6 +290,32 @@ pub fn reset_auto_rotate_circuit_breaker() {
     }
 }
 
+fn is_account_authoritatively_synced(account_id: &str) -> bool {
+    AUTHORITATIVE_SYNCED_ACCOUNT_ID
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .is_some_and(|g| g.as_deref() == Some(account_id))
+}
+
+fn mark_account_authoritatively_synced(account_id: &str) {
+    if let Ok(mut guard) = AUTHORITATIVE_SYNCED_ACCOUNT_ID
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        *guard = Some(account_id.to_string());
+    }
+}
+
+fn clear_authoritative_synced_account() {
+    if let Ok(mut guard) = AUTHORITATIVE_SYNCED_ACCOUNT_ID
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        *guard = None;
+    }
+}
+
 pub fn invalidate_ls_quota_cache() {
     if let Ok(mut guard) = LAST_QUOTA_SYNC.get_or_init(|| Mutex::new(None)).lock() {
         *guard = None;
@@ -304,6 +332,7 @@ pub fn invalidate_ls_quota_cache() {
     if let Ok(mut guard) = PENDING_LIVE_RESET.get_or_init(|| Mutex::new(None)).lock() {
         *guard = None;
     }
+    clear_authoritative_synced_account();
 }
 
 pub fn update_foreground_window_context(hwnd: isize, window_title: String, split_anchored: bool) {
@@ -1538,10 +1567,19 @@ fn has_explicit_unauth_flag(val: &serde_json::Value) -> bool {
     let Some(obj) = val.as_object() else {
         return false;
     };
+    // Antigravity v2.42.0+ GetAuthStatus 返回 {"authResult":{"hasValidAuth":true,...}}；
+    // 未登录或待验证时 proto3 会将 false 省略或显式置 false，只要 authResult 存在且非 true 即判未认证
+    if let Some(auth_res) = obj.get("authResult").and_then(|v| v.as_object()) {
+        if auth_res.get("hasValidAuth").and_then(|v| v.as_bool()) != Some(true) {
+            return true;
+        }
+    }
     for (k, v) in obj {
         let kl = k.to_ascii_lowercase().replace('_', "");
-        if matches!(kl.as_str(), "hastoken" | "authenticated" | "isauthenticated" | "valid")
-            && v.as_bool() == Some(false)
+        if matches!(
+            kl.as_str(),
+            "hastoken" | "authenticated" | "isauthenticated" | "valid" | "hasvalidauth"
+        ) && v.as_bool() == Some(false)
         {
             return true;
         }
@@ -1590,15 +1628,11 @@ fn is_ls_quota_identity_aligned(bundle: &serde_json::Value, expected_email: &str
             .is_some_and(|e| e.eq_ignore_ascii_case(expected))
 }
 
-fn is_local_state_db_email_aligned(expected_email: &str) -> bool {
+fn is_local_identity_email_aligned(expected_email: &str) -> bool {
     let expected = expected_email.trim();
-    if expected.is_empty() {
-        return false;
-    }
-    crate::modules::antigravity_paths::legacy_state_db_path()
-        .ok()
-        .and_then(|p| crate::modules::db::read_state_db_user_email(&p))
-        .is_some_and(|e| e.eq_ignore_ascii_case(expected))
+    !expected.is_empty()
+        && crate::modules::db::read_current_local_identity_email()
+            .is_some_and(|e| e.eq_ignore_ascii_case(expected))
 }
 
 async fn is_bundle_aligned_with_local_fallback(
@@ -1611,10 +1645,12 @@ async fn is_bundle_aligned_with_local_fallback(
     }
     if single_ls_email.is_none() && !bundle.get("authStatus").is_some_and(has_explicit_unauth_flag)
     {
-        let email_for_db = expected_email.to_string();
-        return tokio::task::spawn_blocking(move || is_local_state_db_email_aligned(&email_for_db))
-            .await
-            .unwrap_or(false);
+        let email_for_local = expected_email.to_string();
+        return tokio::task::spawn_blocking(move || {
+            is_local_identity_email_aligned(&email_for_local)
+        })
+        .await
+        .unwrap_or(false);
     }
     false
 }
@@ -2015,6 +2051,7 @@ fn merge_ls_summary_into_quota(
     incoming_buckets: Vec<(String, Option<String>, i32, String)>,
     live_tier: &LiveUserTierInfo,
     now_ts: i64,
+    clamp_with_prev_buckets: bool,
 ) -> crate::models::QuotaData {
     let incoming_ids: HashSet<String> = incoming_buckets
         .iter()
@@ -2093,34 +2130,38 @@ fn merge_ls_summary_into_quota(
         live_tier.quota_floors.claude_long.as_ref(),
     );
 
-    // 同未到期周期（resetTime 差 <= 60s）且未恢复 100% 时单调防回弹，防止滞后汇总缓存反向抬高已下压的百分比
-    if let Some(prev_q) = prev_quota {
-        for slot in &mut next_quota.models {
-            if slot.percentage >= 100 {
-                continue;
-            }
-            let Ok(next_rt_ts) = chrono::DateTime::parse_from_rfc3339(slot.reset_time.trim())
-                .map(|dt| dt.timestamp())
-            else {
-                continue;
-            };
-            let Some(prev_slot) = prev_q
-                .models
-                .iter()
-                .find(|m| m.name.eq_ignore_ascii_case(&slot.name))
-            else {
-                continue;
-            };
-            let Ok(prev_rt_ts) = chrono::DateTime::parse_from_rfc3339(prev_slot.reset_time.trim())
-                .map(|dt| dt.timestamp())
-            else {
-                continue;
-            };
-            if prev_rt_ts > now_ts
-                && (next_rt_ts - prev_rt_ts).abs() <= 60
-                && prev_slot.percentage < slot.percentage
-            {
-                slot.percentage = prev_slot.percentage.clamp(0, 100);
+    // 同未到期周期（resetTime 差 <= 60s）且未恢复 100% 时单调防回弹，防止滞后汇总缓存反向抬高已下压的百分比；
+    // 切号后首次同步或手动强刷（clamp_with_prev_buckets == false）时跳过该限制，直接以客户端实时额度覆盖软件旧值。
+    if clamp_with_prev_buckets {
+        if let Some(prev_q) = prev_quota {
+            for slot in &mut next_quota.models {
+                if slot.percentage >= 100 {
+                    continue;
+                }
+                let Ok(next_rt_ts) = chrono::DateTime::parse_from_rfc3339(slot.reset_time.trim())
+                    .map(|dt| dt.timestamp())
+                else {
+                    continue;
+                };
+                let Some(prev_slot) = prev_q
+                    .models
+                    .iter()
+                    .find(|m| m.name.eq_ignore_ascii_case(&slot.name))
+                else {
+                    continue;
+                };
+                let Ok(prev_rt_ts) =
+                    chrono::DateTime::parse_from_rfc3339(prev_slot.reset_time.trim())
+                        .map(|dt| dt.timestamp())
+                else {
+                    continue;
+                };
+                if prev_rt_ts > now_ts
+                    && (next_rt_ts - prev_rt_ts).abs() <= 60
+                    && prev_slot.percentage < slot.percentage
+                {
+                    slot.percentage = prev_slot.percentage.clamp(0, 100);
+                }
             }
         }
     }
@@ -2165,7 +2206,70 @@ fn build_quota_data_from_ls_summary_items(
     let now_ts = chrono::Utc::now().timestamp();
     let window_hints = extract_summary_window_hints(&incoming);
     let live_tier = extract_live_user_tier_info_at(user_status, now_ts, window_hints);
-    Some(merge_ls_summary_into_quota(None, incoming, &live_tier, now_ts))
+    Some(merge_ls_summary_into_quota(
+        None,
+        incoming,
+        &live_tier,
+        now_ts,
+        false,
+    ))
+}
+
+/// 切号拉起客户端后由健康检查直接只读探测本机 LS：
+/// 仅当 LS 自身返回对齐目标邮箱（不走 state.vscdb 回退）时返回 true；
+/// 若同时已返回有效配额，立即以客户端实时数据权威覆盖软件记录并广播 UI 刷新。
+pub async fn probe_and_sync_switched_account(account_id: &str, target_email: &str) -> bool {
+    let Some(hub) = tokio::task::spawn_blocking(discover_active_hub_daemon)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    let Some(bundle) = fetch_hub_quota_summary_bundle(&hub, false).await else {
+        return false;
+    };
+    let Some(ls_email) = extract_single_aligned_ls_email(&bundle) else {
+        return false;
+    };
+    if !ls_email.eq_ignore_ascii_case(target_email.trim()) {
+        return false;
+    }
+
+    set_verified_ls_email(&ls_email);
+    set_runtime_state(true);
+
+    if let Some(items) = extract_quota_groups_array(bundle.get("quotaSummary")).cloned() {
+        let _sync_guard = QUOTA_SYNC_LOCK.lock().await;
+        let user_status = bundle.get("userStatus").cloned();
+        let acc_id = account_id.to_string();
+        let synced = tokio::task::spawn_blocking(move || {
+            apply_ls_summary_items_to_account(
+                &acc_id,
+                &items,
+                user_status.as_ref(),
+                QuotaApplyMode::AuthoritativeClientOverwrite,
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+
+        if let Some(outcome) = synced {
+            mark_account_authoritatively_synced(account_id);
+            clear_quota_unaligned_backoff();
+            let all_5h_full = !outcome.pending_recheck
+                && is_quota_all_5h_full(&outcome.latest_quota, chrono::Utc::now().timestamp());
+            if let Ok(mut guard) = LAST_QUOTA_SYNC.get_or_init(|| Mutex::new(None)).lock() {
+                *guard = Some((Instant::now(), ls_email, String::new(), all_5h_full));
+            }
+            if outcome.changed {
+                events::emit(AppEvent::AccountsChanged);
+            }
+        }
+    }
+
+    true
 }
 
 pub async fn probe_local_live_account_snapshot() -> Option<LocalLiveAccountSnapshot> {
@@ -2523,14 +2627,21 @@ fn apply_ls_summary_items_to_account(
 
     let window_hints = extract_summary_window_hints(&incoming_buckets);
     let live_tier = extract_live_user_tier_info_at(user_status, now_ts, window_hints);
-    let next_quota = merge_ls_summary_into_quota(prev_quota, incoming_buckets, &live_tier, now_ts);
+    let clamp_with_prev_buckets = !matches!(mode, QuotaApplyMode::AuthoritativeClientOverwrite);
+    let next_quota = merge_ls_summary_into_quota(
+        prev_quota,
+        incoming_buckets,
+        &live_tier,
+        now_ts,
+        clamp_with_prev_buckets,
+    );
 
     let mut confirmed_reset_buckets: Vec<&'static str> = Vec::new();
     let mut pending_recheck = false;
 
     if let Some(prev_q) = prev_quota {
         match mode {
-            QuotaApplyMode::LiveSessionPoll => {
+            QuotaApplyMode::LiveSessionPoll | QuotaApplyMode::AuthoritativeClientOverwrite => {
                 if let Ok(mut guard) = PENDING_LIVE_RESET.get_or_init(|| Mutex::new(None)).lock() {
                     let (confirmed, hold) = evaluate_live_reset_confirmation(
                         &mut guard,
@@ -2551,8 +2662,9 @@ fn apply_ls_summary_items_to_account(
         }
     }
 
-    // 首次命中提前重置待复检时暂缓落盘，保留本地基准快照供 3 秒后二次确认
-    if pending_recheck {
+    // 仅常规后台轮询首次命中提前重置时暂缓落盘；权威覆盖模式（切号后首轮 / 手动强刷）直接以客户端实时额度落盘，
+    // 仅在内存保留 PendingLiveReset 基准供 3 秒后复检联动其余休眠冷号
+    if pending_recheck && matches!(mode, QuotaApplyMode::LiveSessionPoll) {
         return Some(QuotaApplyOutcome {
             changed: false,
             latest_quota: prev_quota.cloned().unwrap_or(next_quota),
@@ -2937,6 +3049,7 @@ async fn apply_hub_bundle_to_hot_account(
     bundle: &serde_json::Value,
     cur_brief: Option<(String, String)>,
     active_conv_fp: Option<&str>,
+    force_authoritative: bool,
 ) -> HotQuotaBundleOutcome {
     let Some((cur_id, cur_email_raw)) = cur_brief else {
         if let Some(ls_email) = extract_single_aligned_ls_email(bundle) {
@@ -2996,13 +3109,13 @@ async fn apply_hub_bundle_to_hot_account(
 
     let user_status = bundle.get("userStatus").cloned();
     let acc_id = target_acc_id.clone();
+    let apply_mode = if force_authoritative || !is_account_authoritatively_synced(&target_acc_id) {
+        QuotaApplyMode::AuthoritativeClientOverwrite
+    } else {
+        QuotaApplyMode::LiveSessionPoll
+    };
     let synced = tokio::task::spawn_blocking(move || {
-        apply_ls_summary_items_to_account(
-            &acc_id,
-            &items,
-            user_status.as_ref(),
-            QuotaApplyMode::LiveSessionPoll,
-        )
+        apply_ls_summary_items_to_account(&acc_id, &items, user_status.as_ref(), apply_mode)
     })
     .await
     .ok()
@@ -3013,6 +3126,7 @@ async fn apply_hub_bundle_to_hot_account(
         return HotQuotaBundleOutcome::EmptyQuotaBuckets;
     };
 
+    mark_account_authoritatively_synced(&target_acc_id);
     clear_quota_unaligned_backoff();
     // 提前重置待二次复检时禁用 20s 满额退避，确保 3s 后立即执行复检
     let all_5h_full = !outcome.pending_recheck
@@ -3086,7 +3200,7 @@ pub async fn request_force_quota_refresh() -> Result<String, String> {
     .flatten();
 
     set_runtime_state(true);
-    match apply_hub_bundle_to_hot_account(&bundle, cur_brief, None).await {
+    match apply_hub_bundle_to_hot_account(&bundle, cur_brief, None, true).await {
         HotQuotaBundleOutcome::Synced => Ok("额度已刷新".to_string()),
         HotQuotaBundleOutcome::NoManagedAccount => Err("尚未导入或选择本地账号".to_string()),
         HotQuotaBundleOutcome::IdentityUnaligned => {
@@ -3208,7 +3322,7 @@ async fn sync_hot_account_quota_via_hub(hub: &HubDaemonInfo, active_conv_fp: &st
         return false;
     };
 
-    let _ = apply_hub_bundle_to_hot_account(&bundle, cur_brief, Some(active_conv_fp)).await;
+    let _ = apply_hub_bundle_to_hot_account(&bundle, cur_brief, Some(active_conv_fp), false).await;
     true
 }
 
@@ -3244,6 +3358,7 @@ async fn service_main_loop() {
             if let Ok(mut guard) = PENDING_LIVE_RESET.get_or_init(|| Mutex::new(None)).lock() {
                 *guard = None;
             }
+            clear_authoritative_synced_account();
             if let Ok(mut guard) = LAST_FORCE_QUOTA_REFRESH
                 .get_or_init(|| Mutex::new(None))
                 .lock()
@@ -3573,7 +3688,7 @@ mod tests {
         assert_eq!(live_tier.subscription_tier.as_deref(), Some("free-tier"));
         assert_eq!(live_tier.has_paid_pro_lock, Some(true));
 
-        let merged = merge_ls_summary_into_quota(Some(&prev), incoming, &live_tier, now);
+        let merged = merge_ls_summary_into_quota(Some(&prev), incoming, &live_tier, now, true);
         let dq = crate::modules::quota::extract_display_quotas(&merged);
         assert!(dq.gemini_weekly.is_some());
         assert_eq!(dq.gemini_weekly.as_ref().unwrap().percentage, 100);
@@ -3816,7 +3931,7 @@ mod tests {
             now,
             extract_summary_window_hints(&lagging_incoming),
         );
-        let merged = merge_ls_summary_into_quota(None, lagging_incoming, &live_tier, now);
+        let merged = merge_ls_summary_into_quota(None, lagging_incoming, &live_tier, now, true);
         let dq = crate::modules::quota::extract_display_quotas(&merged);
         assert_eq!(dq.gemini_5h.as_ref().unwrap().percentage, 0);
         assert_eq!(dq.gemini_weekly.as_ref().unwrap().percentage, 76);
@@ -3838,6 +3953,7 @@ mod tests {
             stale_summary,
             &LiveUserTierInfo::default(),
             now,
+            true,
         );
         let dq_nb = crate::modules::quota::extract_display_quotas(&merged_no_bounce);
         assert_eq!(dq_nb.gemini_weekly.as_ref().unwrap().percentage, 68);
@@ -3851,6 +3967,7 @@ mod tests {
             full_reset_summary,
             &LiveUserTierInfo::default(),
             now,
+            true,
         );
         let dq_full = crate::modules::quota::extract_display_quotas(&merged_full);
         assert_eq!(dq_full.gemini_weekly.as_ref().unwrap().percentage, 100);
@@ -3900,7 +4017,8 @@ mod tests {
             extract_summary_window_hints(&lagging_incoming),
         );
         assert_eq!(live_exhausted.has_paid_pro_lock, Some(false));
-        let merged = merge_ls_summary_into_quota(None, lagging_incoming.clone(), &live_exhausted, now);
+        let merged =
+            merge_ls_summary_into_quota(None, lagging_incoming.clone(), &live_exhausted, now, true);
         let dq = crate::modules::quota::extract_display_quotas(&merged);
         assert_eq!(dq.gemini_5h.as_ref().unwrap().percentage, 0);
         assert_eq!(dq.claude_5h.as_ref().unwrap().percentage, 0);
@@ -3934,7 +4052,8 @@ mod tests {
             extract_summary_window_hints(&lagging_incoming),
         );
         assert_eq!(live_locked.has_paid_pro_lock, Some(true));
-        let merged_locked = merge_ls_summary_into_quota(None, lagging_incoming, &live_locked, now);
+        let merged_locked =
+            merge_ls_summary_into_quota(None, lagging_incoming, &live_locked, now, true);
         let dq_locked = crate::modules::quota::extract_display_quotas(&merged_locked);
         assert_eq!(dq_locked.gemini_5h.as_ref().unwrap().percentage, 5);
         assert_eq!(dq_locked.claude_5h.as_ref().unwrap().percentage, 20);
@@ -4191,7 +4310,8 @@ mod tests {
             now,
             extract_summary_window_hints(&incoming_idle_5h),
         );
-        let merged_idle = merge_ls_summary_into_quota(None, incoming_idle_5h, &live_idle, now);
+        let merged_idle =
+            merge_ls_summary_into_quota(None, incoming_idle_5h, &live_idle, now, true);
         let dq_idle = crate::modules::quota::extract_display_quotas(&merged_idle);
         assert_eq!(dq_idle.gemini_weekly.as_ref().unwrap().percentage, 20);
         assert_eq!(dq_idle.gemini_5h.as_ref().unwrap().percentage, 100);
@@ -4220,7 +4340,8 @@ mod tests {
             now,
             extract_summary_window_hints(&incoming_lagging_wk),
         );
-        let merged_zero = merge_ls_summary_into_quota(None, incoming_lagging_wk, &live_zero, now);
+        let merged_zero =
+            merge_ls_summary_into_quota(None, incoming_lagging_wk, &live_zero, now, true);
         let dq_zero = crate::modules::quota::extract_display_quotas(&merged_zero);
         assert_eq!(dq_zero.gemini_weekly.as_ref().unwrap().percentage, 0);
         assert_eq!(dq_zero.gemini_5h.as_ref().unwrap().percentage, 80);
@@ -4248,7 +4369,8 @@ mod tests {
             now,
             extract_summary_window_hints(&incoming_same_rt),
         );
-        let merged_same = merge_ls_summary_into_quota(None, incoming_same_rt, &live_same, now);
+        let merged_same =
+            merge_ls_summary_into_quota(None, incoming_same_rt, &live_same, now, true);
         let dq_same = crate::modules::quota::extract_display_quotas(&merged_same);
         assert_eq!(dq_same.gemini_weekly.as_ref().unwrap().percentage, 18);
         assert_eq!(dq_same.gemini_5h.as_ref().unwrap().percentage, 85);
@@ -4276,5 +4398,89 @@ mod tests {
             detect_early_reset_buckets(&prev, &next, now),
             vec!["gemini-weekly"]
         );
+    }
+
+    #[test]
+    fn v242_get_auth_status_has_valid_auth_detection_handles_true_false_and_omitted() {
+        let authed_v242 = serde_json::json!({
+            "authResult": { "hasValidAuth": true, "unified": true }
+        });
+        assert!(!has_explicit_unauth_flag(&authed_v242));
+
+        let unauthed_false = serde_json::json!({
+            "authResult": { "hasValidAuth": false, "unified": true }
+        });
+        assert!(has_explicit_unauth_flag(&unauthed_false));
+
+        // proto3 默认省略 false 字段，authResult 存在但无 hasValidAuth:true 亦应判未认证
+        let unauthed_omitted = serde_json::json!({
+            "authResult": { "unified": false }
+        });
+        assert!(has_explicit_unauth_flag(&unauthed_omitted));
+
+        // 切入已认证 bundle 应能从 userStatus 正常提取邮箱
+        let bundle_ok = serde_json::json!({
+            "authStatus": authed_v242,
+            "userStatus": { "userStatus": { "email": "uni@gmail.com" } }
+        });
+        assert_eq!(
+            extract_single_aligned_ls_email(&bundle_ok).as_deref(),
+            Some("uni@gmail.com")
+        );
+
+        let bundle_unauth = serde_json::json!({
+            "authStatus": unauthed_omitted,
+            "userStatus": { "userStatus": { "email": "uni@gmail.com" } }
+        });
+        assert!(extract_single_aligned_ls_email(&bundle_unauth).is_none());
+    }
+
+    #[test]
+    fn authoritative_client_overwrite_replaces_stale_software_quota_while_preserving_metadata() {
+        let now = 1_750_000_000i64;
+        let wk_rt = chrono::DateTime::from_timestamp(now + 4 * 86400, 0)
+            .unwrap()
+            .to_rfc3339();
+        let h5_rt = chrono::DateTime::from_timestamp(now + 3 * 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+
+        let mut prev = crate::models::QuotaData::new();
+        prev.subscription_tier = Some("g1-pro-tier".to_string());
+        prev.is_gcp_tos = Some(false);
+        prev.project_id = Some("proj-123".to_string());
+        prev.add_model("gemini-weekly".into(), None, 40, wk_rt.clone());
+        prev.add_model("gemini-5h".into(), None, 20, h5_rt.clone());
+
+        // 切号后客户端真实剩余额度高于软件旧缓存（且未满 100%）：
+        // clamp_with_prev_buckets = false 时必须无条件以客户端 76% / 85% 覆盖软件 40% / 20%，且保留 is_gcp_tos / project_id
+        let live_incoming = vec![
+            ("gemini-weekly".to_string(), None, 76, wk_rt.clone()),
+            ("gemini-5h".to_string(), None, 85, h5_rt.clone()),
+        ];
+        let overwritten = merge_ls_summary_into_quota(
+            Some(&prev),
+            live_incoming.clone(),
+            &LiveUserTierInfo::default(),
+            now,
+            false,
+        );
+        let dq_ow = crate::modules::quota::extract_display_quotas(&overwritten);
+        assert_eq!(dq_ow.gemini_weekly.as_ref().unwrap().percentage, 76);
+        assert_eq!(dq_ow.gemini_5h.as_ref().unwrap().percentage, 85);
+        assert_eq!(overwritten.is_gcp_tos, Some(false));
+        assert_eq!(overwritten.project_id.as_deref(), Some("proj-123"));
+
+        // 常规连续轮询（clamp_with_prev_buckets = true）仍保留单调防回弹
+        let clamped = merge_ls_summary_into_quota(
+            Some(&prev),
+            live_incoming,
+            &LiveUserTierInfo::default(),
+            now,
+            true,
+        );
+        let dq_cl = crate::modules::quota::extract_display_quotas(&clamped);
+        assert_eq!(dq_cl.gemini_weekly.as_ref().unwrap().percentage, 40);
+        assert_eq!(dq_cl.gemini_5h.as_ref().unwrap().percentage, 20);
     }
 }

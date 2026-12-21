@@ -107,8 +107,10 @@ fn ensure_state_db_initialized(path: &Path) {
     }
 }
 
-/// 切号拉起客户端后最长 20s 轮询核验：优先等本机 LanguageServer 对齐目标邮箱，14s 后若本地凭据与 state.vscdb 已对齐则提前返回
+/// 切号拉起客户端后最长 20s 轮询核验：直接只读探测本机 LanguageServer 对齐目标邮箱（并顺带用客户端最新额度权威覆盖软件），
+/// 14s 后若本地凭据与 state.vscdb 已对齐则提前返回
 async fn verify_antigravity_post_launch_health(
+    target_account_id: &str,
     target_email: &str,
     expected_refresh_token: &str,
 ) -> Result<String, String> {
@@ -131,8 +133,8 @@ async fn verify_antigravity_post_launch_health(
         }
         alive_seen = true;
 
-        if antigravity_capsule::get_verified_ls_email_public()
-            .is_some_and(|e| e.eq_ignore_ascii_case(target_email))
+        if antigravity_capsule::probe_and_sync_switched_account(target_account_id, target_email)
+            .await
         {
             ls_verified = true;
             break;
@@ -143,21 +145,19 @@ async fn verify_antigravity_post_launch_health(
             let expected_rt = expected_refresh_token.trim().to_string();
             let local_aligned = tokio::task::spawn_blocking(move || {
                 let cred_ok = if expected_rt.is_empty() {
-                    modules::antigravity_credential::read_antigravity_system_credential()
+                    modules::antigravity_credential::read_active_antigravity_credential()
                         .ok()
                         .flatten()
                         .is_some()
                 } else {
-                    modules::antigravity_credential::read_antigravity_system_credential()
+                    modules::antigravity_credential::read_active_antigravity_credential()
                         .ok()
                         .flatten()
                         .is_some_and(|c| c.refresh_token.trim() == expected_rt)
                 };
-                let db_ok = modules::antigravity_paths::legacy_state_db_path()
-                    .ok()
-                    .and_then(|p| modules::db::read_state_db_user_email(&p))
+                let identity_ok = modules::db::read_current_local_identity_email()
                     .is_some_and(|e| e.eq_ignore_ascii_case(&target_email_owned));
-                cred_ok && db_ok
+                cred_ok && identity_ok
             })
             .await
             .unwrap_or(false);
@@ -224,16 +224,20 @@ fn save_outgoing_hot_account_from_backups(
     if !snap.has_desktop_credentials() {
         return Ok(());
     }
-    // 核对本地 state.vscdb / app_storage 邮箱与原热账号一致后再回存，严防串号污染
-    let email_matches = modules::db::extract_local_identity_email(db_snap, app_snap)
+    // 优先以激活凭据槽 id_token_email（回退 state.vscdb / app_storage）核对原热账号身份，严防串号污染
+    let email_matches = modules::db::extract_local_identity_email(Some(cred), db_snap, app_snap)
         .is_some_and(|e| e.eq_ignore_ascii_case(&prev_acc.email));
     if email_matches {
-        let merged = merge_preserving_existing_db_snapshot(snap, prev_acc.auth_snapshot.as_ref());
-        modules::account::update_account_auth_snapshot(&prev_acc.id, merged)?;
-        modules::logger::log_info(&format!(
-            "[Switch] 已回存原热账号最新三端本地快照: {}",
-            prev_acc.email
-        ));
+        let mut merged = merge_preserving_existing_db_snapshot(snap, prev_acc.auth_snapshot.as_ref());
+        modules::db::sanitize_client_auth_snapshot_for_email(&mut merged, &prev_acc.email);
+        if merged.has_desktop_credentials() {
+            let is_unified = merged.is_unified_active();
+            modules::account::update_account_auth_snapshot(&prev_acc.id, merged)?;
+            modules::logger::log_info(&format!(
+                "[Switch] 已回存原热账号最新本地快照 (unified={}): {}",
+                is_unified, prev_acc.email
+            ));
+        }
     }
     Ok(())
 }
@@ -246,7 +250,7 @@ pub async fn perform_switch_account_internal(
     if trigger_source != SwitchTriggerSource::AutoRotate {
         antigravity_capsule::abort_pending_auto_rotate_silent();
     }
-    let _permit =
+    let switch_permit =
         modules::account::try_begin_antigravity_switch(&modules::account::ANTIGRAVITY_SWITCH_GATE)
             .map_err(|_| "正在切换账号或原生登录中，请稍候...".to_string())?;
 
@@ -518,9 +522,21 @@ pub async fn perform_switch_account_internal(
         account_id: committed.id.clone(),
         stage_text: "核验中...".to_string(),
     });
-    let health_res =
-        verify_antigravity_post_launch_health(&committed.email, &committed.token.refresh_token)
-            .await;
+    let expected_refresh_token = committed
+        .auth_snapshot
+        .as_ref()
+        .and_then(modules::antigravity_credential::active_refresh_token_from_client_snapshot)
+        .unwrap_or_else(|| committed.token.refresh_token.clone());
+    let health_res = verify_antigravity_post_launch_health(
+        &committed.id,
+        &committed.email,
+        &expected_refresh_token,
+    )
+    .await;
+
+    // 先释放切号互斥锁再唤醒后台胶囊，避免后台轮询因锁未释放跳过同步并将连接状态置灰
+    drop(switch_permit);
+    antigravity_capsule::wake_capsule_now();
 
     let elapsed_secs = switch_t0.elapsed().as_secs_f64();
     match health_res {
@@ -845,7 +861,7 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
         tokio::time::sleep(Duration::from_secs(1)).await;
 
         let poll = tokio::task::spawn_blocking(|| {
-            let cred = modules::antigravity_credential::read_antigravity_system_credential()
+            let cred = modules::antigravity_credential::read_active_antigravity_credential()
                 .ok()
                 .flatten();
             let running = modules::process::is_antigravity_running();
@@ -908,16 +924,7 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
         let email = snap
             .as_ref()
             .and_then(modules::db::extract_email_from_client_auth_snapshot)
-            .or_else(|| {
-                modules::antigravity_paths::legacy_state_db_path()
-                    .ok()
-                    .and_then(|p| modules::db::read_state_db_user_email(&p))
-            })
-            .or_else(|| {
-                modules::antigravity_paths::app_storage_json_path()
-                    .ok()
-                    .and_then(|p| modules::db::read_app_storage_last_login_email(&p))
-            });
+            .or_else(modules::db::read_current_local_identity_email);
         (email, snap)
     })
     .await
@@ -936,6 +943,11 @@ pub async fn start_native_login_capture() -> Result<models::Account, String> {
                 .to_string(),
         );
     };
+
+    let mut full_snapshot = full_snapshot;
+    if let Some(ref mut snap) = full_snapshot {
+        modules::db::sanitize_client_auth_snapshot_for_email(snap, &email);
+    }
 
     let saved_account = modules::import::persist_captured_local_account(
         email,
@@ -1109,6 +1121,45 @@ mod tests {
             merged.state_db_enterprise_pref_b64.as_deref(),
             Some("valid_ent_b64")
         );
+    }
+
+    #[test]
+    fn post_merge_sanitization_strips_stale_existing_db_snapshot_from_legacy_upgrade() {
+        use base64::{engine::general_purpose, Engine as _};
+        let wrong_payload =
+            crate::utils::protobuf::create_minimal_user_status_payload("other@gmail.com");
+        let wrong_topic = crate::utils::protobuf::create_unified_topic_entry(
+            "userStatusSentinelKey",
+            &wrong_payload,
+        );
+        let wrong_inner_b64 = general_purpose::STANDARD.encode(&wrong_topic);
+        let wrong_outer_b64 = general_purpose::STANDARD.encode(wrong_inner_b64.as_bytes());
+
+        let existing = models::ClientAuthSnapshot {
+            system_credential_raw: Some(
+                r#"{"token":{"refresh_token":"1//other"},"id_token_email":"other@gmail.com"}"#
+                    .to_string(),
+            ),
+            state_db_oauth_token_b64: Some("stale_oauth".to_string()),
+            state_db_user_status_b64: Some(wrong_outer_b64),
+            state_db_enterprise_pref_b64: Some("stale_ent".to_string()),
+            ..Default::default()
+        };
+        let incoming = models::ClientAuthSnapshot {
+            unified_credential_raw: Some(
+                r#"{"token":{"refresh_token":"1//mine"},"unified":true,"id_token_email":"mine@gmail.com"}"#
+                    .to_string(),
+            ),
+            unified_session_flag: Some(true),
+            ..Default::default()
+        };
+        let mut merged = merge_preserving_existing_db_snapshot(incoming, Some(&existing));
+        modules::db::sanitize_client_auth_snapshot_for_email(&mut merged, "mine@gmail.com");
+        assert!(merged.is_unified_active());
+        assert!(merged.system_credential_raw.is_none());
+        assert!(merged.state_db_oauth_token_b64.is_none());
+        assert!(merged.state_db_user_status_b64.is_none());
+        assert!(merged.state_db_enterprise_pref_b64.is_none());
     }
 
     #[test]
