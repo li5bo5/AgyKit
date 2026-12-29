@@ -868,6 +868,7 @@ export component AppWindow inherits Window {
                                 // 拖拽预览卡置于 grid-rows 之后以覆盖卡片层，并复用 grid-stage 坐标系
                                 if root.dragging-index >= 0 && root.drag-card-width > 0px : AccountCard {
                                     is-ghost: true;
+                                    slot-index: root.drag-over-index >= 0 ? root.drag-over-index : root.dragging-index;
                                     account: root.dragging-account;
                                     any-switching: root.any-switching;
                                     client-running: root.client-running;

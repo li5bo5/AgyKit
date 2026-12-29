@@ -206,23 +206,30 @@ fn group_has_real_available_quota(
     h5_ok && wk_ok
 }
 
-fn active_weekly_remain_secs(
-    wk: Option<&crate::models::quota::ModelQuota>,
-    now_ts: i64,
-) -> Option<i64> {
-    project_bucket_state(wk?, now_ts).2
-}
-
-/// 仅从已启用账号中选号，优先级：目标组全满足 > 周重置更迫近（防浪费，按分钟分桶）> 卡片顺位靠前
+/// 仅从已启用账号中严格按卡片顺位（从左到右、从上到下）自当前账号向后环形查找；
+/// 双组监控优先取环形首个双组均可用账号，无双组可用时按同一环形顺位回退首个单组可用账号。
 pub(crate) fn select_best_auto_rotate_candidate(
     accounts: &[crate::models::Account],
     current_id: &str,
     target: ExhaustedQuotaTarget,
     now_ts: i64,
 ) -> Option<AutoRotateSelection> {
-    let mut best: Option<((u8, u8, i64, usize), AutoRotateSelection)> = None;
+    let len = accounts.len();
+    if len == 0 {
+        return None;
+    }
 
-    for (card_idx, acc) in accounts.iter().enumerate() {
+    let start_idx = accounts
+        .iter()
+        .position(|acc| acc.id == current_id)
+        .map(|idx| (idx + 1) % len)
+        .unwrap_or(0);
+
+    let mut fallback_single: Option<AutoRotateSelection> = None;
+
+    for offset in 0..len {
+        let card_idx = (start_idx + offset) % len;
+        let acc = &accounts[card_idx];
         if acc.id == current_id || !acc.enabled {
             continue;
         }
@@ -235,71 +242,44 @@ pub(crate) fn select_best_auto_rotate_candidate(
             group_has_real_available_quota(d.gemini_5h.as_ref(), d.gemini_weekly.as_ref(), now_ts);
         let c_avail =
             group_has_real_available_quota(d.claude_5h.as_ref(), d.claude_weekly.as_ref(), now_ts);
-        let g_wk_remain = active_weekly_remain_secs(d.gemini_weekly.as_ref(), now_ts);
-        let c_wk_remain = active_weekly_remain_secs(d.claude_weekly.as_ref(), now_ts);
 
-        let (group_tier, remain_secs, matched_desc) = match target {
-            ExhaustedQuotaTarget::Gemini => {
-                if !g_avail {
-                    continue;
-                }
-                (0u8, g_wk_remain, "Gemini")
+        match target {
+            ExhaustedQuotaTarget::Gemini if g_avail => {
+                return Some(AutoRotateSelection {
+                    account_id: acc.id.clone(),
+                    account_email: acc.email.clone(),
+                    reason: format!("Gemini 可用 · 卡片顺位 #{}", card_idx + 1),
+                });
             }
-            ExhaustedQuotaTarget::Claude => {
-                if !c_avail {
-                    continue;
-                }
-                (0u8, c_wk_remain, "Claude")
+            ExhaustedQuotaTarget::Claude if c_avail => {
+                return Some(AutoRotateSelection {
+                    account_id: acc.id.clone(),
+                    account_email: acc.email.clone(),
+                    reason: format!("Claude 可用 · 卡片顺位 #{}", card_idx + 1),
+                });
             }
             ExhaustedQuotaTarget::Both => {
                 if g_avail && c_avail {
-                    let sooner = match (g_wk_remain, c_wk_remain) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
-                    (0u8, sooner, "Gemini+Claude")
-                } else if g_avail {
-                    (1u8, g_wk_remain, "Gemini")
-                } else if c_avail {
-                    (1u8, c_wk_remain, "Claude")
-                } else {
-                    continue;
+                    return Some(AutoRotateSelection {
+                        account_id: acc.id.clone(),
+                        account_email: acc.email.clone(),
+                        reason: format!("Gemini+Claude 可用 · 卡片顺位 #{}", card_idx + 1),
+                    });
+                }
+                if fallback_single.is_none() && (g_avail || c_avail) {
+                    let matched_desc = if g_avail { "Gemini" } else { "Claude" };
+                    fallback_single = Some(AutoRotateSelection {
+                        account_id: acc.id.clone(),
+                        account_email: acc.email.clone(),
+                        reason: format!("{} 可用 · 卡片顺位 #{}", matched_desc, card_idx + 1),
+                    });
                 }
             }
-        };
-
-        let (urgency, remain_min_bucket, reason) = match remain_secs {
-            Some(secs) => (
-                0u8,
-                secs / 60,
-                format!(
-                    "{} 有余量 · 周重置剩余 {}",
-                    matched_desc,
-                    format_duration_for_bucket(BucketKind::Weekly, secs)
-                ),
-            ),
-            None => (
-                1u8,
-                i64::MAX,
-                format!("{} 满额可用 · 卡片顺位 #{}", matched_desc, card_idx + 1),
-            ),
-        };
-
-        let key = (group_tier, urgency, remain_min_bucket, card_idx);
-        let should_replace = best.as_ref().is_none_or(|(best_key, _)| key < *best_key);
-        if should_replace {
-            best = Some((
-                key,
-                AutoRotateSelection {
-                    account_id: acc.id.clone(),
-                    account_email: acc.email.clone(),
-                    reason,
-                },
-            ));
+            _ => {}
         }
     }
 
-    best.map(|(_, sel)| sel)
+    fallback_single
 }
 
 pub(crate) fn fraction_to_percentage(fraction: f64) -> i32 {
@@ -703,6 +683,150 @@ mod tests {
         )
         .expect("should prioritize dual-group pro_later_wk for Both");
         assert_eq!(picked_both_from_edu.account_id, "pro_later_wk");
+        assert!(picked_both_from_edu.reason.contains("卡片顺位 #4"));
+    }
+
+    #[test]
+    fn test_auto_rotate_follows_card_order_circularly_from_current_without_weekly_urgency_override()
+    {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-30T10:00:00Z")
+            .unwrap()
+            .timestamp();
+
+        let make = |id: &str,
+                    enabled: bool,
+                    g5: Option<(i32, &str)>,
+                    gw: Option<(i32, &str)>,
+                    c5: Option<(i32, &str)>,
+                    cw: Option<(i32, &str)>| {
+            let email = format!("{}@test.com", id);
+            let token =
+                TokenData::new("a".into(), "r".into(), 3600, Some(email.clone()), None);
+            let mut acc = crate::models::Account::new(id.into(), email, token);
+            acc.enabled = enabled;
+            let mut q = QuotaData::new();
+            if let Some((pct, rt)) = g5 {
+                q.add_model("gemini-5h".into(), None, pct, rt.into());
+            }
+            if let Some((pct, rt)) = gw {
+                q.add_model("gemini-weekly".into(), None, pct, rt.into());
+            }
+            if let Some((pct, rt)) = c5 {
+                q.add_model("3p-5h".into(), None, pct, rt.into());
+            }
+            if let Some((pct, rt)) = cw {
+                q.add_model("3p-weekly".into(), None, pct, rt.into());
+            }
+            acc.quota = Some(q);
+            acc
+        };
+
+        // #1 与 #4 周重置极迫近（15分钟后），#3 满额无倒计时；当前在 #2 时必须严格向后选 #3
+        let a1_urgent = make(
+            "a1",
+            true,
+            Some((100, "")),
+            Some((40, "2026-11-30T10:15:00Z")),
+            Some((100, "")),
+            Some((40, "2026-11-30T10:15:00Z")),
+        );
+        let a2_cur = make(
+            "a2",
+            true,
+            Some((0, "2026-11-30T14:00:00Z")),
+            Some((20, "2026-12-03T10:00:00Z")),
+            Some((0, "2026-11-30T14:00:00Z")),
+            Some((20, "2026-12-03T10:00:00Z")),
+        );
+        let a3_full = make(
+            "a3",
+            true,
+            Some((100, "")),
+            Some((100, "")),
+            Some((100, "")),
+            Some((100, "")),
+        );
+        let a4_urgent = make(
+            "a4",
+            true,
+            Some((100, "")),
+            Some((30, "2026-11-30T10:15:00Z")),
+            Some((100, "")),
+            Some((30, "2026-11-30T10:15:00Z")),
+        );
+
+        let list = [
+            a1_urgent.clone(),
+            a2_cur.clone(),
+            a3_full.clone(),
+            a4_urgent.clone(),
+        ];
+
+        // 1. 当前在 #2 -> 向后优先选 #3，不被 #1/#4 的迫近周重置插队
+        let next_from_a2 = select_best_auto_rotate_candidate(
+            &list,
+            "a2",
+            ExhaustedQuotaTarget::Gemini,
+            now,
+        )
+        .expect("should pick #3 after #2");
+        assert_eq!(next_from_a2.account_id, "a3");
+        assert!(next_from_a2.reason.contains("卡片顺位 #3"));
+
+        // 2. 当前在末尾 #4 -> 环形绕回 #1
+        let wrap_from_a4 = select_best_auto_rotate_candidate(
+            &list,
+            "a4",
+            ExhaustedQuotaTarget::Gemini,
+            now,
+        )
+        .expect("should wrap to #1 after #4");
+        assert_eq!(wrap_from_a4.account_id, "a1");
+        assert!(wrap_from_a4.reason.contains("卡片顺位 #1"));
+
+        // 3. 当前在 #2，#3 停用、#4 耗尽 -> 跳过后绕回 #1
+        let a3_disabled = make("a3", false, Some((100, "")), Some((100, "")), None, None);
+        let a4_zero = make(
+            "a4",
+            true,
+            Some((0, "2026-11-30T14:00:00Z")),
+            Some((10, "2026-12-03T10:00:00Z")),
+            None,
+            None,
+        );
+        let wrap_skip = select_best_auto_rotate_candidate(
+            &[a1_urgent.clone(), a2_cur.clone(), a3_disabled, a4_zero],
+            "a2",
+            ExhaustedQuotaTarget::Gemini,
+            now,
+        )
+        .expect("should skip disabled/exhausted and wrap to #1");
+        assert_eq!(wrap_skip.account_id, "a1");
+        assert!(wrap_skip.reason.contains("卡片顺位 #1"));
+
+        // 4. Both 模式：双组齐全优先（即使顺位更近的 #3 仅单组可用，也优先选环形靠前的双组号 #4）
+        let a1_single = make("a1", true, Some((100, "")), Some((100, "")), None, None);
+        let a3_single = make("a3", true, Some((100, "")), Some((100, "")), None, None);
+        let both_prefer_dual = select_best_auto_rotate_candidate(
+            &[a1_single.clone(), a2_cur.clone(), a3_single.clone(), a4_urgent],
+            "a2",
+            ExhaustedQuotaTarget::Both,
+            now,
+        )
+        .expect("should prefer dual-group #4 over single-group #3");
+        assert_eq!(both_prefer_dual.account_id, "a4");
+        assert!(both_prefer_dual.reason.contains("卡片顺位 #4"));
+
+        // 5. Both 模式：全无双组可用时，按同一环形向后顺位回退选首个单组可用号 #3（而非 #1）
+        let both_fallback_single = select_best_auto_rotate_candidate(
+            &[a1_single, a2_cur, a3_single],
+            "a2",
+            ExhaustedQuotaTarget::Both,
+            now,
+        )
+        .expect("should fall back to first single-group candidate after current (#3)");
+        assert_eq!(both_fallback_single.account_id, "a3");
+        assert!(both_fallback_single.reason.contains("卡片顺位 #3"));
     }
 
     #[test]

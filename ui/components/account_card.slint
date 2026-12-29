@@ -47,6 +47,7 @@ export component AccountCard inherits Rectangle {
 
     property <int> safe-cols: Math.max(1, root.grid-cols);
     property <int> shifted-index: compute-shifted-index();
+    property <int> display-order-index: root.is-ghost ? root.slot-index : root.shifted-index;
     property <length> target-shift-x: slot-index >= 0 && shifted-index != slot-index
         ? (Math.mod(shifted-index, safe-cols) - Math.mod(slot-index, safe-cols)) * grid-stride-x
         : 0px;
@@ -146,6 +147,29 @@ export component AccountCard inherits Rectangle {
                 HorizontalLayout {
                     spacing: Theme.sp-sm;
                     height: Theme.h-ctrl-xs;
+
+                    if root.display-order-index >= 0 : VerticalLayout {
+                        horizontal-stretch: 0;
+                        alignment: center;
+
+                        Rectangle {
+                            height: 18px;
+                            width: Math.max(20px, order-lbl.preferred-width + 8px);
+                            border-radius: Theme.r-badge;
+                            border-width: 1px;
+                            border-color: account.is-current ? Theme.selected-border : Theme.border;
+                            background: account.is-current ? Theme.selected-bg : Theme.subtle;
+
+                            order-lbl := Text {
+                                text: "#\{root.display-order-index + 1}";
+                                font-size: Theme.fs-caption;
+                                font-weight: 600;
+                                color: account.is-current ? Theme.accent-text : Theme.text-muted;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
 
                     HorizontalLayout {
                         horizontal-stretch: 1;
